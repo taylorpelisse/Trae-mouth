@@ -75,7 +75,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -143,6 +143,13 @@ class ApiKeyCreateBody(BaseModel):
     quota_tokens: int = Field(default=0, ge=0)
     quota_requests: int = Field(default=0, ge=0)
     expires_at: Optional[int] = None
+
+
+class ModelHealthToggleBody(BaseModel):
+    # 必须定义在模块层：create_app 里的局部类无法被延迟求值的注解解析，
+    # FastAPI 会把 body 参数当成查询参数，请求一律 422
+    enabled: Optional[bool] = None
+    models: Optional[list[str]] = None
 
 
 class ApiKeyPatchBody(BaseModel):
@@ -1397,10 +1404,6 @@ def create_app(
         return {"ok": True}
 
     # -- settings --------------------------------------------------------
-    class ModelHealthToggleBody(BaseModel):
-        enabled: Optional[bool] = None
-        models: Optional[list[str]] = None
-
     @app.get("/admin/api/model-health")
     def model_health_state(_: str = Depends(current_admin)) -> dict[str, Any]:
         return {
@@ -1426,7 +1429,8 @@ def create_app(
         }
 
     @app.post("/admin/api/model-health/run")
-    def model_health_run(_: str = Depends(current_admin)) -> dict[str, Any]:
+    async def model_health_run(_: str = Depends(current_admin)) -> dict[str, Any]:
+        # start_manual 要在事件循环里起任务，这个接口必须是 async（同步接口跑在线程池里）
         return {"ok": True, "started": maintenance.start_manual("model_health")}
 
     @app.get("/admin/api/settings")
