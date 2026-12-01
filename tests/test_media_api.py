@@ -87,6 +87,19 @@ def test_image_generation_api_and_billing_filter(config) -> None:
         ).json()
         assert logs["total"] == 1
         assert logs["items"][0]["billing_type"] == "unmetered"
+        assert logs["items"][0]["charge_type"] == "image"
+
+        charge_logs = client.get(
+            "/admin/api/logs?charge_type=image&request_id=" + job_id,
+            headers=headers,
+        ).json()
+        assert charge_logs["total"] == 1
+        assert charge_logs["items"][0]["charge_type"] == "image"
+        text_logs = client.get(
+            "/admin/api/logs?charge_type=text&request_id=" + job_id,
+            headers=headers,
+        ).json()
+        assert text_logs["total"] == 0
 
         deleted = client.delete(
             f"/admin/api/features/image-generation/{job_id}", headers=headers
@@ -162,3 +175,43 @@ def test_video_generation_api_records_observed_credit(config) -> None:
         assert logs["total"] == 1
         assert logs["items"][0]["billing_type"] == "observed"
         assert logs["items"][0]["credits"] == 161.18
+        assert logs["items"][0]["charge_type"] == "video"
+
+        charge_logs = client.get(
+            "/admin/api/logs?charge_type=video&request_id=" + job_id,
+            headers=headers,
+        ).json()
+        assert charge_logs["total"] == 1
+        assert charge_logs["items"][0]["charge_type"] == "video"
+
+
+def test_image_generation_follows_redirect(config) -> None:
+    """上游 301 时不能直接当失败；这是 1.1.0 图片生成报 HTTP 301 的根因。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/api/ide/v1/text_to_image":
+            return httpx.Response(500, text="unexpected")
+        if request.url.params.get("redirected") != "1":
+            return httpx.Response(
+                301,
+                headers={
+                    "Location": "https://api5-normal.mchost.guru/api/ide/v1/text_to_image?redirected=1"
+                },
+            )
+        return httpx.Response(
+            200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+        )
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        created = client.post(
+            "/admin/api/features/image-generation",
+            json={"prompt": "a cat", "size": "1024x1024"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job = _wait_job(client, headers, "image", created.json()["job"]["id"])
+        assert job["status"] == "succeeded", job

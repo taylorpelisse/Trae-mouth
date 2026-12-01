@@ -566,6 +566,7 @@ def create_admin_console_router(
         errors: bool = False,
         success: bool = False,
         billing_type: str = "",
+        charge_type: str = "",
         _: str = Depends(current_admin),
     ) -> dict[str, Any]:
         days = _parse_range(range, 1)
@@ -591,6 +592,15 @@ def create_admin_console_router(
         if billing_type:
             clauses.append("billing_type = ?")
             values.append(billing_type)
+        if charge_type == "image":
+            clauses.append("endpoint = ?")
+            values.append(media_gen.IMAGE_ENDPOINT)
+        elif charge_type == "video":
+            clauses.append("endpoint = ?")
+            values.append(media_gen.VIDEO_ENDPOINT)
+        elif charge_type == "text":
+            clauses.append("endpoint NOT IN (?, ?)")
+            values.extend([media_gen.IMAGE_ENDPOINT, media_gen.VIDEO_ENDPOINT])
         where = " WHERE " + " AND ".join(clauses)
         limit = max(1, min(200, int(limit)))
         offset = max(0, int(offset))
@@ -666,6 +676,13 @@ def create_admin_console_router(
                             if "billing_ok" in row.keys() and row["billing_ok"]
                             else "unknown"
                         )
+                    ),
+                    "charge_type": (
+                        "image"
+                        if row["endpoint"] == media_gen.IMAGE_ENDPOINT
+                        else "video"
+                        if row["endpoint"] == media_gen.VIDEO_ENDPOINT
+                        else "text"
                     ),
                     "error_code": row["error"] or "",
                 }

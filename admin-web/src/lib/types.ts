@@ -78,6 +78,8 @@ export type AdminLog = {
   error_code: string;
   /** bill=真实账单，observed=观测扣费，unmetered=未计费，unknown=未知 */
   billing_type: string;
+  /** text=文本扣费，image=图片扣费，video=视频扣费 */
+  charge_type: "text" | "image" | "video" | string;
 };
 
 export type AdminModel = {

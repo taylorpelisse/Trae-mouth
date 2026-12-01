@@ -340,7 +340,9 @@ class MediaService:
             content_type = ""
             last_error = ""
             async with httpx.AsyncClient(
-                transport=self.transport, timeout=httpx.Timeout(120)
+                transport=self.transport,
+                timeout=httpx.Timeout(120),
+                follow_redirects=True,
             ) as client:
                 for base in self._hosts():
                     resp = await client.get(
@@ -427,6 +429,7 @@ class MediaService:
             async with httpx.AsyncClient(
                 transport=self.transport,
                 timeout=httpx.Timeout(30, read=300),
+                follow_redirects=True,
             ) as client:
                 for base in self._hosts():
                     async with client.stream(
@@ -491,7 +494,9 @@ class MediaService:
             if not resource_base:
                 raise RuntimeError("没有可用的上游地址")
             async with httpx.AsyncClient(
-                transport=self.transport, timeout=httpx.Timeout(120)
+                transport=self.transport,
+                timeout=httpx.Timeout(120),
+                follow_redirects=True,
             ) as client:
                 resp = await client.post(
                     f"{resource_base}/api/ide/v1/get_resource_url",
