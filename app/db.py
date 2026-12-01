@@ -13,6 +13,25 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS model_health (
+    model TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    first_token_ms INTEGER,
+    queue_position INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS conversation_images (
+    conversation_key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    image_id TEXT NOT NULL,
+    media_type TEXT NOT NULL DEFAULT 'image/png',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (conversation_key, seq)
+);
+
 CREATE TABLE IF NOT EXISTS admin_users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,

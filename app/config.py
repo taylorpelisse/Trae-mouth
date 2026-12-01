@@ -176,6 +176,10 @@ class Config:
     credit_refresh_times: str = "08:30,14:30,20:30"
     # 模型目录每天刷一次，轮询用一个账号拉取
     catalog_refresh_time: str = "10:00"
+    # 拥堵探针：开启后每天这个时刻对目录里的全部模型各发一个极小请求
+    model_health_time: str = "09:00"
+    # 历史图片引用有效期；超过后视为新会话，避免旧图被新对话继承
+    image_history_ttl: int = 12 * 3600
 
     trae_auth_host: str = "https://api.trae.cn"
     trae_client_id: str = "ono9krqynydwx5"
@@ -301,6 +305,9 @@ class Config:
             ide_version_code=_env("TRAE_IDE_VERSION_CODE", "20261118"),
             public_base_url=_env("TRAE_MOUTH_PUBLIC_BASE_URL").rstrip("/"),
             cookie_secure=_env_tristate("TRAE_MOUTH_COOKIE_SECURE", "auto"),
+            image_history_ttl=_env_int(
+                "TRAE_MOUTH_IMAGE_HISTORY_TTL", 12 * 3600
+            ),
             allow_local_import=_env_bool("TRAE_MOUTH_ALLOW_LOCAL_IMPORT", True),
             trust_proxy=_env_bool("TRAE_MOUTH_TRUST_PROXY", False),
             log_level=_env("TRAE_MOUTH_LOG_LEVEL", "INFO").upper(),

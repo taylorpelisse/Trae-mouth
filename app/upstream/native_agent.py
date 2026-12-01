@@ -56,6 +56,7 @@ UNSUPPORTED_TOOL_RESULT = (
 # 同一个下游请求里最多代答几轮；超过就把调用照旧交给客户端。
 MAX_AUTO_ROUNDS = 2
 MCP_SERVER = "local"
+VIEW_IMAGE_NAME = "view_image"
 MCP_TOOL_PREFIX = "mcp_local_"
 
 EXTRA_HEADERS = {
@@ -182,24 +183,67 @@ def last_user_content(messages: Iterable[Mapping[str, Any]]) -> Any:
     return content
 
 
+def _text_with_image_refs(
+    content: Any, refs: "list[dict[str, Any]]", cursor: list[int]
+) -> str:
+    """渲染历史消息时把图片块换成 [历史图片 #n]，供模型按需查看。"""
+
+    if not isinstance(content, list):
+        return _text_of(content)
+    parts: list[str] = []
+    for part in content:
+        if isinstance(part, str):
+            parts.append(part)
+            continue
+        if not isinstance(part, Mapping):
+            continue
+        block_type = str(part.get("type") or "").lower()
+        if block_type in {"image_url", "image", "input_image"}:
+            if cursor[0] < len(refs):
+                seq = refs[cursor[0]]["seq"]
+                cursor[0] += 1
+                parts.append(f"[历史图片 #{seq}]")
+            else:
+                parts.append("[历史图片（已省略）]")
+            continue
+        text = part.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+        elif block_type in FILE_BLOCK_TYPES or block_type in VIDEO_BLOCK_TYPES:
+            parts.append(attachment_text(part))
+        else:
+            parts.append(json.dumps(part, ensure_ascii=False))
+    return "\n".join(parts)
+
+
 def render_messages(
     messages: Iterable[Mapping[str, Any]],
     limit: int = 0,
+    image_refs: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     """把 OpenAI 消息渲染成一段纯文本对话记录。
 
     原生会话在首轮由上游建档，后续工具结果用 commit 续接；只有状态丢失
     （换号、清理、重启）时才回退成这种无状态重放。
 
-    只有最后一条用户消息的图片会随任务附带，历史轮的图片不进入请求，
-    正文也不留占位，保证上下文是纯文字。
+    最后一条用户消息的图片随任务附带；历史轮的图片只留 ``[历史图片 #n]``
+    引用，模型需要时调用 view_image 让网关回灌图片内容。
     """
 
     items = [message for message in messages if isinstance(message, Mapping)]
+    last_user = -1
+    for index, message in enumerate(items):
+        if str(message.get("role") or "user").lower() == "user":
+            last_user = index
+    refs = list(image_refs or [])
+    cursor = [0]
     blocks: list[str] = []
-    for message in items:
+    for index, message in enumerate(items):
         role = str(message.get("role") or "user").lower()
-        text = _text_of(message.get("content"))
+        if role == "user" and index != last_user:
+            text = _text_with_image_refs(message.get("content"), refs, cursor)
+        else:
+            text = _text_of(message.get("content"))
         if role == "tool":
             call_id = str(message.get("tool_call_id") or "unknown")
             # 标明这是已经执行完的结果：无状态重放时模型容易把历史结果当成
@@ -550,6 +594,26 @@ def tool_result_payload(content: Any, is_error: bool = False) -> str:
     )
 
 
+def view_image_entry() -> dict[str, Any]:
+    """网关自己处理的历史图片查看工具。"""
+
+    return {
+        "name": VIEW_IMAGE_NAME,
+        "description": (
+            "查看对话历史里的图片。参数 index 取自正文中的 [历史图片 #n]，"
+            "只在需要确认历史图片内容时调用。"
+        ),
+        "input_schema": json.dumps(
+            {
+                "type": "object",
+                "properties": {"index": {"type": "integer"}},
+                "required": ["index"],
+            },
+            ensure_ascii=False,
+        ),
+    }
+
+
 def build_commit_body(
     *,
     conversation_id: str,
@@ -560,24 +624,27 @@ def build_commit_body(
     user_id: str,
     device_id: str,
     failed: Iterable[str] = (),
+    images: Optional[Mapping[str, list[dict[str, Any]]]] = None,
 ) -> dict[str, Any]:
     failed_ids = {str(item) for item in failed}
     results: list[dict[str, Any]] = []
     for item in pending:
         call_id = str(item.get("id") or "")
         is_error = call_id in failed_ids
-        results.append(
-            {
-                "toolcall_id": call_id,
-                "toolcall_name": str(item.get("name") or ""),
-                "toolcall_resp": tool_result_payload(
-                    contents.get(call_id, ""), is_error=is_error
-                ),
-                "toolcall_status": "failed" if is_error else "success",
-                "is_truncated": False,
-                "agent_run_id": str(item.get("agent_run_id") or ""),
-            }
-        )
+        result = {
+            "toolcall_id": call_id,
+            "toolcall_name": str(item.get("name") or ""),
+            "toolcall_resp": tool_result_payload(
+                contents.get(call_id, ""), is_error=is_error
+            ),
+            "toolcall_status": "failed" if is_error else "success",
+            "is_truncated": False,
+            "agent_run_id": str(item.get("agent_run_id") or ""),
+        }
+        attached = (images or {}).get(call_id)
+        if attached:
+            result["images"] = list(attached)
+        results.append(result)
     return {
         "conversation_id": conversation_id,
         "task_id": task_id,

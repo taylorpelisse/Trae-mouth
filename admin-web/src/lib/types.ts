@@ -346,3 +346,24 @@ export type PlaygroundResult = {
   tool_calls: unknown[];
   usage: Record<string, unknown> | null;
 };
+
+/** 模型拥堵探针的单个结果 */
+export type ModelHealthItem = {
+  model: string;
+  name: string;
+  status: "smooth" | "normal" | "busy" | "unknown";
+  first_token_ms: number | null;
+  queue_position: number | null;
+  error: string;
+  checked_at: number;
+};
+
+export type ModelHealthState = {
+  ok: boolean;
+  /** 探针开关；关闭时模型页不显示状态 */
+  enabled: boolean;
+  /** 选中的模型；空数组表示全部 */
+  models: string[];
+  checked_at: number;
+  items: Record<string, ModelHealthItem>;
+};

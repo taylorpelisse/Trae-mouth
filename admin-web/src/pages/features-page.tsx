@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRightLeft, Plus, Save, Trash2, Users, Wand2 } from "lucide-react";
+import { ArrowRightLeft, Gauge, Plus, Save, Trash2, Users, Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { apiGet, apiPatch, apiPost } from "../lib/api";
-import type { Account, AdminModel, ApiKey, ModelAlias } from "../lib/types";
-import { cn } from "../lib/cn";
+import type { Account, AdminModel, ApiKey, ModelAlias, ModelHealthState } from "../lib/types";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import {
@@ -17,6 +16,7 @@ import {
 } from "../components/ui/dialog";
 import { EmptyState, PageHeader } from "../components/ui/feedback";
 import { IconAction } from "../components/ui/icon-action";
+import { SegmentedControl } from "../components/ui/segmented";
 import { Input } from "../components/ui/input";
 import { TableSkeleton } from "../components/ui/skeleton";
 import { Switch } from "../components/ui/switch";
@@ -32,6 +32,7 @@ import {
 const FEATURES = [
   { id: "model-aliases", label: "模型映射", icon: ArrowRightLeft },
   { id: "key-bindings", label: "Key 账号绑定", icon: Users },
+  { id: "model-health", label: "拥堵探针", icon: Gauge },
 ] as const;
 
 function aliasError(item: ModelAlias): string {
@@ -131,33 +132,17 @@ export function FeaturesPage() {
           ) : undefined
         }
       />
-      <div className="grid gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
-        <aside className="h-fit overflow-hidden rounded-card border border-border bg-card">
-          <p className="px-4 pt-3 text-xs font-medium text-muted">功能列表</p>
-          <div className="mt-2 flex flex-col p-1.5">
-            {FEATURES.map((feature) => {
-              const Icon = feature.icon;
-              return (
-                <button
-                  key={feature.id}
-                  type="button"
-                  onClick={() => setActive(feature.id)}
-                  className={cn(
-                    "flex items-center gap-2 rounded-field px-3 py-2 text-left text-13 font-medium transition-colors",
-                    active === feature.id
-                      ? "bg-accent text-white"
-                      : "text-muted hover:bg-canvas hover:text-ink",
-                  )}
-                >
-                  <Icon className="h-4 w-4" aria-hidden />
-                  {feature.label}
-                </button>
-              );
-            })}
-          </div>
-        </aside>
+      {/* 与设置页一致的分类切换 */}
+      <div className="-mt-4 mb-4">
+        <SegmentedControl<string>
+          value={active}
+          onChange={setActive}
+          options={FEATURES.map(({ id, label }) => ({ value: id, label }))}
+          ariaLabel="功能分类"
+        />
+      </div>
 
-        {active === "model-aliases" ? (
+      {active === "model-aliases" ? (
           <section className="overflow-hidden rounded-card border border-border bg-card">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-[18px] py-3.5">
             <div>
@@ -286,16 +271,171 @@ export function FeaturesPage() {
             </Table>
           )}
           </section>
-        ) : (
+        ) : active === "key-bindings" ? (
           <KeyBindingsPanel />
+        ) : (
+          <ModelHealthPanel />
         )}
-      </div>
     </>
   );
 }
 
 function accountName(account: Account): string {
   return account.label || account.username || account.id;
+}
+
+function ModelHealthPanel() {
+  const queryClient = useQueryClient();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [dirty, setDirty] = useState(false);
+
+  const healthQuery = useQuery({
+    queryKey: ["admin", "model-health"],
+    queryFn: () => apiGet<ModelHealthState>("/model-health"),
+    refetchInterval: 30_000,
+  });
+  const modelsQuery = useQuery({
+    queryKey: ["admin", "models"],
+    queryFn: () => apiGet<{ models: AdminModel[] }>("/models"),
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    if (dirty) return;
+    setSelected(healthQuery.data?.models ?? []);
+  }, [healthQuery.data, dirty]);
+
+  const enabled = Boolean(healthQuery.data?.enabled);
+  const checkedAt = healthQuery.data?.checked_at ?? 0;
+  const models = modelsQuery.data?.models ?? [];
+  const allModels = selected.length === 0;
+
+  const toggleMutation = useMutation({
+    mutationFn: (next: boolean) => apiPost("/model-health", { enabled: next }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["admin", "model-health"] });
+      toast.success("已保存");
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const saveMutation = useMutation({
+    mutationFn: () => apiPost("/model-health", { models: selected }),
+    onSuccess: () => {
+      setDirty(false);
+      queryClient.invalidateQueries({ queryKey: ["admin", "model-health"] });
+      toast.success("已保存模型选择");
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const runMutation = useMutation({
+    mutationFn: () =>
+      apiPost<{ ok: boolean; started: boolean }>("/model-health/run", {}),
+    onSuccess: (data) => {
+      toast.success(data.started ? "已开始探测" : "探测已在运行");
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
+  function toggleModel(id: string) {
+    setDirty(true);
+    setSelected((current) => {
+      const lower = id.toLowerCase();
+      return current.some((item) => item.toLowerCase() === lower)
+        ? current.filter((item) => item.toLowerCase() !== lower)
+        : [...current, id];
+    });
+  }
+
+  return (
+    <section className="overflow-hidden rounded-card border border-border bg-card">
+      <div className="border-b border-border px-[18px] py-3.5">
+        <h2 className="flex items-center gap-2 text-base font-medium text-ink">
+          <Gauge className="h-4 w-4 text-accent" aria-hidden />
+          拥堵探针
+        </h2>
+        <p className="mt-1 text-13 text-muted">
+          每天 09:00 对选中的模型各发一个极小请求，按首字耗时和排队位置标记拥堵状态；未勾选任何模型时探测全部。
+        </p>
+        <p className="mt-1 text-xs text-muted">
+          {checkedAt
+            ? `最近一次探测：${new Date(checkedAt * 1000).toLocaleString()}`
+            : "尚未探测"}
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-[18px] py-3">
+        <div>
+          <p className="text-13 text-ink">每天探测一次</p>
+          <p className="mt-0.5 text-xs text-muted">关闭时模型页不显示拥堵状态</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            onClick={() => runMutation.mutate()}
+            disabled={!enabled || runMutation.isPending}
+          >
+            立即探测
+          </Button>
+          <Switch
+            checked={enabled}
+            onCheckedChange={(next) => toggleMutation.mutate(next)}
+          />
+        </div>
+      </div>
+
+      <div className="px-[18px] py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-13 text-ink">
+            探测范围：{allModels ? "全部模型" : `${selected.length} 个模型`}
+          </p>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              onClick={() => {
+                setSelected([]);
+                setDirty(true);
+              }}
+            >
+              清空（全部）
+            </Button>
+            <Button
+              onClick={() => saveMutation.mutate()}
+              disabled={!dirty || saveMutation.isPending}
+            >
+              保存选择
+            </Button>
+          </div>
+        </div>
+        <div className="mt-3 grid max-h-[420px] grid-cols-1 gap-1.5 overflow-y-auto md:grid-cols-2">
+          {models.map((model) => {
+            const checked = selected.some(
+              (item) => item.toLowerCase() === model.id.toLowerCase(),
+            );
+            return (
+              <label
+                key={model.id}
+                className="flex items-center gap-2 rounded-field px-2 py-1.5 text-13 hover:bg-canvas"
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => toggleModel(model.id)}
+                />
+                <span className="min-w-0 truncate font-mono text-xs" title={model.id}>
+                  {model.id}
+                </span>
+                {model.name && model.name !== model.id ? (
+                  <span className="min-w-0 truncate text-xs text-muted">
+                    {model.name}
+                  </span>
+                ) : null}
+              </label>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+  );
 }
 
 function boundAccountsLabel(key: ApiKey, byId: Map<string, Account>): string {

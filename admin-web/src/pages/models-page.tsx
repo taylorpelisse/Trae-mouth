@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Boxes, ClipboardCopy, RefreshCw, Search } from "lucide-react";
 import { toast } from "sonner";
 import { apiGet } from "../lib/api";
-import type { AdminModel, MaintenanceStatus } from "../lib/types";
+import type { AdminModel, MaintenanceStatus, ModelHealthState } from "../lib/types";
 import { copyText, formatContext } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -87,6 +87,13 @@ export function ModelsPage() {
     refetchInterval: (query) => (query.state.data?.loading ? 5_000 : 30_000),
   });
   const models = modelsQuery.data?.models ?? [];
+  const healthQuery = useQuery({
+    queryKey: ["admin", "model-health"],
+    queryFn: () => apiGet<ModelHealthState>("/model-health"),
+    refetchInterval: 60_000,
+  });
+  const health = healthQuery.data?.items ?? {};
+  const healthEnabled = Boolean(healthQuery.data?.enabled);
 
   const seriesOptions = useMemo(() => {
     const found = new Set(models.map(seriesOf));
@@ -241,7 +248,7 @@ export function ModelsPage() {
         <div className="overflow-hidden rounded-card border border-border bg-card">
           <Table className="table-fixed">
             <colgroup>
-              {["28%", "7%", "8%", "8%", "22%", "6%", "7%", "7%", "7%"].map(
+              {["25%", "6%", "7%", "8%", "8%", "19%", "6%", "7%", "7%", "7%"].map(
                 (width, index) => (
                   <col key={index} style={{ width }} />
                 ),
@@ -249,7 +256,7 @@ export function ModelsPage() {
             </colgroup>
             <TableHeader>
               <TableRow>
-                {["模型 ID", "上下文", "最大输出", "prompt 上限", "推理档位", "视觉", "原生工具", "1M", "倍率"].map(
+                {["模型 ID", "拥堵", "上下文", "最大输出", "prompt 上限", "推理档位", "视觉", "原生工具", "1M", "倍率"].map(
                   (label) => (
                     <TableHead key={label} className="text-center">
                       {label}
@@ -282,6 +289,54 @@ export function ModelsPage() {
                       {model.name && model.name !== model.id ? (
                         <p className="mt-0.5 truncate text-[10px] text-muted">{model.name}</p>
                       ) : null}
+                    </TableCell>
+                    <TableCell className="text-center">
+                      {!healthEnabled ? (
+                        <span
+                          className="text-muted"
+                          title="在功能页开启「拥堵探针」后显示"
+                        >
+                          —
+                        </span>
+                      ) : (
+                        (() => {
+                          const item = health[model.id.toLowerCase()];
+                          if (!item) return <span className="text-muted">无数据</span>;
+                          const label =
+                            item.status === "smooth"
+                              ? "顺畅"
+                              : item.status === "normal"
+                                ? "正常"
+                                : item.status === "busy"
+                                  ? "拥堵"
+                                  : "无数据";
+                          const tone =
+                            item.status === "smooth"
+                              ? "text-accent"
+                              : item.status === "busy"
+                                ? "text-danger"
+                                : "text-muted";
+                          const detail = [
+                            item.first_token_ms != null
+                              ? `首字 ${item.first_token_ms}ms`
+                              : "",
+                            item.queue_position != null
+                              ? `队列 ${item.queue_position}`
+                              : "",
+                            item.checked_at
+                              ? new Date(item.checked_at * 1000).toLocaleString()
+                              : "",
+                            item.error,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return (
+                            <span className={tone} title={detail || label}>
+                              {label}
+                            </span>
+                          );
+                        })()
+                      )}
                     </TableCell>
                     <TableCell className="text-center">
                       {context ? formatContext(context) : "—"}

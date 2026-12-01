@@ -51,9 +51,10 @@ JOB_LABELS = {
     "credits": "积分刷新",
     "sync": "全部刷新",
     "catalogs": "模型目录",
+    "model_health": "模型拥堵探针",
 }
 # 令牌续期不在其中：它按每个账号的到期时间排队，不对齐固定时刻
-SCHEDULED_JOBS = ("keepalive", "credits", "catalogs")
+SCHEDULED_JOBS = ("keepalive", "credits", "catalogs", "model_health")
 # 动作抛异常时补记的日志事件，按账号日志的分类前缀命名
 ACTION_FAILURE_EVENTS = {
     "profile": "keepalive_failed",
@@ -374,6 +375,8 @@ class AccountMaintenance:
         # 模型目录的刷新入口和缓存由应用工厂在创建后接上
         self.catalog_for: Optional[Callable[[str], Any]] = None
         self.catalog_cache: Any = None
+        # 模型拥堵探针的执行入口，由应用工厂接上（需要目录与账号）
+        self.model_health_probe: Optional[Callable[[], Any]] = None
 
     # -- settings ---------------------------------------------------------
 
@@ -398,6 +401,12 @@ class AccountMaintenance:
             return normalize_times(getattr(self.config, "credit_refresh_times", ""))
         if job == "catalogs":
             text = normalize_time(getattr(self.config, "catalog_refresh_time", ""))
+            return [text] if text else []
+        if job == "model_health":
+            # 探针默认关闭；只有设置页打开后才进入每日计划
+            if self.db.get_setting("model_health_probe", "0") != "1":
+                return []
+            text = normalize_time(getattr(self.config, "model_health_time", "09:00"))
             return [text] if text else []
         return []
 
@@ -613,7 +622,7 @@ class AccountMaintenance:
         """
         if (
             job not in JOB_ACTIONS
-            and job != "catalogs"
+            and job not in {"catalogs", "model_health"}
         ) or job in self._running or job in self._manual:
             return False
         self._manual.add(job)
@@ -643,6 +652,8 @@ class AccountMaintenance:
         """
         if job == "catalogs":
             return await self._run_catalogs(trigger)
+        if job == "model_health":
+            return await self._run_model_health(trigger)
         actions = JOB_ACTIONS[job]
         self._running.add(job)
         self._progress[job] = 0
@@ -832,6 +843,60 @@ class AccountMaintenance:
         finally:
             self._running.discard("catalogs")
             self._progress.pop("catalogs", None)
+
+    async def _run_model_health(self, trigger: str = "auto") -> dict[str, Any]:
+        """每天探测一次全部模型的拥堵状态；开关关闭时直接跳过。"""
+
+        self._running.add("model_health")
+        started = int(time.time())
+        label = JOB_LABELS["model_health"]
+        try:
+            enabled = self.db.get_setting("model_health_probe", "0") == "1"
+            if not enabled or self.model_health_probe is None:
+                summary = {
+                    "job": "model_health",
+                    "trigger": trigger,
+                    "label": label,
+                    "at": started,
+                    "finished": int(time.time()),
+                    "total": 0,
+                    "ok": 0,
+                    "failed": 0,
+                    "skipped": 1,
+                    "items": [],
+                    "detail": "探针未开启",
+                }
+            else:
+                result = await self.model_health_probe()
+                items = list(result.get("items") or [])
+                ok = sum(1 for item in items if item.get("status") != "unknown")
+                failed = sum(1 for item in items if item.get("status") == "unknown")
+                summary = {
+                    "job": "model_health",
+                    "trigger": trigger,
+                    "label": label,
+                    "at": started,
+                    "finished": int(result.get("finished") or time.time()),
+                    "total": len(items),
+                    "ok": ok,
+                    "failed": failed,
+                    "skipped": 0,
+                    "items": items,
+                }
+            state = self._state()
+            state.setdefault("last", {})["model_health"] = summary
+            self._save_state(state)
+            logger.info(
+                "maintenance model_health (%s): total=%s ok=%s failed=%s",
+                trigger,
+                summary["total"],
+                summary["ok"],
+                summary["failed"],
+            )
+            return summary
+        finally:
+            self._running.discard("model_health")
+            self._progress.pop("model_health", None)
 
     async def _act(
         self, action: str, record: Any, job: str, trigger: str

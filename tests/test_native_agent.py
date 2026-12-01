@@ -570,9 +570,9 @@ def test_render_messages_drops_all_images_from_text() -> None:
             },
         ]
     )
-    # 正文是纯文字：没有图片占位，也没有额外说明
+    # 历史轮的图片只留引用；最后一轮的图片随任务附带，不进正文
     assert "第一轮" in text and "第三轮" in text
-    assert "图片" not in text
+    assert text.count("[历史图片（已省略）]") == 1
     assert "[说明]" not in text
     assert "base64" not in text
 
@@ -659,8 +659,8 @@ def test_native_uploads_only_current_turn_images(config) -> None:
         create = next(payload for kind, payload in seen if kind == "create")
         parts = create["user_input"]["messages"]
         assert len([part for part in parts if part.get("type") == "image"]) == 1
-        # 历史图片不进入请求，正文保持纯文字
-        assert "图片" not in parts[0]["text_content"]
+        # 历史图片不进入请求，正文里只留引用占位
+        assert "[历史图片（已省略）]" in parts[0]["text_content"]
         assert "base64" not in parts[0]["text_content"]
 
 

@@ -52,6 +52,7 @@ from .admin import AdminStore, LoginLimiter
 from . import update as update_service
 from . import checkin as checkin_service
 from . import maintenance as maintenance_service
+from .model_health import ModelHealthStore, probe_all
 from .admin_console import create_admin_console_router
 from .api.openai_routes import create_openai_router
 from .api import responses_routes
@@ -74,7 +75,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -585,6 +586,7 @@ def create_app(
     accounts = AccountStore(db, secrets, default_concurrency=config.default_concurrency)
     api_keys = ApiKeyStore(db)
     admin = AdminStore(db)
+    health_store = ModelHealthStore(db)
     limiter = LoginLimiter()
     events = EventBus()
     checkin = checkin_service.CheckinService(
@@ -1001,6 +1003,19 @@ def create_app(
     maintenance.catalog_for = refresh_catalog
     maintenance.catalog_cache = catalog_cache
 
+    async def _probe_model_health() -> dict[str, Any]:
+        catalog_data = _model_catalog_for("", False)
+        return await probe_all(
+            config,
+            accounts,
+            health_store,
+            catalog_data,
+            global_ide=config.global_ide,
+            only=health_store.selected(),
+        )
+
+    maintenance.model_health_probe = _probe_model_health
+
     # -- account reads ---------------------------------------------------
     @app.get("/admin/api/accounts")
     def list_accounts(_: str = Depends(current_admin)) -> dict[str, Any]:
@@ -1382,6 +1397,38 @@ def create_app(
         return {"ok": True}
 
     # -- settings --------------------------------------------------------
+    class ModelHealthToggleBody(BaseModel):
+        enabled: Optional[bool] = None
+        models: Optional[list[str]] = None
+
+    @app.get("/admin/api/model-health")
+    def model_health_state(_: str = Depends(current_admin)) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "enabled": health_store.enabled(),
+            "models": health_store.selected(),
+            "checked_at": health_store.checked_at(),
+            "items": health_store.items(),
+        }
+
+    @app.post("/admin/api/model-health")
+    def model_health_toggle(
+        body: ModelHealthToggleBody, _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        if body.enabled is not None:
+            health_store.set_enabled(bool(body.enabled))
+        if body.models is not None:
+            health_store.set_selected(body.models)
+        return {
+            "ok": True,
+            "enabled": health_store.enabled(),
+            "models": health_store.selected(),
+        }
+
+    @app.post("/admin/api/model-health/run")
+    def model_health_run(_: str = Depends(current_admin)) -> dict[str, Any]:
+        return {"ok": True, "started": maintenance.start_manual("model_health")}
+
     @app.get("/admin/api/settings")
     def settings(request: Request, _: str = Depends(current_admin)) -> dict[str, Any]:
         payload = {

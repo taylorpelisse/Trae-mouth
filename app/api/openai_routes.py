@@ -34,6 +34,7 @@ from ..upstream.ide_chat import (
     map_usage,
 )
 from .. import features
+from ..image_history import ImageHistoryStore
 from . import anthropic_routes, responses_routes
 
 logger = logging.getLogger(__name__)
@@ -253,6 +254,23 @@ def _conversation_key(
         )
     )
     return str(uuid.uuid5(uuid.NAMESPACE_URL, material)), False
+
+
+def _image_scope(
+    conversation_key: str, explicit: bool, client_ip: str
+) -> str:
+    """历史图片的作用域。
+
+    隐式会话（客户端没给会话 id）只按「模型 + 首条消息 + Key」派生，
+    同一个 Key 下的两个用户用相同首句会撞到一起。这里再带上客户端 IP
+    做隔离：不同来源看不到彼此的历史图片；显式会话 id 已经能区分租户，
+    不再掺 IP，避免 IP 变化导致图片引用突然丢失。
+    """
+
+    if explicit or not client_ip:
+        return conversation_key
+    material = "trae-mouth-image-v1\x1f" + conversation_key + "\x1f" + client_ip
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def _requested_account_id(payload: ChatRequest, request: Request) -> str:
@@ -1217,6 +1235,7 @@ def create_openai_router(
         )
     native_store = native_agent.NativeSessionStore(accounts.db)
     history_store = native_agent.NativeHistoryStore(accounts.db)
+    image_store = ImageHistoryStore(accounts.db)
 
     async def _native_bill_fetch(
         token: str, session_id: str
@@ -1684,13 +1703,32 @@ def create_openai_router(
         except RuntimeError:
             pass
 
+    def _has_images(messages: Any) -> bool:
+        for message in messages or []:
+            if not isinstance(message, Mapping):
+                continue
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if isinstance(part, Mapping) and str(
+                    part.get("type") or ""
+                ).lower() in {"image_url", "image", "input_image"}:
+                    return True
+        return False
+
+    def _image_media_type(url: Any) -> str:
+        parsed = ide_upload.parse_data_url(url)
+        return parsed[0] if parsed else "image/png"
+
     def _native_enabled(payload: ChatRequest, web: bool) -> bool:
         # 图片由 _open_native 先上传换取引用编号；上传失败会抛
-        # NativeUnavailable 自动退回 IDE 通道。
+        # NativeUnavailable 自动退回 IDE 通道。没有工具但带图片时也走原生，
+        # 这样历史图片可以用 view_image 回灌。
         return (
             bool(getattr(config, "native_tools", False))
             and not web
-            and bool(payload.tools)
+            and (bool(payload.tools) or _has_images(payload.messages))
             and payload.tool_choice != "none"
         )
 
@@ -1701,12 +1739,17 @@ def create_openai_router(
         resolved: Mapping[str, Any],
         payload: ChatRequest,
         conversation_key: str,
+        image_key: str,
         effective_effort: str,
         request_id: str,
     ) -> AsyncIterator[dict[str, Any]]:
         """打开原生工具通道；不可用时抛 NativeUnavailable 交给文本通道。"""
 
         server_history = bool(getattr(config, "native_server_history", False))
+        history_images = image_store.list(
+            image_key,
+            ttl=int(getattr(config, "image_history_ttl", 0) or 0),
+        )
 
         def reset_native_state() -> None:
             # 任务没建成或整体失败：服务端历史可能与本地记录对不上，一并丢掉
@@ -1726,6 +1769,10 @@ def create_openai_router(
         entries, back_map = native_agent.tool_payload(
             payload.tools, native_choice
         )
+        # 带图片的会话额外注入网关自己的 view_image：历史图片在正文里只留
+        # 引用，模型需要时调用它把图片内容回灌给上游。
+        if _has_images(payload.messages) or history_images:
+            entries = entries + [native_agent.view_image_entry()]
         if not entries:
             raise native_agent.NativeUnavailable("no usable tool definitions")
         # 上游自带内置 Task 子代理，模型会优先用它；提前认出客户端声明的
@@ -1814,7 +1861,13 @@ def create_openai_router(
             prompt = native_agent.render_messages(
                 replay_messages,
                 int(getattr(config, "native_history_chars", 0) or 0),
+                image_refs=history_images,
             )
+            if history_images:
+                prompt += (
+                    "\n\n（历史图片用 [历史图片 #n] 标注；需要查看时调用 "
+                    "view_image(index=n)。）"
+                )
             prompt += native_agent.prompt_rules(
                 native_choice, payload.parallel_tool_calls, entries
             )
@@ -1822,6 +1875,7 @@ def create_openai_router(
             # 只上传最后一条用户消息里的图片：历史图片已在正文留省略标记，
             # 重复上传会让模型把它们当成本轮附件（实测会答错图片数量和颜色）。
             image_ids: list[str] = []
+            uploaded_images: list[tuple[str, str]] = []
             for url in dict.fromkeys(
                 ide_chat.collect_image_urls(
                     [
@@ -1847,6 +1901,9 @@ def create_openai_router(
                 if not image_id:
                     raise native_agent.NativeUnavailable("image upload failed")
                 image_ids.append(image_id)
+                uploaded_images.append((image_id, _image_media_type(url)))
+            if uploaded_images:
+                image_store.append(image_key, uploaded_images)
             body = native_agent.build_create_body(
                 resolved,
                 config,
@@ -1977,6 +2034,113 @@ def create_openai_router(
                             tail.append(event)
                             continue
                         yield event
+
+                    # 网关自己的 view_image：历史图片只留引用，模型要查看时
+                    # 直接把图片编号回灌到工具结果里，不交给下游客户端。
+                    view_calls: list[tuple[dict[str, Any], str]] = []
+                    other_calls: list[dict[str, Any]] = []
+                    for item in final["turn"].pending or []:
+                        if not isinstance(item, Mapping) or not item.get("name"):
+                            continue
+                        client_name, client_args = native_agent.client_call(
+                            str(item.get("name")),
+                            str(item.get("arguments") or "{}"),
+                            back_map,
+                        )
+                        if client_name == native_agent.VIEW_IMAGE_NAME:
+                            view_calls.append((dict(item), client_args))
+                        else:
+                            other_calls.append(dict(item))
+                    if view_calls and not other_calls:
+                        try:
+                            last = final["turn"]
+                            reply = native_agent.NativeTurn(
+                                conversation_id=last.conversation_id,
+                                session_id=last.session_id,
+                                task_id=last.task_id,
+                                agent_run_id=last.agent_run_id,
+                                request_seq=last.request_seq + 1,
+                            )
+                            reply.history_ids = turn.history_ids
+                            contents: dict[str, str] = {}
+                            images: dict[str, list[dict[str, Any]]] = {}
+                            for item, client_args in view_calls:
+                                call_id = str(item.get("id") or "")
+                                index = 0
+                                try:
+                                    args = json.loads(client_args or "{}")
+                                    if isinstance(args, Mapping):
+                                        index = int(args.get("index") or 0)
+                                except (ValueError, TypeError):
+                                    index = 0
+                                ref = image_store.get(image_key, index)
+                                if ref:
+                                    contents[call_id] = f"已查看历史图片 #{index}"
+                                    images[call_id] = [
+                                        {
+                                            "url": ref["image_id"],
+                                            "media_type": ref["media_type"],
+                                        }
+                                    ]
+                                else:
+                                    contents[call_id] = f"没有找到历史图片 #{index}"
+                            body = native_agent.build_commit_body(
+                                conversation_id=last.conversation_id,
+                                task_id=last.task_id,
+                                request_seq=reply.request_seq,
+                                pending=[item for item, _ in view_calls],
+                                contents=contents,
+                                user_id=record.user_id,
+                                device_id=device.device_id,
+                                images=images,
+                            )
+                            await native_agent.gate(
+                                record.id,
+                                float(
+                                    getattr(config, "native_interval", 0) or 0
+                                ),
+                            )
+                            source = native_agent.adapt(
+                                native_agent.stream_native(
+                                    config,
+                                    secrets.token,
+                                    record.user_id,
+                                    device,
+                                    body,
+                                    native_agent.COMMIT_PATH,
+                                    transport=transport,
+                                    client=async_client,
+                                ),
+                                reply,
+                                back_map,
+                                subagent,
+                            )
+                            try:
+                                head, ok = await _preflight(source)
+                            except BaseException:
+                                await source.aclose()
+                                raise
+                            if not ok:
+                                await source.aclose()
+                                raise native_agent.NativeUnavailable(
+                                    "view_image turn finished without payload"
+                                )
+                            source = _chain_events(head, source)
+                        except Exception as exc:
+                            logger.warning(
+                                "native view_image failed, finishing the turn: %s",
+                                exc,
+                            )
+                            for event in tail:
+                                yield event
+                            return
+                        final["turn"] = reply
+                        final["missing"] = (
+                            final["missing"] or reply.missing_history
+                        )
+                        rounds += 1
+                        continue
+
                     unsupported = (
                         native_agent.unsupported_calls(
                             final["turn"], back_map, subagent
@@ -2122,6 +2286,7 @@ def create_openai_router(
         conversation_key, explicit_key = _conversation_key(
             payload, request, auth.key_id or auth.name
         )
+        image_key = _image_scope(conversation_key, explicit_key, client_ip)
         # 带工具结果的轮次允许直接收尾：客户端常在每轮都传
         # tool_choice=required，模型拿到结果后正常回答，此时再强制
         # 调用会被判成“没调工具”，进而换号重建任务。
@@ -2333,6 +2498,7 @@ def create_openai_router(
                             resolved,
                             payload,
                             conversation_key,
+                            image_key,
                             effective_effort,
                             request_id,
                         )
