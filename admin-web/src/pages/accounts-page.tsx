@@ -1,0 +1,1988 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CheckCircle2,
+  CircleAlert,
+  ClipboardCopy,
+  Download,
+  FolderInput,
+  GripVertical,
+  Keyboard,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  Power,
+  RefreshCw,
+  ScrollText,
+  Search,
+  Trash2,
+  UserRound,
+} from "lucide-react";
+import { toast } from "sonner";
+import { apiDelete, apiGet, apiPatch, apiPost, queryString } from "../lib/api";
+import type { Account, CheckinAutoStatus, CreditSummary } from "../lib/types";
+import {
+  copyText,
+  daysUntil,
+  formatNumber,
+  formatTime,
+} from "../lib/format";
+import { cn } from "../lib/cn";
+import { Badge, Progress } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  SheetContent,
+} from "../components/ui/dialog";
+import { EmptyState, PageHeader } from "../components/ui/feedback";
+import { IconAction } from "../components/ui/icon-action";
+import { Input } from "../components/ui/input";
+import { Label } from "../components/ui/label";
+import { Switch } from "../components/ui/switch";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
+import { TableSkeleton } from "../components/ui/skeleton";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "../components/ui/tooltip";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "../components/ui/table";
+
+type AccountList = { ok: boolean; accounts: Account[] };
+type ImportCode = {
+  ok: boolean;
+  code: string;
+  expires_at: number;
+  relay: string;
+  bundle_url: string;
+  oneclick_url: string;
+  command: string;
+};
+
+// 拖拽排序的视觉状态：dy 是被拖动行相对原位的位移，其余行按 to 让位
+type AccountDragView = {
+  id: string;
+  from: number;
+  to: number;
+  dy: number;
+  height: number;
+};
+
+// 名称列与操作列等宽，其余六列平分剩下的宽度。
+// 固定布局表格不解析「百分比 ± 像素」的写法，这里只能用纯百分比。
+const WIDE_COLUMN_WIDTH = "17.9%";
+const SHARED_COLUMN_WIDTH = "10.7%";
+const ACCOUNT_COLUMNS: { label: string; width?: string }[] = [
+  { label: "名称", width: WIDE_COLUMN_WIDTH },
+  { label: "权限", width: SHARED_COLUMN_WIDTH },
+  { label: "备注", width: SHARED_COLUMN_WIDTH },
+  { label: "UID", width: SHARED_COLUMN_WIDTH },
+  { label: "状态", width: SHARED_COLUMN_WIDTH },
+  { label: "积分余额", width: SHARED_COLUMN_WIDTH },
+  { label: "有效期", width: SHARED_COLUMN_WIDTH },
+  { label: "操作", width: WIDE_COLUMN_WIDTH },
+];
+
+const STATUS_OPTIONS = [
+  { value: "all", label: "全部" },
+  { value: "ok", label: "正常" },
+  { value: "cooling", label: "冷却" },
+  { value: "error", label: "异常" },
+  { value: "attention", label: "注意" },
+];
+
+function accountHealth(account: Account) {
+  if (account.status === "disabled") {
+    return { key: "attention", label: "已停用", detail: "已停用", tone: "muted" as const };
+  }
+  if (account.status === "cooldown") {
+    return {
+      key: "cooling",
+      label: "冷却中",
+      detail: account.status_reason || "风控/配额冷却",
+      tone: "warning" as const,
+    };
+  }
+  if (
+    account.status === "relogin_required" ||
+    account.status === "invalid" ||
+    account.last_error
+  ) {
+    return {
+      key: "error",
+      label: "异常",
+      detail: account.last_error || account.status_reason || "需要重新登录",
+      tone: "danger" as const,
+    };
+  }
+  return { key: "ok", label: "正常", detail: "可用", tone: "success" as const };
+}
+
+function AccountValidity({ account }: { account: Account }) {
+  const days = daysUntil(account.token_expires_at);
+  if (days === null) {
+    return <span className="text-muted">—</span>;
+  }
+  const expired = days <= 0;
+  const warning = !expired && days <= 7;
+  return (
+    <div className="mx-auto w-28 text-center">
+      <p className={expired ? "text-danger" : warning ? "text-warning" : "text-ink"}>
+        {expired ? "已过期" : `剩余 ${days} 天`}
+      </p>
+      <Progress
+        value={Math.min(100, Math.max(0, (days / 14) * 100))}
+        className="mt-1"
+        indicatorClassName={expired ? "bg-danger" : warning ? "bg-warning" : "bg-success"}
+      />
+    </div>
+  );
+}
+
+/** 距到期多久：1 天内按小时，更久按天，不带空格。 */
+function describeExpiry(expireAt: number): string {
+  const seconds = expireAt - Date.now() / 1000;
+  if (seconds <= 0) return "已过期";
+  const hours = Math.floor(seconds / 3600);
+  if (hours < 1) return "不到1小时";
+  if (hours < 24) return `${hours}小时`;
+  return `${Math.floor(hours / 24)}天`;
+}
+
+export function AccountsPage() {
+  const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [addOpen, setAddOpen] = useState(false);
+  const [detail, setDetail] = useState<Account | null>(null);
+  const [editing, setEditing] = useState<Account | null>(null);
+  const [deleting, setDeleting] = useState<Account | null>(null);
+  const [powerFor, setPowerFor] = useState<Account | null>(null);
+  const [modelOnly, setModelOnly] = useState(true);
+  const [checkinOpen, setCheckinOpen] = useState(false);
+  const [logsFor, setLogsFor] = useState<Account | null>(null);
+  const [dragView, setDragView] = useState<AccountDragView | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
+  // 长按计时与 window 监听器的清理入口，组件卸载时兜底
+  const pressCleanup = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => pressCleanup.current?.(), []);
+
+  const accountsQuery = useQuery({
+    queryKey: ["admin", "accounts"],
+    queryFn: () => apiGet<AccountList>("/accounts"),
+    refetchInterval: 30_000,
+  });
+  const creditsQuery = useQuery({
+    queryKey: ["admin", "credits"],
+    queryFn: () =>
+      apiGet<
+        CreditSummary & {
+          accounts?: {
+            account_id: string;
+            balance: number;
+            plan?: string;
+            /** 14 天内会过期的权益包，按到期时间升序 */
+            expiring?: { name: string; remaining: number; expire_at: number }[];
+          }[];
+        }
+      >(
+        "/credits",
+        { silent: true },
+      ),
+    refetchInterval: 60_000,
+  });
+  const detailQuery = useQuery({
+    queryKey: ["admin", "account-detail", detail?.id],
+    queryFn: () =>
+      apiGet<{
+        ok: boolean;
+        account: Account;
+        device: Record<string, unknown> | null;
+      }>(`/accounts/${detail?.id}`, { silent: true }),
+    enabled: Boolean(detail?.id),
+    staleTime: 10_000,
+  });
+
+  const accounts = accountsQuery.data?.accounts ?? [];
+  const credits = new Map(
+    (creditsQuery.data?.accounts ?? []).map((item) => [item.account_id, item.balance]),
+  );
+  const creditPlans = new Map(
+    (creditsQuery.data?.accounts ?? [])
+      .filter((item) => item.plan)
+      .map((item) => [item.account_id, item.plan as string]),
+  );
+  const expiringCredits = new Map(
+    (creditsQuery.data?.accounts ?? [])
+      .filter((item) => item.expiring?.length)
+      .map((item) => [item.account_id, item.expiring ?? []]),
+  );
+  const powerDisabled = Boolean(
+    powerFor &&
+      (powerFor.status === "disabled" ||
+        powerFor.model_requests_enabled === false),
+  );
+  const deviceInfo = (detailQuery.data?.device ?? {}) as Record<string, unknown>;
+  const memoryMb = Math.round(Number(deviceInfo.memory || 0) / 1024 / 1024);
+  const cpuText =
+    [deviceInfo.cpu_brand, deviceInfo.cpu_model].filter(Boolean).join(" ") ||
+    String(deviceInfo.cpu || "—");
+
+  const filtered = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return accounts.filter((account) => {
+      if (term) {
+        const haystack = [
+          account.label,
+          account.username,
+          account.user_id,
+          account.id,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(term)) return false;
+      }
+      if (statusFilter !== "all" && accountHealth(account).key !== statusFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [accounts, search, statusFilter]);
+
+  // 搜索或状态筛选生效时列表不是完整顺序，不开放拖动
+  const sortable = !search.trim() && statusFilter === "all";
+
+  const reorderAccounts = useMutation({
+    mutationFn: (ids: string[]) => apiPost("/accounts/order", { ids }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+    },
+    onError: (error: Error) => {
+      toast.error(error.message);
+      queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+    },
+  });
+
+  // 长按 260ms 激活拖动；激活前位移超过 8px 视为滚动，取消长按
+  function beginSort(event: React.PointerEvent<HTMLButtonElement>, accountId: string) {
+    if (!sortable || filtered.length < 2) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    pressCleanup.current?.();
+    // 多指同时按到两行时，丢弃上一段拖拽的视觉状态
+    setDragView(null);
+
+    const from = filtered.findIndex((item) => item.id === accountId);
+    if (from < 0) return;
+    const pointerId = event.pointerId;
+    const handle = event.currentTarget;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let timer = 0;
+    let active = false;
+    let dy = 0;
+    let to = from;
+    let metrics: { tops: number[]; heights: number[] } | null = null;
+
+    function cleanup() {
+      window.clearTimeout(timer);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      document.body.classList.remove("account-sorting");
+      // 指针移出窗口再松手也能收到 pointerup
+      if (handle.hasPointerCapture(pointerId)) {
+        handle.releasePointerCapture(pointerId);
+      }
+      if (pressCleanup.current === cleanup) pressCleanup.current = null;
+    }
+
+    function activate() {
+      const rows = filtered.map((item) => rowRefs.current.get(item.id));
+      if (rows.some((row) => !row)) return;
+      const rects = (rows as HTMLTableRowElement[]).map((row) =>
+        row.getBoundingClientRect(),
+      );
+      metrics = {
+        tops: rects.map((rect) => rect.top),
+        heights: rects.map((rect) => rect.height),
+      };
+      active = true;
+      document.body.classList.add("account-sorting");
+      setDragView({
+        id: accountId,
+        from,
+        to: from,
+        dy: 0,
+        height: rects[from].height,
+      });
+    }
+
+    function onMove(moveEvent: PointerEvent) {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (!active) {
+        if (
+          Math.abs(moveEvent.clientY - startY) > 8 ||
+          Math.abs(moveEvent.clientX - startX) > 8
+        ) {
+          cleanup();
+        }
+        return;
+      }
+      if (!metrics) return;
+      moveEvent.preventDefault();
+      dy = moveEvent.clientY - startY;
+      const center = metrics.tops[from] + metrics.heights[from] / 2 + dy;
+      to = from;
+      while (
+        to < metrics.tops.length - 1 &&
+        center > metrics.tops[to + 1] + metrics.heights[to + 1] / 2
+      ) {
+        to += 1;
+      }
+      while (to > 0 && center < metrics.tops[to - 1] + metrics.heights[to - 1] / 2) {
+        to -= 1;
+      }
+      setDragView({ id: accountId, from, to, dy, height: metrics.heights[from] });
+    }
+
+    function onUp(upEvent: PointerEvent) {
+      if (upEvent.pointerId !== pointerId) return;
+      const target = to;
+      const commit = active && to !== from;
+      cleanup();
+      if (!commit) {
+        setDragView(null);
+        return;
+      }
+      finishSort(accountId, from, target);
+    }
+
+    function onCancel(cancelEvent: PointerEvent) {
+      if (cancelEvent.pointerId !== pointerId) return;
+      cleanup();
+      setDragView(null);
+    }
+
+    pressCleanup.current = cleanup;
+    try {
+      handle.setPointerCapture(pointerId);
+    } catch {
+      // 指针已失效时忽略，仍然靠 window 监听兜底
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    timer = window.setTimeout(activate, 260);
+  }
+
+  // 落位：先按新顺序改本地缓存，再补一段反位移动画，最后写回后端
+  function finishSort(accountId: string, from: number, to: number) {
+    const ids = filtered.map((item) => item.id);
+    if (from < 0 || from >= ids.length) {
+      setDragView(null);
+      return;
+    }
+    const next = [...ids];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+
+    const row = rowRefs.current.get(accountId);
+    const first = row?.getBoundingClientRect();
+    flushSync(() => {
+      setDragView(null);
+      queryClient.setQueryData<AccountList>(["admin", "accounts"], (current) => {
+        if (!current) return current;
+        const byId = new Map(current.accounts.map((item) => [item.id, item]));
+        const ordered = next
+          .map((id) => byId.get(id))
+          .filter((item): item is Account => Boolean(item));
+        // 旧快照里没参与排序的账号（比如刚被导入）保持原顺序接在后面
+        const untouched = current.accounts.filter((item) => !next.includes(item.id));
+        return { ...current, accounts: [...ordered, ...untouched] };
+      });
+    });
+    if (row && first) {
+      const delta = first.top - row.getBoundingClientRect().top;
+      if (delta) {
+        row.style.transition = "none";
+        row.style.transform = `translateY(${delta}px)`;
+        row.style.position = "relative";
+        row.style.zIndex = "20";
+        window.requestAnimationFrame(() => {
+          row.style.transition = "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
+          row.style.transform = "";
+          window.setTimeout(() => {
+            row.style.transition = "";
+            row.style.position = "";
+            row.style.zIndex = "";
+          }, 220);
+        });
+      }
+    }
+    reorderAccounts.mutate(next);
+  }
+
+  // 两个批量刷新都在后台按错峰间隔进行，这里只提示已开始，列表会定时自动刷新
+  const refreshCredits = useMutation({
+    mutationFn: () => apiPost("/credits?refresh=1"),
+    onSuccess: () => {
+      toast.success("已开始刷新积分，按错峰间隔在后台进行，稍后自动更新");
+      queryClient.invalidateQueries({ queryKey: ["admin", "credits"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const refreshAll = useMutation({
+    mutationFn: () => apiPost("/accounts/refresh-all"),
+    onSuccess: () => {
+      toast.success("已开始刷新令牌、资料和积分，按错峰间隔在后台进行");
+      queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
+  const toggleStatus = useMutation({
+    mutationFn: ({
+      account,
+      disable,
+      modelOnly,
+    }: {
+      account: Account;
+      disable: boolean;
+      modelOnly: boolean;
+    }) =>
+      apiPatch(
+        `/accounts/${account.id}`,
+        !disable
+          ? { disabled: false, model_requests_enabled: true }
+          : modelOnly
+            // 只停模型请求：账号保持启用，签到、续期与积分照常
+            ? { model_requests_enabled: false }
+            : { disabled: true },
+      ),
+    onSuccess: (_, { disable, modelOnly }) => {
+      toast.success(
+        !disable
+          ? "账号已启用"
+          : modelOnly
+            ? "已停用模型请求，签到继续"
+            : "账号已停用",
+      );
+      setPowerFor(null);
+      queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const refreshToken = useMutation({
+    mutationFn: (account: Account) => apiPost(`/accounts/${account.id}/refresh`),
+    onSuccess: () => {
+      toast.success("令牌已刷新");
+      queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const deleteAccount = useMutation({
+    mutationFn: (account: Account) => apiDelete(`/accounts/${account.id}`),
+    onSuccess: () => {
+      toast.success("账号已删除");
+      setDeleting(null);
+      queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
+  return (
+    <>
+      <PageHeader
+        title="账号"
+        description="管理 Trae Mouth 使用的 Trae 账号，状态每 30 秒刷新"
+        actions={
+          <>
+            <Button
+              variant="outline"
+              disabled={refreshCredits.isPending}
+              onClick={() => refreshCredits.mutate()}
+            >
+              <RefreshCw className={cn("h-4 w-4", refreshCredits.isPending && "animate-spin")} />
+              刷新积分
+            </Button>
+            <Button
+              variant="outline"
+              disabled={refreshAll.isPending}
+              onClick={() => refreshAll.mutate()}
+            >
+              <RefreshCw className={cn("h-4 w-4", refreshAll.isPending && "animate-spin")} />
+              刷新令牌
+            </Button>
+            <Button variant="outline" onClick={() => setCheckinOpen(true)}>
+              <CheckCircle2 className="h-4 w-4" />
+              每日签到
+            </Button>
+            <Button onClick={() => setAddOpen(true)}>
+              <Plus className="h-4 w-4" />
+              添加账号
+            </Button>
+          </>
+        }
+      />
+
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <div className="relative w-64">
+          <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+          <Input
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="搜索名称 / 备注 / UID"
+            aria-label="搜索账号"
+            className="pl-9"
+          />
+        </div>
+        <Select value={statusFilter} onValueChange={setStatusFilter}>
+          <SelectTrigger className="w-36" aria-label="状态筛选">
+            <SelectValue placeholder="状态" />
+          </SelectTrigger>
+          <SelectContent>
+            {STATUS_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <p className="ml-auto text-13 text-muted">共 {filtered.length} 个账号</p>
+      </div>
+
+      {accountsQuery.isLoading ? (
+        <TableSkeleton columns={8} />
+      ) : filtered.length === 0 ? (
+        <EmptyState
+          title={accounts.length ? "没有匹配的账号" : "暂无账号"}
+          description={
+            accounts.length
+              ? "调整搜索词或状态筛选后重试。"
+              : "通过「添加账号」创建登录码或手动导入 token。"
+          }
+          action={
+            accounts.length ? undefined : (
+              <Button onClick={() => setAddOpen(true)}>
+                <Plus className="h-4 w-4" />
+                添加账号
+              </Button>
+            )
+          }
+        />
+      ) : (
+        <div className="overflow-hidden rounded-card border border-border bg-card">
+          <Table className="table-fixed">
+            <TableHeader>
+              <TableRow>
+                {ACCOUNT_COLUMNS.map((column) => (
+                  <TableHead
+                    key={column.label}
+                    className="text-center"
+                    style={column.width ? { width: column.width } : undefined}
+                  >
+                    {column.label}
+                  </TableHead>
+                ))}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {filtered.map((account, index) => {
+                const health = accountHealth(account);
+                const plan = account.plan || creditPlans.get(account.id) || "";
+                const dragging = dragView?.id === account.id;
+                const powerOff =
+                  account.status === "disabled" ||
+                  account.model_requests_enabled === false;
+                let shift = 0;
+                if (dragView && !dragging) {
+                  if (index > dragView.from && index <= dragView.to) {
+                    shift = -dragView.height;
+                  } else if (index < dragView.from && index >= dragView.to) {
+                    shift = dragView.height;
+                  }
+                }
+                return (
+                  <TableRow
+                    key={account.id}
+                    ref={(node) => {
+                      if (node) rowRefs.current.set(account.id, node);
+                      else rowRefs.current.delete(account.id);
+                    }}
+                    className={cn(
+                      dragging && "relative z-20 bg-card shadow-lg hover:bg-card",
+                      dragView && !dragging && "transition-transform duration-150 ease-out",
+                    )}
+                    style={
+                      dragging && dragView
+                        ? { transform: `translateY(${dragView.dy}px)` }
+                        : shift
+                          ? { transform: `translateY(${shift}px)` }
+                          : undefined
+                    }
+                  >
+                    <TableCell className="text-center font-medium text-ink">
+                      {account.username || account.label || "未命名"}
+                    </TableCell>
+                    <TableCell className="text-center">
+                      {plan ? (
+                        <Badge
+                          variant={plan.toLowerCase() === "free" ? "muted" : "accent"}
+                        >
+                          {plan}
+                        </Badge>
+                      ) : (
+                        "—"
+                      )}
+                    </TableCell>
+                    <TableCell className="max-w-[120px] truncate text-center text-muted">
+                      {account.note || "—"}
+                    </TableCell>
+                    <TableCell className="truncate text-center font-mono text-xs text-muted">
+                      {account.user_id || account.id}
+                    </TableCell>
+                    <TableCell className="text-center">
+                      <span
+                        className="inline-flex items-center gap-1.5"
+                        title={health.detail}
+                      >
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 rounded-full",
+                            health.tone === "success"
+                              ? "bg-success"
+                              : health.tone === "warning"
+                                ? "bg-warning"
+                                : health.tone === "danger"
+                                  ? "bg-danger"
+                                  : "bg-muted",
+                          )}
+                        />
+                        {health.label}
+                        {account.status !== "disabled" &&
+                        account.model_requests_enabled === false ? (
+                          <span className="text-muted">·仅签到</span>
+                        ) : null}
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-center tabular-nums">
+                      {credits.has(account.id) ? (
+                        <span className="inline-flex items-center justify-center gap-1">
+                          {formatNumber(credits.get(account.id))}
+                          {expiringCredits.get(account.id)?.length ? (
+                            <TooltipProvider delayDuration={100}>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="14 天内过期的积分"
+                                    className="text-warning transition-colors hover:text-danger"
+                                  >
+                                    <CircleAlert className="h-3.5 w-3.5" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent
+                                  side="left"
+                                  className="rounded-[24px] px-3.5 py-3"
+                                >
+                                  <p className="text-xs font-medium text-ink">
+                                    临期积分
+                                  </p>
+                                  <ul className="mt-2 flex flex-col gap-1.5 text-xs text-muted tabular-nums">
+                                    {(expiringCredits.get(account.id) ?? []).map((item) => (
+                                      <li key={`${item.name}-${item.expire_at}`}>
+                                        {describeExpiry(item.expire_at)}·
+                                        {formatNumber(item.remaining)}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </TooltipContent>
+                              </Tooltip>
+                            </TooltipProvider>
+                          ) : null}
+                        </span>
+                      ) : (
+                        "—"
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <AccountValidity account={account} />
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center justify-center gap-1">
+                        <IconAction
+                          label={
+                            sortable
+                              ? "长按拖动排序"
+                              : "清除搜索与筛选后可拖动排序"
+                          }
+                          className={cn(
+                            "touch-none select-none",
+                            sortable
+                              ? "cursor-grab active:cursor-grabbing"
+                              : "cursor-not-allowed opacity-40",
+                            dragging && "text-accent",
+                          )}
+                          onPointerDown={(event) => beginSort(event, account.id)}
+                        >
+                          <GripVertical className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction
+                          label="详情"
+                          onClick={() => setDetail(account)}
+                        >
+                          <UserRound className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction
+                          label="账号日志"
+                          onClick={() => setLogsFor(account)}
+                        >
+                          <ScrollText className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction label="编辑备注" onClick={() => setEditing(account)}>
+                          <Pencil className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction
+                          label={powerOff ? "启用账号" : "停用账号"}
+                          className={
+                            powerOff
+                              ? "text-warning hover:text-warning"
+                              : undefined
+                          }
+                          onClick={() => {
+                            setModelOnly(true);
+                            setPowerFor(account);
+                          }}
+                        >
+                          <Power className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction
+                          label="刷新令牌"
+                          disabled={!account.has_refresh_token || refreshToken.isPending}
+                          onClick={() => refreshToken.mutate(account)}
+                        >
+                          <RefreshCw className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction
+                          label="删除账号"
+                          className="text-danger hover:text-danger"
+                          onClick={() => setDeleting(account)}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </IconAction>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+
+      <AddAccountDialog
+        open={addOpen}
+        onOpenChange={setAddOpen}
+        accounts={accounts}
+        onAdded={() => {
+          queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+          setAddOpen(false);
+        }}
+      />
+
+      <Dialog open={Boolean(detail)} onOpenChange={(open) => !open && setDetail(null)}>
+        <SheetContent>
+          {detail ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>{detail.username || detail.label || "账号详情"}</DialogTitle>
+                <DialogDescription>
+                  仅展示公开字段；token 与设备私钥不下发到前端
+                </DialogDescription>
+              </DialogHeader>
+              <dl className="mt-6 divide-y divide-border/70 text-13">
+                {[
+                  ["ID", detail.id],
+                  ["名称", detail.username || "—"],
+                  ["备注", detail.note || "—"],
+                  ["UID", detail.user_id || "—"],
+                  ["版本", detail.edition || "—"],
+                  ["Host", detail.host || "—"],
+                  ["Plan", detail.plan || "—"],
+                  ["状态", accountHealth(detail).label],
+                  ["并发限制", String(detail.concurrency_limit)],
+                  ["token 有效期", formatTime(detail.token_expires_at)],
+                  ["refresh 有效期", formatTime(detail.refresh_expires_at)],
+                  ["最近使用", formatTime(detail.last_used_at)],
+                  ["最近刷新", formatTime(detail.last_refreshed_at)],
+                  ["refresh token", detail.has_refresh_token ? "已保存" : "缺失"],
+                  ["最近错误", detail.last_error || "—"],
+                ].map(([label, value]) => (
+                  <div key={String(label)} className="flex items-start justify-between gap-4 py-2.5">
+                    <dt className="shrink-0 text-muted">{label}</dt>
+                    <dd className="break-all text-right text-ink">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+              <div className="mt-6 border-t border-border pt-4">
+                <h3 className="text-13 font-medium text-ink">模拟设备信息</h3>
+                <dl className="mt-2 divide-y divide-border/70 text-13">
+                  {[
+                    ["设备名称", deviceInfo.device_name || "—"],
+                    ["设备型号", deviceInfo.device_model || "—"],
+                    ["设备厂商", deviceInfo.device_manufacturer || "—"],
+                    ["设备 ID", deviceInfo.device_id || "—"],
+                    ["Machine ID", deviceInfo.machine_id || "—"],
+                    ["设备类型", deviceInfo.device_type || "—"],
+                    ["平台", deviceInfo.platform || "—"],
+                    ["平台码", deviceInfo.platform_code || "—"],
+                    ["操作系统", deviceInfo.os_name || "—"],
+                    ["OS 版本", deviceInfo.os_version || "—"],
+                    ["内核", deviceInfo.os_kernel || "—"],
+                    ["CPU", cpuText],
+                    ["CPU 核心", String(deviceInfo.cpu_count || "—")],
+                    [
+                      "内存",
+                      memoryMb ? `${(memoryMb / 1024).toFixed(0)} GB` : "—",
+                    ],
+                    [
+                      "屏幕",
+                      deviceInfo.screen_width && deviceInfo.screen_height
+                        ? `${deviceInfo.screen_width} x ${deviceInfo.screen_height}`
+                        : "—",
+                    ],
+                    ["语言", deviceInfo.language || "—"],
+                    [
+                      "IDE 版本",
+                      deviceInfo.ide_version
+                        ? `${deviceInfo.ide_version} / ${deviceInfo.ide_version_code || "—"}`
+                        : "—",
+                    ],
+                    ["应用版本", deviceInfo.app_version || "—"],
+                    ["设备公钥", deviceInfo.public_key ? "已生成" : "缺失"],
+                  ].map(([label, value]) => (
+                    <div
+                      key={String(label)}
+                      className="flex items-start justify-between gap-4 py-2.5"
+                    >
+                      <dt className="shrink-0 text-muted">{String(label)}</dt>
+                      <dd className="break-all text-right text-ink">{String(value)}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            </>
+          ) : null}
+        </SheetContent>
+      </Dialog>
+
+      <EditAccountDialog
+        account={editing}
+        onClose={() => setEditing(null)}
+        onSaved={() => {
+          setEditing(null);
+          queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+        }}
+      />
+
+      <Dialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeleting(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>删除账号</DialogTitle>
+            <DialogDescription>
+              确认删除「{deleting?.username || deleting?.label || deleting?.id}」？
+              该操作不可撤销，账号的 token 与设备信息会一并移除。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleting(null)}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              disabled={deleteAccount.isPending}
+              onClick={() => deleting && deleteAccount.mutate(deleting)}
+            >
+              确认删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(powerFor)} onOpenChange={(open) => !open && setPowerFor(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{powerDisabled ? "启用账号" : "停用账号"}</DialogTitle>
+            <DialogDescription>
+              {powerDisabled
+                ? `启用「${powerFor?.username || powerFor?.label || powerFor?.id || ""}」后恢复参与模型请求，签到与令牌刷新照常。`
+                : `停用「${powerFor?.username || powerFor?.label || powerFor?.id || ""}」后不再参与模型请求。`}
+            </DialogDescription>
+          </DialogHeader>
+          {powerDisabled ? null : (
+            <div className="flex items-start justify-between gap-4 rounded-tile border border-border bg-canvas px-3 py-2.5">
+              <div className="min-w-0">
+                <p className="text-13 text-ink">仅停用账号模型请求</p>
+                <p className="mt-0.5 text-xs text-muted">
+                  开启后只停模型请求，签到、令牌刷新与积分照常；关闭则账号完全停用。
+                </p>
+              </div>
+              <Switch
+                checked={modelOnly}
+                onCheckedChange={setModelOnly}
+                aria-label="仅停用账号模型请求"
+              />
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPowerFor(null)}>
+              取消
+            </Button>
+            <Button
+              variant={powerDisabled ? "default" : "danger"}
+              disabled={toggleStatus.isPending}
+              onClick={() =>
+                powerFor &&
+                toggleStatus.mutate({
+                  account: powerFor,
+                  disable: !powerDisabled,
+                  modelOnly,
+                })
+              }
+            >
+              {powerDisabled ? "启用" : "停用"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <AccountLogsDialog account={logsFor} onClose={() => setLogsFor(null)} />
+
+      <CheckinDialog
+        open={checkinOpen}
+        onOpenChange={setCheckinOpen}
+        accounts={accounts}
+      />
+    </>
+  );
+}
+
+type AccountEvent = {
+  id: number;
+  event: string;
+  detail: string;
+  created_at: number;
+};
+
+type AccountEventPage = {
+  ok: boolean;
+  events: AccountEvent[];
+  counts: Record<string, number>;
+  has_more: boolean;
+};
+
+const LOG_PAGE_SIZE = 50;
+const LOG_POLL_MS = 15_000;
+
+const LOG_CATEGORIES = [
+  { value: "", label: "全部" },
+  { value: "checkin", label: "签到" },
+  { value: "token", label: "续期" },
+  { value: "credit", label: "积分" },
+  { value: "maintenance", label: "维护" },
+  { value: "status", label: "状态" },
+  { value: "account", label: "账号" },
+  { value: "other", label: "其他" },
+];
+
+type LogTone = "default" | "muted" | "success" | "warning" | "danger" | "accent";
+
+// 事件名由后端按前缀写出，这里只负责展示文案与颜色
+const LOG_EVENT_META: Record<string, { label: string; tone: LogTone }> = {
+  checkin_ok: { label: "签到成功", tone: "success" },
+  checkin_already: { label: "今日已签", tone: "muted" },
+  checkin_rate_limited: { label: "签到限流", tone: "warning" },
+  checkin_failed: { label: "签到失败", tone: "danger" },
+  token_refresh_ok: { label: "续期成功", tone: "success" },
+  token_refreshed: { label: "令牌更新", tone: "success" },
+  token_refresh_failed: { label: "续期失败", tone: "danger" },
+  token_refresh_skipped: { label: "续期延后", tone: "warning" },
+  credit_refresh_ok: { label: "积分刷新", tone: "success" },
+  credit_refresh_failed: { label: "积分失败", tone: "danger" },
+  keepalive_ok: { label: "保活成功", tone: "success" },
+  keepalive_failed: { label: "保活失败", tone: "danger" },
+  catalog_refresh_ok: { label: "目录刷新", tone: "success" },
+  catalog_refresh_failed: { label: "目录失败", tone: "danger" },
+  account_imported: { label: "导入账号", tone: "accent" },
+  account_reimported: { label: "重新导入", tone: "accent" },
+  account_deleted: { label: "删除账号", tone: "muted" },
+  status_active: { label: "恢复可用", tone: "success" },
+  status_cooldown: { label: "进入冷却", tone: "warning" },
+  status_relogin_required: { label: "需要重新登录", tone: "danger" },
+  status_invalid: { label: "已失效", tone: "danger" },
+  status_disabled: { label: "已停用", tone: "muted" },
+};
+
+function logEventMeta(event: string): { label: string; tone: LogTone } {
+  const meta = LOG_EVENT_META[event];
+  if (meta) return meta;
+  if (event.endsWith("_failed")) return { label: event, tone: "danger" };
+  if (event.endsWith("_ok") || event.endsWith("_refreshed")) {
+    return { label: event, tone: "success" };
+  }
+  return { label: event, tone: "muted" };
+}
+
+function AccountLogsDialog({
+  account,
+  onClose,
+}: {
+  account: Account | null;
+  onClose: () => void;
+}) {
+  const accountId = account?.id ?? "";
+  const [category, setCategory] = useState("all");
+  const [events, setEvents] = useState<AccountEvent[]>([]);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState("");
+  const [tick, setTick] = useState(0);
+  // 轮询时按已加载的条数取回，避免把翻过的历史顶掉；上限交给后端截断
+  const loadedRef = useRef(LOG_PAGE_SIZE);
+  const hasLoadedRef = useRef(false);
+
+  const categoryParam = category === "all" ? "" : category;
+
+  useEffect(() => {
+    setCategory("all");
+    setEvents([]);
+    setCounts({});
+    setHasMore(false);
+    setError("");
+  }, [accountId]);
+
+  useEffect(() => {
+    loadedRef.current = LOG_PAGE_SIZE;
+    hasLoadedRef.current = false;
+  }, [accountId, category]);
+
+  useEffect(() => {
+    if (!accountId) return;
+    let cancelled = false;
+    setLoading(!hasLoadedRef.current);
+    apiGet<AccountEventPage>(
+      `/accounts/${accountId}/events${queryString({
+        category: categoryParam,
+        limit: loadedRef.current,
+      })}`,
+      { silent: true },
+    )
+      .then((data) => {
+        if (cancelled) return;
+        const rows = data.events ?? [];
+        setEvents(rows);
+        setCounts(data.counts ?? {});
+        setHasMore(Boolean(data.has_more));
+        setError("");
+        loadedRef.current = Math.max(LOG_PAGE_SIZE, rows.length);
+        hasLoadedRef.current = true;
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "日志读取失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId, categoryParam, tick]);
+
+  // 弹窗开着时定时刷新，方便盯着签到与续期的结果
+  useEffect(() => {
+    if (!accountId) return;
+    const timer = window.setInterval(() => setTick((value) => value + 1), LOG_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [accountId]);
+
+  async function loadMore() {
+    if (!accountId || !events.length || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const data = await apiGet<AccountEventPage>(
+        `/accounts/${accountId}/events${queryString({
+          category: categoryParam,
+          limit: LOG_PAGE_SIZE,
+          before: events[events.length - 1].id,
+        })}`,
+        { silent: true },
+      );
+      setEvents((current) => {
+        const seen = new Set(current.map((item) => item.id));
+        const merged = [
+          ...current,
+          ...(data.events ?? []).filter((item) => !seen.has(item.id)),
+        ];
+        loadedRef.current = merged.length;
+        return merged;
+      });
+      setCounts(data.counts ?? {});
+      setHasMore(Boolean(data.has_more));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "日志读取失败");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  const total = Object.values(counts).reduce((sum, value) => sum + value, 0);
+
+  return (
+    <Dialog open={Boolean(account)} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>账号日志</DialogTitle>
+          <DialogDescription>
+            {account?.username || account?.label || account?.id || ""} · 每个账号保留最近
+            1000 条，签到、续期、积分与状态的每次结果都会记一条
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-wrap gap-1.5">
+          {LOG_CATEGORIES.filter(
+            (item) => item.value !== "other" || (counts.other ?? 0) > 0,
+          ).map((item) => {
+            const count = item.value
+              ? counts[item.value] ?? 0
+              : total;
+            const active = category === item.value;
+            return (
+              <button
+                key={item.value}
+                type="button"
+                onClick={() => setCategory(item.value)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-chip border px-2.5 py-1 text-xs transition-colors",
+                  active
+                    ? "border-accent/40 bg-accent/10 text-accent"
+                    : "border-border bg-card text-muted hover:text-ink",
+                )}
+              >
+                {item.label}
+                <span className="tabular-nums opacity-70">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="max-h-[52vh] min-h-[220px] overflow-y-auto overscroll-contain rounded-tile border border-border bg-canvas/40">
+          {loading ? (
+            <p className="flex items-center justify-center gap-2 py-12 text-13 text-muted">
+              <LoaderCircle className="h-4 w-4 animate-spin" />
+              正在读取日志…
+            </p>
+          ) : error ? (
+            <p className="py-12 text-center text-13 text-danger">{error}</p>
+          ) : events.length === 0 ? (
+            <p className="py-12 text-center text-13 text-muted">还没有日志</p>
+          ) : (
+            <div className="divide-y divide-border/70">
+              {events.map((item) => {
+                const meta = logEventMeta(item.event);
+                return (
+                  <div key={item.id} className="flex flex-col gap-1 px-3 py-2.5">
+                    <div className="flex items-center gap-2">
+                      <Badge variant={meta.tone}>{meta.label}</Badge>
+                      <span className="tabular-nums text-xs text-muted">
+                        {formatTime(item.created_at)}
+                      </span>
+                    </div>
+                    {item.detail ? (
+                      <p className="break-all text-13 text-ink">{item.detail}</p>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        {hasMore ? (
+          <Button
+            variant="outline"
+            disabled={loadingMore}
+            onClick={() => void loadMore()}
+          >
+            {loadingMore ? "加载中…" : "加载更多"}
+          </Button>
+        ) : null}
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function EditAccountDialog({
+  account,
+  onClose,
+  onSaved,
+}: {
+  account: Account | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [note, setNote] = useState("");
+  const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    setNote(account?.note ?? "");
+  }, [account]);
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (!account) return;
+    setPending(true);
+    try {
+      await apiPatch(`/accounts/${account.id}`, {
+        note: note.trim(),
+      });
+      toast.success("账号设置已保存");
+      onSaved();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(account)} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>编辑备注</DialogTitle>
+          <DialogDescription>
+            名称来自平台用户名，不可在此修改；备注仅保存在本地。
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={save} className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="account-note">备注</Label>
+            <Input
+              id="account-note"
+              maxLength={80}
+              value={note}
+              onChange={(event) => setNote(event.target.value)}
+              placeholder="仅本地保存"
+            />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>
+              取消
+            </Button>
+            <Button type="submit" disabled={pending}>
+              {pending ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function AddAccountDialog({
+  open,
+  onOpenChange,
+  accounts,
+  onAdded,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  accounts: Account[];
+  onAdded: () => void;
+}) {
+  const [mode, setMode] = useState<"assistant" | "manual" | "local">("assistant");
+  const [assistantNonce, setAssistantNonce] = useState(0);
+
+  function startAssistant() {
+    setMode("assistant");
+    setAssistantNonce((value) => value + 1);
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[85vh] max-w-xl overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>添加账号</DialogTitle>
+          <DialogDescription>
+            登录助手自动下载专属 bat，或手动输入 token，也可直接读取本机 Trae 登录信息
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={startAssistant}>
+            <Download className="h-4 w-4" />
+            登录助手
+          </Button>
+          <Button variant="outline" onClick={() => setMode("manual")}>
+            <Keyboard className="h-4 w-4" />
+            手动输入
+          </Button>
+          <Button variant="outline" onClick={() => setMode("local")}>
+            <FolderInput className="h-4 w-4" />
+            本机导入
+          </Button>
+        </div>
+        {mode === "assistant" ? (
+          <TicketPanel
+            accounts={accounts}
+            startNonce={assistantNonce}
+            onDone={() => {
+              onAdded();
+              onOpenChange(false);
+            }}
+          />
+        ) : mode === "manual" ? (
+          <ManualPanel
+            onDone={() => {
+              onAdded();
+              onOpenChange(false);
+            }}
+          />
+        ) : (
+          <LocalPanel
+            onDone={() => {
+              onAdded();
+              onOpenChange(false);
+            }}
+          />
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function TicketPanel({
+  accounts,
+  startNonce,
+  onDone,
+}: {
+  accounts: Account[];
+  startNonce: number;
+  onDone: () => void;
+}) {
+  const [ticket, setTicket] = useState<ImportCode | null>(null);
+  const [pending, setPending] = useState(false);
+  const [watching, setWatching] = useState(false);
+  const baseline = useRef<Set<string>>(new Set());
+  const lastStarted = useRef(0);
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    if (!watching) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const data = await apiGet<AccountList>("/accounts", { silent: true });
+        const added = data.accounts.find((account) => !baseline.current.has(account.id));
+        if (added) {
+          setWatching(false);
+          toast.success(`账号已添加：${added.username || added.label || added.id}`);
+          queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+          onDone();
+        }
+      } catch {
+        // keep waiting; surface errors only on explicit actions
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [watching, onDone, queryClient]);
+
+  async function createTicket() {
+    setPending(true);
+    setWatching(false);
+    setTicket(null);
+    try {
+      baseline.current = new Set(accounts.map((account) => account.id));
+      const data = await apiPost<ImportCode>("/accounts/import/code", {});
+      setTicket(data);
+      setWatching(true);
+      const link = document.createElement("a");
+      link.href = data.oneclick_url;
+      link.download = "trae-mouth-login.bat";
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      toast.success("专属登录助手已下载，旧登录助手已作废");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "生成登录助手失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!startNonce || lastStarted.current === startNonce) return;
+    lastStarted.current = startNonce;
+    void createTicket();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startNonce]);
+
+  return (
+    <div className="flex flex-col gap-4">
+      {pending ? (
+        <p className="flex items-center gap-1.5 text-xs text-muted">
+          <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+          正在生成专属登录助手…
+        </p>
+      ) : ticket ? (
+        <>
+          <p className="text-xs text-muted">
+            已下载专属登录助手；再次点击「登录助手」会生成新的 bat，并立即作废当前这个。
+          </p>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 truncate rounded-field border border-border bg-card px-2 py-1.5 text-xs">
+              {ticket.code}
+            </code>
+            <IconAction
+              label="复制登录码"
+              onClick={() => {
+                copyText(ticket.code).then(() => toast.success("已复制"));
+              }}
+            >
+              <ClipboardCopy className="h-4 w-4" />
+            </IconAction>
+          </div>
+          <p className="text-xs text-muted">
+            有效期至 {formatTime(ticket.expires_at)}，一次性使用。
+          </p>
+          {watching ? (
+            <p className="flex items-center gap-1.5 text-xs text-muted">
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+              等待登录助手回传账号…（完成后自动关闭）
+            </p>
+          ) : null}
+        </>
+      ) : (
+        <p className="text-xs text-muted">
+          点击「登录助手」会自动下载专属 bat，双击运行后完成登录。
+        </p>
+      )}
+    </div>
+  );
+}
+
+function ManualPanel({ onDone }: { onDone: () => void }) {
+  const [form, setForm] = useState({
+    user_id: "",
+    token: "",
+    refresh_token: "",
+    host: "",
+  });
+  const [pending, setPending] = useState(false);
+
+  function update(key: keyof typeof form, value: string) {
+    setForm((current) => ({ ...current, [key]: value }));
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!form.user_id.trim() || !form.token.trim()) {
+      toast.error("UID 和 access_token 为必填项");
+      return;
+    }
+    setPending(true);
+    try {
+      await apiPost("/accounts/import/manual", {
+        user_id: form.user_id.trim(),
+        token: form.token.trim(),
+        refresh_token: form.refresh_token.trim() || undefined,
+        host: form.host.trim() || undefined,
+      });
+      toast.success("账号已导入");
+      onDone();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导入失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <form className="flex flex-col gap-4" onSubmit={submit}>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="manual-user-id">UID user_id</Label>
+        <Input
+          id="manual-user-id"
+          value={form.user_id}
+          onChange={(event) => update("user_id", event.target.value)}
+          placeholder="Trae 用户 ID"
+        />
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="manual-token">access_token</Label>
+        <Input
+          id="manual-token"
+          type="password"
+          value={form.token}
+          onChange={(event) => update("token", event.target.value)}
+          placeholder="Cloud-IDE-JWT"
+        />
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="manual-refresh">refresh_token（可选）</Label>
+        <Input
+          id="manual-refresh"
+          type="password"
+          value={form.refresh_token}
+          onChange={(event) => update("refresh_token", event.target.value)}
+          placeholder="用于自动续期"
+        />
+      </div>
+      <details className="rounded-tile border border-border bg-canvas px-3 py-2 text-13">
+        <summary className="cursor-pointer text-muted">设备信息（可选）</summary>
+        <div className="mt-3 flex flex-col gap-1.5">
+          <Label htmlFor="manual-host">Host</Label>
+          <Input
+            id="manual-host"
+            value={form.host}
+            onChange={(event) => update("host", event.target.value)}
+            placeholder="https://api.trae.cn"
+          />
+        </div>
+      </details>
+      <Button type="submit" disabled={pending}>
+        {pending ? (
+          <>
+            <LoaderCircle className="h-4 w-4 animate-spin" />
+            导入中…
+          </>
+        ) : (
+          "导入账号"
+        )}
+      </Button>
+      <p className="text-xs text-muted">
+        密钥与 token 仅用于本次提交，不会写入本地存储或日志。
+      </p>
+    </form>
+  );
+}
+
+function LocalPanel({ onDone }: { onDone: () => void }) {
+  const [path, setPath] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setPending(true);
+    try {
+      const data = await apiPost<{ created: number; updated: number }>(
+        "/accounts/import/local",
+        { path: path.trim() },
+      );
+      toast.success(
+        `已导入：新增 ${data.created} 个，更新 ${data.updated} 个`,
+      );
+      onDone();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导入失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <form className="flex flex-col gap-4" onSubmit={submit}>
+      <p className="text-xs text-muted">
+        读取本机 Trae CN 已登录账号的 storage.json；服务与 Trae 不在同一台机器时不可用，请改用登录助手。
+      </p>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="local-path">Trae 用户目录（可选）</Label>
+        <Input
+          id="local-path"
+          value={path}
+          onChange={(event) => setPath(event.target.value)}
+          placeholder="留空自动探测，例如 %APPDATA%\\Trae CN"
+        />
+      </div>
+      <Button type="submit" disabled={pending}>
+        {pending ? (
+          <>
+            <LoaderCircle className="h-4 w-4 animate-spin" />
+            导入中…
+          </>
+        ) : (
+          "读取本机账号"
+        )}
+      </Button>
+    </form>
+  );
+}
+
+type CheckinResult = {
+  status: string;
+  detail?: string;
+};
+
+type CheckinResponse = {
+  ok: boolean;
+  already?: boolean;
+  claimed?: boolean;
+  risk?: boolean;
+  code?: number | null;
+  message?: string;
+  rate_limited?: boolean;
+  retry_in?: number;
+};
+
+function classifyCheckin(data: CheckinResponse): CheckinResult {
+  if (data.already) {
+    return { status: "今日已签" };
+  }
+  if (data.ok && data.claimed) {
+    return { status: "签到成功" };
+  }
+  if (data.rate_limited || data.code === 9074) {
+    return {
+      status: "限流中",
+      detail: `签到设备号被上游限流，${data.retry_in ?? 15} 分钟后可再试，届时会自动更换设备号`,
+    };
+  }
+  return {
+    status: "签到异常",
+    detail: data.message || "签到失败",
+  };
+}
+
+function checkinStatusClass(status: string): string {
+  if (status === "签到成功") return "text-accent";
+  if (status === "限流中" || status === "稍后重试") return "text-amber-600";
+  if (status === "签到异常") return "text-red-600";
+  return "text-muted";
+}
+
+function CheckinDialog({
+  open,
+  onOpenChange,
+  accounts,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  accounts: Account[];
+}) {
+  const [state, setState] = useState<Record<string, CheckinResult>>({});
+  const [running, setRunning] = useState(false);
+  const [summary, setSummary] = useState("");
+  const [autoOpen, setAutoOpen] = useState(false);
+  const [autoLabel, setAutoLabel] = useState("");
+
+  // 弹窗打开时读一次自动签到的当前设置，用来显示按钮文字
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    apiGet<{ settings?: AutoCheckinSettings }>("/settings", { silent: true })
+      .then((data) => {
+        if (!cancelled) setAutoLabel(describeAutoCheckin(data.settings));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  async function start() {
+    setRunning(true);
+    setState({});
+    setSummary("");
+    const next: Record<string, CheckinResult> = {};
+    for (const account of accounts) {
+      setState((current) => ({
+        ...current,
+        [account.id]: { status: "签到中…" },
+      }));
+      try {
+        const data = await apiPost<CheckinResponse>(
+          "/activity/checkin/account",
+          { account_id: account.id },
+          { silent: true },
+        );
+        next[account.id] = classifyCheckin(data);
+      } catch (error) {
+        next[account.id] = {
+          status: "签到异常",
+          detail: error instanceof Error ? error.message : "签到失败",
+        };
+      }
+      setState((current) => ({
+        ...current,
+        [account.id]: next[account.id],
+      }));
+    }
+    setRunning(false);
+    const success = Object.values(next).filter(
+      (item) => item.status === "签到成功" || item.status === "今日已签",
+    ).length;
+    setSummary(`签到成功 ${success} / ${accounts.length} 个账号`);
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>每日签到</DialogTitle>
+          <DialogDescription>
+            按账号逐个查询状态并补签，失败原因会显示在对应账号下。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="max-h-[240px] overflow-y-auto overscroll-contain rounded-tile border border-border bg-canvas/40">
+          <div className="divide-y divide-border/70">
+            {accounts.map((account) => {
+              const result = state[account.id];
+              return (
+                <div
+                  key={account.id}
+                  className="flex items-start justify-between gap-3 px-3 py-2.5"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-13 text-ink">
+                      {account.username || account.label || account.id}
+                    </p>
+                    {result?.detail ? (
+                      <p
+                        className="mt-0.5 truncate text-xs text-muted"
+                        title={result.detail}
+                      >
+                        {result.detail}
+                      </p>
+                    ) : null}
+                  </div>
+                  <span
+                    className={cn(
+                      "shrink-0 text-13",
+                      checkinStatusClass(result?.status || "待签到"),
+                    )}
+                  >
+                    {result?.status || "待签到"}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <DialogFooter>
+          {summary ? (
+            <p className="mr-auto self-center text-13 text-muted">{summary}</p>
+          ) : null}
+          <Button variant="outline" onClick={() => setAutoOpen(true)}>
+            {autoLabel || "自动签到"}
+          </Button>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+          <Button onClick={start} disabled={running || accounts.length === 0}>
+            {running ? "签到中…" : "开始签到"}
+          </Button>
+        </DialogFooter>
+        {/* 嵌套弹窗要渲染在父弹窗内容里面，否则父弹窗会把焦点移动当成点到外面而关闭 */}
+        <AutoCheckinDialog
+          open={autoOpen}
+          onOpenChange={setAutoOpen}
+          onSaved={setAutoLabel}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+type AutoCheckinSettings = {
+  checkin_auto?: boolean;
+  checkin_auto_time?: string;
+};
+
+const CHECKIN_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function describeAutoCheckin(settings: AutoCheckinSettings | undefined) {
+  if (!settings?.checkin_auto) return "自动签到：未开启";
+  return `自动签到：每天 ${settings.checkin_auto_time || "09:00"}`;
+}
+
+function describeClock(epoch: number): string {
+  const date = new Date(epoch * 1000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function AutoCheckinDialog({
+  open,
+  onOpenChange,
+  onSaved,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSaved: (label: string) => void;
+}) {
+  const [enabled, setEnabled] = useState(false);
+  const [time, setTime] = useState("09:00");
+  // 上次保存成功的时刻，输入到一半失焦时恢复成它
+  const [savedTime, setSavedTime] = useState("09:00");
+  const [status, setStatus] = useState<CheckinAutoStatus | null>(null);
+  const [message, setMessage] = useState("");
+
+  const refreshStatus = () =>
+    apiGet<CheckinAutoStatus>("/checkin/auto", { silent: true })
+      .then(setStatus)
+      .catch(() => undefined);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setMessage("");
+    apiGet<{ settings?: AutoCheckinSettings }>("/settings", { silent: true })
+      .then((data) => {
+        if (cancelled) return;
+        setEnabled(Boolean(data.settings?.checkin_auto));
+        const value = data.settings?.checkin_auto_time || "09:00";
+        setTime(value);
+        setSavedTime(value);
+      })
+      .catch(() => undefined);
+    void refreshStatus();
+    const poll = window.setInterval(() => void refreshStatus(), 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(poll);
+    };
+  }, [open]);
+
+  function reportFailure(error: unknown) {
+    setMessage(error instanceof Error ? error.message : "保存失败");
+  }
+
+  async function toggle(next: boolean) {
+    const previous = enabled;
+    setEnabled(next);
+    onSaved(describeAutoCheckin({ checkin_auto: next, checkin_auto_time: time }));
+    try {
+      await apiPatch("/settings", { values: { checkin_auto: next } });
+      setMessage("");
+      await refreshStatus();
+    } catch (error) {
+      setEnabled(previous);
+      onSaved(describeAutoCheckin({ checkin_auto: previous, checkin_auto_time: time }));
+      reportFailure(error);
+    }
+  }
+
+  // 时刻输入过程中会有不完整的值，填完整了才保存
+  async function changeTime(value: string) {
+    setTime(value);
+    if (!CHECKIN_TIME_PATTERN.test(value)) return;
+    try {
+      await apiPatch("/settings", { values: { checkin_auto_time: value } });
+      setSavedTime(value);
+      setMessage("");
+      await refreshStatus();
+      onSaved(describeAutoCheckin({ checkin_auto: enabled, checkin_auto_time: value }));
+    } catch (error) {
+      reportFailure(error);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>自动签到</DialogTitle>
+          <DialogDescription>
+            每天在设定时刻给全部启用账号签到，当天没签成的每 30 分钟补签一次，至 23:30。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex items-center justify-between gap-3 rounded-tile border border-border bg-canvas px-3 py-2.5">
+          <div>
+            <p className="text-13 text-ink">每日自动签到</p>
+            <p className="mt-0.5 text-xs text-muted">
+              被上游限流的账号会冷却 15 分钟并自动更换设备号
+            </p>
+          </div>
+          <Switch checked={enabled} onCheckedChange={toggle} />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="checkin-auto-time">每日签到时刻</Label>
+          <Input
+            id="checkin-auto-time"
+            type="time"
+            value={time}
+            onChange={(event) => void changeTime(event.target.value)}
+            onBlur={() => {
+              if (!CHECKIN_TIME_PATTERN.test(time)) setTime(savedTime);
+            }}
+          />
+        </div>
+        {message ? <p className="text-xs text-danger">{message}</p> : null}
+        <AutoCheckinStatusLines status={status} />
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function AutoCheckinStatusLines({ status }: { status: CheckinAutoStatus | null }) {
+  if (!status) {
+    return <p className="text-xs text-muted">正在读取自动签到状态…</p>;
+  }
+  const last = status.last;
+  return (
+    <div className="space-y-1 text-xs text-muted">
+      {!status.time_valid ? (
+        <p className="text-danger">签到时刻格式无效，自动签到没有运行，请改成 HH:MM。</p>
+      ) : null}
+      {status.enabled && status.next_run ? (
+        <p>
+          {status.running ? "正在签到…" : `下次签到：${describeClock(status.next_run)}`}
+        </p>
+      ) : (
+        <p>自动签到未开启，可在上方打开。</p>
+      )}
+      {last ? (
+        <p>
+          上次（{describeClock(last.at)}）：已签 {last.signed} · 限流 {last.rate_limited} · 失败{" "}
+          {last.failed} · 共 {last.total}
+        </p>
+      ) : (
+        <p>还没有运行过。</p>
+      )}
+      {status.enabled && status.pending.length > 0 && !status.running ? (
+        <p>还有 {status.pending.length} 个账号没签成，冷却期满后自动补签。</p>
+      ) : null}
+    </div>
+  );
+}

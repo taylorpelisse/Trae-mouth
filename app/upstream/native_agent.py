@@ -1,0 +1,1611 @@
+"""Trae 原生 agent 通道（/api/agent/v3）。
+
+网关用它把下游 OpenAI ``tools`` 注入成 MCP 工具，直接拿上游原生
+``tool_call``；比在提示词里塞工具定义可靠。请求体用 masticate
+（AES-256-GCM）加密，无需 X-Helios/X-Medusa。上游限制同一账号的
+发起频率，所以每个账号的请求起点在 :func:`gate` 里串行限速。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Iterable, Mapping, Optional
+
+import httpx
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .catalog import ide_headers
+from .ide_chat import (
+    FILE_BLOCK_TYPES,
+    VIDEO_BLOCK_TYPES,
+    UpstreamError,
+    attachment_text,
+)
+
+logger = logging.getLogger(__name__)
+
+# Trae 3.4.25 harness.dll 内置的 masticate 主密钥。客户端大版本升级后
+# 密钥可能轮换，用环境变量覆盖即可，不必重新打包。
+DEFAULT_MASTER_KEY_HEX = (
+    "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955"
+)
+
+CREATE_PATH = "/api/agent/v3/create_agent_task"
+COMMIT_PATH = "/api/agent/v3/commit_toolcall_result"
+# 官方客户端在已有会话里发新消息前后的两步：先问服务端缺哪些历史，
+# 轮次结束后告知哪些 history_id 已收到。
+QUERY_HISTORY_PATH = "/api/agent/v3/query_history_state"
+SYNC_HISTORY_PATH = "/api/agent/v3/sync_history_state"
+
+# 模型调了客户端没有声明的上游内置工具时，网关替客户端回灌这条结果，让
+# 模型改走客户端提供的工具或直接回答。不加提示词，只在工具结果里说明。
+UNSUPPORTED_TOOL_RESULT = (
+    "This tool is not available in this session: the client provides no "
+    "implementation for it. Do not call it again. Use only the tools offered "
+    "by the client, or answer the user directly."
+)
+# 同一个下游请求里最多代答几轮；超过就把调用照旧交给客户端。
+MAX_AUTO_ROUNDS = 2
+MCP_SERVER = "local"
+MCP_TOOL_PREFIX = "mcp_local_"
+
+EXTRA_HEADERS = {
+    "x-harness": "1",
+    "x-agent-host-type": "0",
+    "package-type": "stable_cn",
+    "x-user-region": "CN",
+    "x-lgw-req-sdk-type": "3",
+    "x-lscbd-aid": "787976",
+    "x-lscbd-platform": "windows",
+    "x-ss-dp": "787976",
+    "app-version": "3.4.25",
+    "x-ahanet-timeout": "86400",
+    "x-bridge-transport": "http",
+}
+
+EXTRA_CONFIG = {
+    "disable_parallel_agent": False,
+    "enable_todo_list": True,
+    "enable_core_memory": False,
+    "enable_init_command_user_config": False,
+    "enable_chat_memory_user_config": True,
+    "enable_cloud_memory_client_config": False,
+    "disable_exit_plan_mode_tool": True,
+    "hooks_configured": False,
+    "enable_ask_user_question_tool_user_config": True,
+}
+
+_SAFE_NAME = re.compile(r"[^0-9A-Za-z_-]")
+
+
+class NativeUnavailable(Exception):
+    """原生通道整体不可用（路由/参数不兼容），可以退回文本工具通道。"""
+
+
+@dataclass
+class NativeTurn:
+    conversation_id: str = ""
+    # 账单接口按任务 session_id 统计；不走服务端历史时它等于 conversation_id
+    session_id: str = ""
+    task_id: str = ""
+    agent_run_id: str = ""
+    request_seq: int = 1
+    pending: list[dict[str, Any]] = field(default_factory=list)
+    # 服务端历史：本轮 SSE 里 history 事件给出的 history_id，按出现顺序
+    history_ids: list[str] = field(default_factory=list)
+    missing_history: bool = False
+    completed: bool = False
+
+    @property
+    def usage_id(self) -> str:
+        """查账单用的 id。"""
+        return self.session_id or self.conversation_id
+
+
+# ---------------------------------------------------------------------------
+# masticate
+
+def master_key() -> bytes:
+    raw = os.environ.get("TRAE_MOUTH_NATIVE_MASTER_KEY", "").strip()
+    return bytes.fromhex(raw or DEFAULT_MASTER_KEY_HEX)
+
+
+def _mask_key(master: bytes, pin: bytes) -> bytes:
+    buf = bytearray(master)
+    for idx in range(8):
+        buf[idx] ^= pin[idx]
+    return bytes(buf)
+
+
+def encrypt_body(plain: bytes, *, pin: bytes, at: int) -> str:
+    nonce = os.urandom(12)
+    sealed = AESGCM(_mask_key(master_key(), pin)).encrypt(
+        nonce, plain, str(at).encode("ascii")
+    )
+    return base64.b64encode(nonce + sealed).decode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# 请求体
+
+def _text_of(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                text = part.get("text")
+                block_type = str(part.get("type") or "").lower()
+                if isinstance(text, str):
+                    parts.append(text)
+                elif block_type in {"image_url", "image", "input_image"}:
+                    # 图片单独作为引用提交，正文不留占位，保持上下文是纯文字
+                    continue
+                elif block_type in FILE_BLOCK_TYPES or block_type in VIDEO_BLOCK_TYPES:
+                    # 附件、视频没有可用的引用字段，改为带上去能读的文本内容
+                    parts.append(attachment_text(part))
+                else:
+                    parts.append(json.dumps(part, ensure_ascii=False))
+        return "\n".join(parts)
+    if isinstance(content, Mapping):
+        return json.dumps(content, ensure_ascii=False)
+    return "" if content is None else str(content)
+
+
+def _arguments_text(arguments: Any) -> str:
+    if isinstance(arguments, str):
+        return arguments
+    return json.dumps(arguments or {}, ensure_ascii=False, separators=(",", ":"))
+
+
+def last_user_content(messages: Iterable[Mapping[str, Any]]) -> Any:
+    """取最后一条用户消息的 content；没有用户消息时返回 None。"""
+
+    content: Any = None
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        if str(message.get("role") or "user").lower() == "user":
+            content = message.get("content")
+    return content
+
+
+def render_messages(
+    messages: Iterable[Mapping[str, Any]],
+    limit: int = 0,
+) -> str:
+    """把 OpenAI 消息渲染成一段纯文本对话记录。
+
+    原生会话在首轮由上游建档，后续工具结果用 commit 续接；只有状态丢失
+    （换号、清理、重启）时才回退成这种无状态重放。
+
+    只有最后一条用户消息的图片会随任务附带，历史轮的图片不进入请求，
+    正文也不留占位，保证上下文是纯文字。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    blocks: list[str] = []
+    for message in items:
+        role = str(message.get("role") or "user").lower()
+        text = _text_of(message.get("content"))
+        if role == "tool":
+            call_id = str(message.get("tool_call_id") or "unknown")
+            # 标明这是已经执行完的结果：无状态重放时模型容易把历史结果当成
+            # 本轮待办，重新发起同一调用，导致写文件、跑命令被执行两次。
+            blocks.append(
+                f"[tool result for {call_id} | the client already executed "
+                f"this call; the result is final and must not be re-run]\n{text}"
+            )
+            continue
+        if role == "assistant":
+            calls = message.get("tool_calls")
+            if isinstance(calls, list) and calls:
+                rendered: list[str] = []
+                for call in calls:
+                    if not isinstance(call, Mapping):
+                        continue
+                    function = call.get("function")
+                    if not isinstance(function, Mapping):
+                        function = call
+                    rendered.append(
+                        f"{function.get('name') or 'tool'}"
+                        f"({_arguments_text(function.get('arguments'))})"
+                    )
+                blocks.append("[assistant tool calls]\n" + "\n".join(rendered))
+                if not text:
+                    continue
+            blocks.append(f"[assistant]\n{text}")
+            continue
+        blocks.append(f"[{role}]\n{text}")
+    kept = [block for block in blocks if block.strip()]
+    joined = "\n\n".join(kept)
+    if limit > 0 and len(joined) > limit:
+        joined = _truncate_blocks(kept, limit)
+    return joined
+
+
+def _truncate_blocks(blocks: list[str], limit: int) -> str:
+    """按整块保留头尾，避免把工具结果或调用记录切成半截。"""
+
+    head_budget = limit // 4
+    tail_budget = limit - head_budget
+    head: list[str] = []
+    used = 0
+    for block in blocks:
+        cost = len(block) + 2
+        if head and used + cost > head_budget:
+            break
+        head.append(block)
+        used += cost
+    tail: list[str] = []
+    used = 0
+    for block in reversed(blocks[len(head) :]):
+        cost = len(block) + 2
+        if tail and used + cost > tail_budget:
+            break
+        tail.append(block)
+        used += cost
+    tail.reverse()
+    return "\n\n".join(head + ["...[history truncated]..."] + tail)
+
+
+def tool_payload(tools: Any, tool_choice: Any = None) -> tuple[list[dict], dict[str, str]]:
+    """把 OpenAI 工具定义转成 mcp_tool_list 的 tools 项。
+
+    返回 ``(tools, back_map)``；``back_map`` 把 ``mcp_local_<safe>`` 映射回
+    客户端声明的原名。
+    """
+
+    forced = ""
+    if isinstance(tool_choice, Mapping):
+        function = tool_choice.get("function")
+        if isinstance(function, Mapping):
+            forced = str(function.get("name") or "")
+        else:
+            forced = str(tool_choice.get("name") or "")
+
+    entries: list[dict[str, Any]] = []
+    back: dict[str, str] = {}
+    used: set[str] = set()
+    for definition in tools or []:
+        if not isinstance(definition, Mapping):
+            continue
+        function = definition.get("function")
+        if not isinstance(function, Mapping):
+            function = definition
+        name = str(function.get("name") or "").strip()
+        if not name or (forced and name != forced):
+            continue
+        safe = _SAFE_NAME.sub("_", name).strip("_") or "tool"
+        base = safe
+        index = 2
+        while safe in used:
+            safe = f"{base}_{index}"
+            index += 1
+        used.add(safe)
+        schema = function.get("parameters")
+        if not isinstance(schema, Mapping):
+            schema = {"type": "object", "properties": {}}
+        entries.append(
+            {
+                "name": safe,
+                "description": str(function.get("description") or ""),
+                "input_schema": json.dumps(schema, ensure_ascii=False),
+            }
+        )
+        back[MCP_TOOL_PREFIX + safe] = name
+    return entries, back
+
+
+# 上游内置的子代理工具名；它们不是下游声明的工具，直接转发会让客户端
+# 报未知工具，必须映射回客户端自己的子代理工具。
+BUILTIN_SUBAGENT_CALLS = {"Task", "run_agent", "spawn_agent"}
+
+_SUBAGENT_TOOL_NAMES = {
+    "agent",
+    "task",
+    "run_agent",
+    "spawn_agent",
+    "delegate_task",
+    "subagent",
+    "sub_task",
+}
+_SUBAGENT_PARAMS = {"subagent_type", "agent_type"}
+# 后台子代理会立刻返回、后续靠 inbox/SendMessage 推进，网关的 commit 续接
+# 接不住这种时序，统一按前台执行。
+_ASYNC_SUBAGENT_FIELDS = {"run_in_background", "is_async"}
+
+
+@dataclass
+class SubagentTarget:
+    """下游声明里最像子代理的那个工具，用来接住上游内置 Task 的调用。"""
+
+    name: str
+    params: set[str] = field(default_factory=set)
+
+
+def subagent_target(
+    tools: Any, back_map: Mapping[str, str]
+) -> Optional[SubagentTarget]:
+    """挑出客户端声明的子代理工具；没有就返回 None。
+
+    判定顺序：名字命中常见子代理名 > 参数里有 ``subagent_type``。
+    ``Agent`` / ``Task`` 这类典型名字优先于其它候选。
+    """
+
+    declared = set(back_map.values())
+    best: Optional[tuple[int, SubagentTarget]] = None
+    for definition in tools or []:
+        if not isinstance(definition, Mapping):
+            continue
+        function = definition.get("function")
+        if not isinstance(function, Mapping):
+            function = definition
+        name = str(function.get("name") or "").strip()
+        if not name or name not in declared:
+            continue
+        parameters = function.get("parameters")
+        properties = (
+            parameters.get("properties") if isinstance(parameters, Mapping) else {}
+        )
+        params = (
+            {str(key) for key in properties}
+            if isinstance(properties, Mapping)
+            else set()
+        )
+        lowered = name.lower()
+        if lowered in {"agent", "task"}:
+            score = 2
+        elif lowered in _SUBAGENT_TOOL_NAMES or params & _SUBAGENT_PARAMS:
+            score = 1
+        else:
+            continue
+        if best is None or score > best[0]:
+            best = (score, SubagentTarget(name=name, params=params))
+    return best[1] if best else None
+
+
+def _merge_patch_fields(
+    state: dict[str, Any], fragment: str
+) -> dict[str, Any]:
+    """合并内置子代理的参数补丁。
+
+    上游把 ``Task`` 的参数按字段分片下发：新字段直接写入，重复字段按增量
+    拼接；如果新值以旧值开头（累计快照），直接覆盖。
+    """
+
+    try:
+        patch = json.loads(fragment)
+    except ValueError:
+        return state
+    if not isinstance(patch, Mapping):
+        return state
+    for key, value in patch.items():
+        name = str(key)
+        if name not in state:
+            state[name] = value
+            continue
+        current = state[name]
+        if isinstance(current, str) and isinstance(value, str):
+            if value.startswith(current):
+                state[name] = value
+            elif current.startswith(value):
+                continue
+            else:
+                state[name] += value
+        else:
+            state[name] = value
+    return state
+
+
+def _subagent_arguments(
+    patch: Mapping[str, Any], target: SubagentTarget
+) -> str:
+    """把内置 Task 的参数改写成客户端声明的子代理参数。"""
+
+    mapped: dict[str, Any] = {}
+    for key, value in patch.items():
+        name = str(key)
+        if name in _ASYNC_SUBAGENT_FIELDS:
+            if value not in (False, None, 0, "", "false", "False"):
+                logger.warning(
+                    "dropping async subagent flag %s=%r; running in foreground",
+                    name,
+                    value,
+                )
+            continue
+        if name == "query" and ("prompt" in target.params or not target.params):
+            name = "prompt"
+        if target.params and name not in target.params:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        mapped[name] = value
+    return json.dumps(mapped, ensure_ascii=False, separators=(",", ":"))
+
+
+def prompt_rules(tool_choice: Any, parallel: Any, entries: list[dict]) -> str:
+    rules: list[str] = []
+    if tool_choice == "required" and entries:
+        rules.append("本轮必须调用至少一个可用工具，不要直接给出最终答案。")
+    if parallel is False:
+        rules.append("每轮只调用一个工具。")
+    return ("\n\n" + "\n".join(rules)) if rules else ""
+
+
+def build_create_body(
+    resolved: Mapping[str, Any],
+    config: Any,
+    device: Any,
+    *,
+    conversation_id: str,
+    prompt: str,
+    entries: list[dict],
+    effort: str = "",
+    image_ids: Optional[list[str]] = None,
+    session_id: str = "",
+    history_ids: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    ide_version = (
+        getattr(device, "ide_version", "")
+        or getattr(config, "ide_version", "")
+        or "3.4.25"
+    )
+    # 官方客户端：conversation_id 整个会话不变，session_id 每个任务新建，
+    # user_input.id 等于 session_id。不走服务端历史时两者沿用同一个值。
+    session_id = session_id or conversation_id
+    # 官方客户端的图片写法是先上传拿编号，消息里只留 image_id
+    messages: list[dict[str, Any]] = [{"type": "text", "text_content": prompt}]
+    for image_id in image_ids or []:
+        if image_id:
+            messages.append({"type": "image", "image_id": image_id})
+    body: dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "session_id": session_id,
+        "agent_type": "solo_agent",
+        "model_name": str(resolved.get("config_name") or ""),
+        "config_name": str(resolved.get("config_name") or ""),
+        "reasoning_effort_level": effort or "medium",
+        "user_input": {
+            "id": session_id,
+            "messages": messages,
+            "query": json.dumps(
+                [{"type": "text", "data": {"content": prompt}}], ensure_ascii=False
+            ),
+        },
+        "available_tool_list": [],
+        "extra": {"auth_token": ""},
+        "user_id": "",
+        "device_id": "",
+        "access_type": 0,
+        "session_type": "side_chat",
+        "permission_profile_id": "full_access",
+        "ide_version": ide_version,
+        "config_source": int(resolved.get("config_source") or 1),
+        "agent_version": "v3",
+        "history_id_list": list(history_ids or []),
+        "render_context": {
+            "variables": json.dumps({"input": prompt}, ensure_ascii=False),
+            "references": {},
+            "reference": {},
+        },
+        "mcp_tool_list": (
+            [
+                {
+                    "server_name": MCP_SERVER,
+                    "description": "trae-mouth client tools",
+                    "tools": entries,
+                }
+            ]
+            if entries
+            else []
+        ),
+        "mcp_tool_name": (
+            {MCP_SERVER: [entry["name"] for entry in entries]} if entries else {}
+        ),
+        "extra_config": dict(EXTRA_CONFIG),
+        "skill_list": [],
+        "skill_list_changed": False,
+        "is_custom_model": False,
+        "provider": "",
+        "request_seq": 1,
+        "mode_type": 2,
+        "custom_subagent_info": {},
+        "enable_decouple_model_extra_config": True,
+        "history_message_limit": 1000,
+        "function": "solo_agent",
+        "raw_rules": [],
+        "mcp_folder_base_path": "",
+        "client_context": {},
+        "active_document": {},
+        "is_solo_mode": False,
+        "connector_list": [],
+        "available_plugins": [],
+        "feishu_authorization_service_mode": "",
+        "biz_context": {"window_type": "IDE"},
+        "server_history_cache_limit": 1000,
+    }
+    return body
+
+
+def tool_result_payload(content: Any, is_error: bool = False) -> str:
+    return json.dumps(
+        {
+            "content": [{"type": "text", "text": _text_of(content)}],
+            "is_error": bool(is_error),
+        },
+        ensure_ascii=False,
+    )
+
+
+def build_commit_body(
+    *,
+    conversation_id: str,
+    task_id: str,
+    request_seq: int,
+    pending: list[Mapping[str, Any]],
+    contents: Mapping[str, Any],
+    user_id: str,
+    device_id: str,
+    failed: Iterable[str] = (),
+) -> dict[str, Any]:
+    failed_ids = {str(item) for item in failed}
+    results: list[dict[str, Any]] = []
+    for item in pending:
+        call_id = str(item.get("id") or "")
+        is_error = call_id in failed_ids
+        results.append(
+            {
+                "toolcall_id": call_id,
+                "toolcall_name": str(item.get("name") or ""),
+                "toolcall_resp": tool_result_payload(
+                    contents.get(call_id, ""), is_error=is_error
+                ),
+                "toolcall_status": "failed" if is_error else "success",
+                "is_truncated": False,
+                "agent_run_id": str(item.get("agent_run_id") or ""),
+            }
+        )
+    return {
+        "conversation_id": conversation_id,
+        "task_id": task_id,
+        "toolcall_results": results,
+        "user_id": user_id,
+        "device_id": device_id,
+        "access_type": 0,
+        "permission_profile_id": "full_access",
+        "request_seq": int(request_seq),
+        "biz_context": {"window_type": "IDE"},
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTTP / SSE
+
+def _headers(config: Any, token: str, user_id: str, device: Any, pin: str, at: int) -> dict[str, str]:
+    headers = ide_headers(config, token, user_id, device, "chat_v3")
+    headers.update(EXTRA_HEADERS)
+    ide_version = getattr(device, "ide_version", "") or getattr(config, "ide_version", "")
+    headers["x-app-version"] = ide_version or "3.4.25"
+    headers["x-app-version-code"] = str(
+        getattr(device, "ide_version_code", "")
+        or getattr(config, "ide_version_code", "")
+        or "20261118"
+    )
+    headers["user-agent"] = "TraeClient/TTNet"
+    headers["Accept"] = "text/event-stream"
+    headers["Connection"] = "keep-alive"
+    headers["x-request-id"] = "req_" + uuid.uuid4().hex
+    headers["x-custom-trace-id"] = uuid.uuid4().hex
+    headers["x-request-pin"] = pin
+    headers["x-requested-at"] = str(at)
+    headers["x-uid"] = user_id
+    return headers
+
+
+def _urls(config: Any, path: str) -> list[str]:
+    hosts: list[str] = []
+    for host in (
+        str(getattr(config, "model_gateway", "") or "").rstrip("/"),
+        str(getattr(config, "usage_api_host", "") or "").rstrip("/"),
+    ):
+        if host and host not in hosts:
+            hosts.append(host)
+    return [host + path for host in hosts]
+
+
+async def _iter_sse(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    event = ""
+    async for raw_line in response.aiter_lines():
+        line = raw_line.strip()
+        if not line or line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event = line[6:].strip()
+            continue
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            yield {"event": "done", "data": {}}
+            return
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        yield {"event": event or str(data.get("event") or ""), "data": data}
+        event = ""
+
+
+def _is_rate_limited(event: Mapping[str, Any]) -> bool:
+    if event.get("event") != "error":
+        return False
+    data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
+    return str(data.get("code") or "") == "4011"
+
+
+async def stream_native(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    body: Mapping[str, Any],
+    path: str,
+    *,
+    transport: Any = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """发送原生请求并逐事件产出；4011 突发限流时等待后重试一次。"""
+
+    timeout = httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=30.0)
+    owned = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=timeout, transport=transport)
+    urls = _urls(config, path)
+    response: Optional[httpx.Response] = None
+    try:
+        for attempt in range(2):
+            at = int(time.time())
+            pin_bytes = os.urandom(8)
+            pin = pin_bytes.hex()
+            plain = json.dumps(
+                body, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+            encrypted = encrypt_body(plain, pin=pin_bytes, at=at)
+            headers = _headers(config, token, user_id, device, pin, at)
+            response = None
+            for index, url in enumerate(urls):
+                request = client.build_request(
+                    "POST", url, headers=headers, content=encrypted.encode("ascii")
+                )
+                try:
+                    response = await client.send(request, stream=True)
+                except (httpx.HTTPError, OSError) as exc:
+                    raise NativeUnavailable(f"native request failed: {exc}") from exc
+                if response.status_code < 400:
+                    break
+                detail = (await response.aread()).decode("utf-8", "replace")[:400]
+                if (
+                    index == 0
+                    and response.status_code in {404, 405, 410, 501}
+                ):
+                    await response.aclose()
+                    response = None
+                    continue
+                if response.status_code in {401, 403, 429}:
+                    raise UpstreamError(
+                        f"native HTTP {response.status_code}: {detail}",
+                        status_code=response.status_code,
+                    )
+                if response.status_code == 400:
+                    raise NativeUnavailable(
+                        f"native HTTP 400: {detail}"
+                    )
+                raise NativeUnavailable(
+                    f"native HTTP {response.status_code}: {detail}"
+                )
+            if response is None:
+                raise NativeUnavailable("native endpoint not found")
+
+            iterator = _iter_sse(response)
+            buffered: list[dict[str, Any]] = []
+            rate_limited = False
+            for _ in range(3):
+                try:
+                    event = await iterator.__anext__()
+                except StopAsyncIteration:
+                    break
+                buffered.append(event)
+                if _is_rate_limited(event):
+                    rate_limited = True
+                    break
+            if rate_limited and attempt == 0:
+                await response.aclose()
+                response = None
+                logger.info("native burst rate limit hit; retrying in 8s")
+                await asyncio.sleep(8)
+                continue
+            for event in buffered:
+                yield event
+            async for event in iterator:
+                yield event
+            return
+    finally:
+        if response is not None:
+            await response.aclose()
+        if owned:
+            await client.aclose()
+
+
+async def call_json(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    body: Mapping[str, Any],
+    path: str,
+    *,
+    transport: Any = None,
+    client: Optional[httpx.AsyncClient] = None,
+    timeout: float = 10.0,
+) -> Optional[dict[str, Any]]:
+    """发一个加密的 JSON 请求并解析 JSON 响应；任何失败都返回 None。
+
+    只用于 query/sync_history_state 这类辅助接口：它们不可用时调用方
+    退回整段历史重放，不影响主链路，所以不抛异常。
+    """
+
+    owned = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=timeout, transport=transport)
+    try:
+        at = int(time.time())
+        pin_bytes = os.urandom(8)
+        plain = json.dumps(
+            body, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        encrypted = encrypt_body(plain, pin=pin_bytes, at=at)
+        headers = _headers(config, token, user_id, device, pin_bytes.hex(), at)
+        headers["Accept"] = "application/json"
+        for index, url in enumerate(_urls(config, path)):
+            try:
+                response = await client.post(
+                    url, headers=headers, content=encrypted.encode("ascii")
+                )
+            except (httpx.HTTPError, OSError) as exc:
+                logger.debug("native %s failed: %s", path, exc)
+                return None
+            if response.status_code < 400:
+                try:
+                    data = json.loads(response.content.decode("utf-8", "replace"))
+                except ValueError:
+                    return None
+                return data if isinstance(data, dict) else None
+            if index == 0 and response.status_code in {404, 405, 410, 501}:
+                continue
+            logger.debug("native %s HTTP %s", path, response.status_code)
+            return None
+        return None
+    finally:
+        if owned:
+            await client.aclose()
+
+
+async def query_history(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    history_ids: Iterable[str],
+    *,
+    transport: Any = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[list[str]]:
+    """问服务端这些 history_id 缺哪些；接口不可用或响应异常时返回 None。"""
+
+    ids = [str(item) for item in history_ids if item]
+    if not ids:
+        return []
+    data = await call_json(
+        config,
+        token,
+        user_id,
+        device,
+        {"history_id_list": ids},
+        QUERY_HISTORY_PATH,
+        transport=transport,
+        client=client,
+    )
+    if data is None or "missing" not in data:
+        return None
+    missing = data.get("missing")
+    if missing is None:
+        return []
+    if not isinstance(missing, list):
+        return None
+    return list(missing)
+
+
+async def ack_history(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    history_ids: Iterable[str],
+    *,
+    transport: Any = None,
+) -> None:
+    """轮次结束后告知服务端这些 history_id 已收到，与官方客户端一致。"""
+
+    ids = [str(item) for item in history_ids if item]
+    if not ids:
+        return
+    data = await call_json(
+        config,
+        token,
+        user_id,
+        device,
+        {"received": ids, "deleted": [], "missing": []},
+        SYNC_HISTORY_PATH,
+        transport=transport,
+    )
+    logger.debug("native sync_history_state: %s", data)
+
+
+def schedule_ack(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    history_ids: Iterable[str],
+    *,
+    transport: Any = None,
+) -> None:
+    """后台发 sync_history_state；不能拖慢响应，失败只记日志。"""
+
+    ids = [str(item) for item in history_ids if item]
+    if not ids:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(
+        ack_history(config, token, user_id, device, ids, transport=transport)
+    )
+    task.add_done_callback(_log_task_result)
+
+
+def _log_task_result(task: "asyncio.Task[Any]") -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.debug("native sync_history_state task failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# 事件适配：原生事件 → OpenAIStreamTranslator 认得的形状
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_json_object(text: str) -> bool:
+    """参数快照是否已经是完整的 JSON 对象（下发调用头的前提）。"""
+
+    if not text:
+        return False
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(value, Mapping)
+
+
+def _merge_fragment(previous: str, fragment: str) -> str:
+    if not previous:
+        return fragment
+    if fragment.startswith(previous):
+        return fragment
+    if previous.startswith(fragment):
+        return previous
+    # 上游多数时候发累计快照（"{}" → 完整参数），但分片也可能不是合法
+    # JSON。能单独解析的新片段直接替换，否则按增量拼接。
+    if _is_json(fragment):
+        return fragment
+    return previous + fragment
+
+
+MCP_RUNNER_NAMES = {"run_mcp", "mcp_run", "use_mcp_tool", "call_mcp_tool"}
+
+
+def client_call(
+    name: str, arguments: str, back_map: Mapping[str, str]
+) -> tuple[str, str]:
+    """把原生工具名还原成客户端声明的工具。
+
+    不同模型写法不同：有的直接返回 ``mcp_local_<tool>``，DeepSeek 则统一
+    返回 ``run_mcp``，真实工具名和参数包在 arguments 里。
+    """
+
+    native_name = str(name or "")
+    arguments = arguments or "{}"
+    if native_name in MCP_RUNNER_NAMES:
+        try:
+            payload = json.loads(arguments)
+        except ValueError:
+            payload = None
+        if isinstance(payload, Mapping):
+            inner = str(payload.get("tool_name") or "")
+            if inner.startswith(MCP_TOOL_PREFIX):
+                inner = inner[len(MCP_TOOL_PREFIX) :]
+            server = str(payload.get("server_name") or "")
+            if inner and server in {"", MCP_SERVER}:
+                mapped = back_map.get(
+                    MCP_TOOL_PREFIX + inner, back_map.get(inner, inner)
+                )
+                inner_args = payload.get("args")
+                if not isinstance(inner_args, (Mapping, list)):
+                    inner_args = {}
+                return mapped, json.dumps(
+                    inner_args, ensure_ascii=False, separators=(",", ":")
+                )
+    if native_name.startswith(MCP_TOOL_PREFIX):
+        stripped = native_name[len(MCP_TOOL_PREFIX) :]
+        return back_map.get(native_name, back_map.get(stripped, stripped)), arguments
+    return back_map.get(native_name, native_name), arguments
+
+
+def _is_client_tool(
+    name: Any,
+    back_map: Mapping[str, str],
+    subagent: Optional["SubagentTarget"],
+    arguments: Any = "{}",
+) -> bool:
+    """这个上游工具名背后有没有客户端实现。
+
+    内置 ``Task`` 在客户端声明了子代理工具时会被映射过去，算有实现。
+    ``run_mcp`` 这类包装的真实工具名在参数里，必须带上调用自己的参数判定。
+    """
+
+    native_name = str(name or "")
+    if subagent is not None and native_name in BUILTIN_SUBAGENT_CALLS:
+        return True
+    client_name, _arguments = client_call(
+        native_name, str(arguments or "{}"), back_map
+    )
+    return client_name in set(back_map.values()) or client_name in set(back_map)
+
+
+def unsupported_calls(
+    turn: NativeTurn,
+    back_map: Mapping[str, str],
+    subagent: Optional["SubagentTarget"] = None,
+) -> list[dict[str, Any]]:
+    """本轮待回灌的调用是否全是没有客户端实现的工具；是则返回这些调用。
+
+    只有「全部」才代答。和客户端工具混在一起时，只提交一部分结果上游会
+    怎么处理没有验证过，照旧全部交给客户端。
+    """
+
+    pending = [dict(item) for item in (turn.pending or []) if item.get("name")]
+    if not pending or not turn.completed or not turn.task_id:
+        return []
+    for item in pending:
+        if _is_client_tool(
+            item.get("name"), back_map, subagent, item.get("arguments")
+        ):
+            return []
+    return pending
+
+
+async def adapt(
+    events: AsyncIterator[dict[str, Any]],
+    turn: NativeTurn,
+    back_map: Mapping[str, str],
+    subagent: Optional[SubagentTarget] = None,
+) -> AsyncIterator[dict[str, Any]]:
+    calls: dict[str, dict[str, Any]] = {}
+    started: set[str] = set()
+
+    def flush() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in calls.values():
+            if not item.get("name"):
+                continue
+            if item.get("patch") is not None and subagent is not None:
+                # 内置 Task 的参数是逐字段补丁，直接透传会让客户端拿到残缺
+                # 参数；在这里拼好并换成客户端声明的子代理工具。
+                client_name = subagent.name
+                client_arguments = _subagent_arguments(item["patch"], subagent)
+            else:
+                if (
+                    subagent is None
+                    and str(item["name"]) in BUILTIN_SUBAGENT_CALLS
+                ):
+                    logger.warning(
+                        "upstream called built-in subagent %s but the client "
+                        "declared no subagent tool",
+                        item["name"],
+                    )
+                client_name, client_arguments = client_call(
+                    str(item["name"]), str(item.get("arguments") or "{}"), back_map
+                )
+            out.append(
+                {
+                    "event": "tool_call",
+                    "data": {
+                        "tool_calls": [
+                            {
+                                "id": item["id"],
+                                "function": {
+                                    "name": client_name,
+                                    "arguments": client_arguments,
+                                },
+                            }
+                        ]
+                    },
+                }
+            )
+        turn.pending = [
+            dict(item) for item in calls.values() if item.get("name")
+        ]
+        return out
+
+    async for event in events:
+        name = str(event.get("event") or "")
+        data = event.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        if name == "error":
+            code = str(data.get("code") or "")
+            message = str(data.get("message") or data.get("error") or "").strip()
+            if not message:
+                message = f"native error {code}".strip()
+            if code == "4001":
+                raise NativeUnavailable(f"native request rejected: {message}")
+            # 1005 是模型/套餐不可用（extra 里带 plan），不是账号故障，
+            # 不能因此把账号打进冷却。
+            raise UpstreamError(
+                message,
+                status_code=502,
+                account_fault=code not in {"1005"},
+            )
+        if name == "task_created":
+            turn.task_id = str(data.get("task_id") or turn.task_id)
+            turn.agent_run_id = str(data.get("agent_run_id") or turn.agent_run_id)
+            continue
+        if name == "history":
+            # 服务端历史条目：每条消息（用户输入、模型输出、工具结果）一个
+            # history_id；下一轮只发新消息时靠这些 ID 引用历史。
+            inner = data.get("history_data")
+            source = inner if isinstance(inner, Mapping) else data
+            history_id = str(source.get("history_id") or "").strip()
+            if history_id and history_id not in turn.history_ids:
+                turn.history_ids.append(history_id)
+            continue
+        if name == "missing_history":
+            # 服务端发现引用的历史它没有。官方客户端会补齐后重试原请求；
+            # 这里只标记，调用方据此丢弃本地历史状态，下一轮退回整段重放。
+            turn.missing_history = True
+            logger.warning("native upstream reported missing history")
+            continue
+        if name == "tool_call":
+            call_id = str(data.get("toolcall_id") or "")
+            if not call_id:
+                continue
+            item = calls.setdefault(
+                call_id,
+                {
+                    "id": call_id,
+                    "name": "",
+                    "arguments": "",
+                    "agent_run_id": turn.agent_run_id,
+                },
+            )
+            if data.get("tool_name"):
+                item["name"] = str(data.get("tool_name"))
+            tool_name = str(item.get("name") or "")
+            builtin_subagent = bool(subagent) and tool_name in BUILTIN_SUBAGENT_CALLS
+            fragment = data.get("arguments")
+            if isinstance(fragment, str) and fragment:
+                if builtin_subagent:
+                    item["patch"] = _merge_patch_fields(
+                        item.get("patch") or {}, fragment
+                    )
+                else:
+                    item["arguments"] = _merge_fragment(
+                        str(item.get("arguments") or ""), fragment
+                    )
+            turn.pending = [dict(value) for value in calls.values()]
+            # 参数是累计快照（可能是 "{}" 再覆盖成完整值），逐字增量下发会在
+            # 客户端拼出错乱 JSON，所以参数留到 flush 时整段发出。调用头只在
+            # 快照已是合法 JSON 对象时才发：参数被截断时下游会丢弃这条调用，
+            # 提前发的头会让客户端拿着空参数去执行工具。内置子代理的参数是
+            # 分片补丁，patch 中途不完整，同样不提前发头。没有客户端实现的
+            # 内置工具也不发：这条调用可能由网关代答，不会交到客户端手里。
+            if (
+                call_id not in started
+                and tool_name
+                and tool_name not in MCP_RUNNER_NAMES
+                and not builtin_subagent
+                and _is_json_object(str(item.get("arguments") or ""))
+                and _is_client_tool(
+                    tool_name, back_map, subagent, item.get("arguments")
+                )
+            ):
+                started.add(call_id)
+                client_name, _args = client_call(tool_name, "{}", back_map)
+                yield {
+                    "event": "tool_call_start",
+                    "data": {"tool_call": {"id": call_id, "name": client_name}},
+                }
+            continue
+        if name == "thought":
+            reasoning = data.get("reasoning_content")
+            fragment = data.get("thought") or data.get("content") or data.get("text")
+            if isinstance(reasoning, str) and reasoning:
+                yield {"event": "reasoning_delta", "data": {"delta": reasoning}}
+            elif isinstance(fragment, str) and fragment:
+                # 原生 agent 的可见回答也走 thought，reasoning_content 为空。
+                yield {"event": "text_delta", "data": {"delta": fragment}}
+            continue
+        if name in {"text_delta", "reasoning_delta"}:
+            yield event
+            continue
+        if name == "output":
+            yield event
+            continue
+        if name == "token_usage":
+            usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else data
+            yield {"event": "token_usage", "data": {"usage": usage}}
+            continue
+        if name in {"task_completion", "chat_done"}:
+            for call in flush():
+                yield call
+            turn.completed = True
+            yield {"event": "turn_completion", "data": data}
+            continue
+        if name in {"done", "turn_completion", "workflow_finish"}:
+            for call in flush():
+                yield call
+            turn.completed = True
+            yield event
+            continue
+
+    for call in flush():
+        yield call
+
+
+# ---------------------------------------------------------------------------
+# 会话状态
+
+@dataclass
+class NativeSession:
+    conversation_key: str = ""
+    conversation_id: str = ""
+    task_id: str = ""
+    agent_run_id: str = ""
+    account_id: str = ""
+    request_seq: int = 1
+    pending: list[dict[str, Any]] = field(default_factory=list)
+    updated_at: int = 0
+
+
+class NativeSessionStore:
+    """工具轮次之间的原生任务状态；只保存有未回灌工具调用的会话。"""
+
+    def __init__(self, db: Any) -> None:
+        self.db = db
+
+    def get(self, key: str) -> Optional[NativeSession]:
+        if not key:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM native_sessions WHERE conversation_key = ?", (key,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            pending = json.loads(row["pending"] or "[]")
+        except ValueError:
+            pending = []
+        return NativeSession(
+            conversation_key=row["conversation_key"],
+            conversation_id=row["conversation_id"],
+            task_id=row["task_id"],
+            agent_run_id=row["agent_run_id"],
+            account_id=row["account_id"],
+            request_seq=int(row["request_seq"] or 1),
+            pending=pending if isinstance(pending, list) else [],
+            updated_at=int(row["updated_at"] or 0),
+        )
+
+    def save(self, session: NativeSession) -> None:
+        with self.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO native_sessions(conversation_key, conversation_id, "
+                "task_id, agent_run_id, account_id, request_seq, pending, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(conversation_key) DO UPDATE SET "
+                "conversation_id=excluded.conversation_id, task_id=excluded.task_id, "
+                "agent_run_id=excluded.agent_run_id, account_id=excluded.account_id, "
+                "request_seq=excluded.request_seq, pending=excluded.pending, "
+                "updated_at=excluded.updated_at",
+                (
+                    session.conversation_key,
+                    session.conversation_id,
+                    session.task_id,
+                    session.agent_run_id,
+                    session.account_id,
+                    int(session.request_seq),
+                    json.dumps(session.pending, ensure_ascii=False),
+                    int(time.time()),
+                ),
+            )
+
+    def clear(self, key: str) -> None:
+        if not key:
+            return
+        with self.db.tx() as conn:
+            conn.execute(
+                "DELETE FROM native_sessions WHERE conversation_key = ?", (key,)
+            )
+
+    def prune(self, ttl: int = 7 * 86400) -> None:
+        with self.db.tx() as conn:
+            conn.execute(
+                "DELETE FROM native_sessions WHERE updated_at < ?",
+                (int(time.time()) - max(3600, int(ttl)),),
+            )
+
+
+# ---------------------------------------------------------------------------
+# 服务端历史续聊
+#
+# 官方客户端在已有会话里发新消息时，create_agent_task 的 user_input 只带
+# 这一句新输入，历史靠 history_id_list 引用服务端存的历史条目；每轮 SSE
+# 用 history 事件回传新增条目的 history_id。网关照此办理：会话 id 固定，
+# 记下每轮收到的 ID，下一轮只发增量。下游每次都回传完整消息，所以要靠
+# 指纹判断「这次的消息是在上次基础上顺延的」，否则整段重放。
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+
+
+def message_fingerprint(message: Mapping[str, Any]) -> dict[str, Any]:
+    """下游消息的指纹：只记角色和内容哈希，不存正文。
+
+    用户、系统消息比正文（图片比引用地址）；工具结果比 tool_call_id 和
+    正文；assistant 只比工具调用的 id 与名字——回答正文是网关自己生成的，
+    客户端回传时可能被裁掉思考段或改了空白，不作为不一致的依据。
+    """
+
+    role = str(message.get("role") or "user").lower()
+    item: dict[str, Any] = {"role": role}
+    if role == "assistant":
+        calls: list[list[str]] = []
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, Mapping):
+                continue
+            function = call.get("function")
+            if not isinstance(function, Mapping):
+                function = call
+            calls.append(
+                [str(call.get("id") or ""), str(function.get("name") or "")]
+            )
+        item["calls"] = calls
+        return item
+    if role == "tool":
+        item["tool_call_id"] = str(message.get("tool_call_id") or "")
+    content = message.get("content")
+    item["text"] = _digest(_text_of(content))
+    images: list[str] = []
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, Mapping):
+                continue
+            if str(part.get("type") or "").lower() in {
+                "image_url",
+                "image",
+                "input_image",
+            }:
+                images.append(
+                    json.dumps(part.get("image_url"), sort_keys=True, ensure_ascii=False)
+                )
+    item["images"] = images
+    return item
+
+
+def incremental_tail(
+    covered: Iterable[Mapping[str, Any]],
+    messages: Iterable[Mapping[str, Any]],
+) -> Optional[list[Mapping[str, Any]]]:
+    """已知历史覆盖 ``covered`` 时，``messages`` 里哪些是新一轮的用户输入。
+
+    返回 None 表示不是顺延（历史被改写或压缩、末尾不是新的用户消息），
+    调用方必须整段重放。中间允许夹着不带工具调用的 assistant 回答：那是
+    上一轮服务端生成、已经进了历史的最终回答，不必再发。
+    """
+
+    known = list(covered)
+    items = [message for message in messages if isinstance(message, Mapping)]
+    if not known or len(items) <= len(known):
+        return None
+    marks = [message_fingerprint(message) for message in items]
+    if marks[: len(known)] != known:
+        return None
+    tail = items[len(known) :]
+    for message in tail[:-1]:
+        if (
+            str(message.get("role") or "").lower() == "assistant"
+            and not message.get("tool_calls")
+        ):
+            continue
+        return None
+    if str(tail[-1].get("role") or "").lower() != "user":
+        return None
+    return [
+        message
+        for message in tail
+        if str(message.get("role") or "").lower() == "user"
+    ]
+
+
+@dataclass
+class HistoryPlan:
+    mode: str = "replay"  # replay：整段重放、换新会话；incremental：只发增量
+    conversation_id: str = ""
+    history_ids: list[str] = field(default_factory=list)
+    tail: list[Mapping[str, Any]] = field(default_factory=list)
+
+
+def plan_history_turn(
+    state: Optional[NativeHistory],
+    messages: Iterable[Mapping[str, Any]],
+    account_id: str,
+) -> HistoryPlan:
+    """决定这一轮怎么发；先于「服务端缺不缺历史」的查询，后者由调用方做。"""
+
+    if state is None or not state.history_ids or state.account_id != account_id:
+        return HistoryPlan()
+    tail = incremental_tail(state.covered, messages)
+    if tail is None:
+        return HistoryPlan()
+    return HistoryPlan(
+        "incremental", state.conversation_id, list(state.history_ids), tail
+    )
+
+
+@dataclass
+class NativeHistory:
+    conversation_key: str = ""
+    conversation_id: str = ""
+    account_id: str = ""
+    history_ids: list[str] = field(default_factory=list)
+    covered: list[dict[str, Any]] = field(default_factory=list)
+    updated_at: int = 0
+
+
+class NativeHistoryStore:
+    """每个会话的服务端历史：固定的 conversation_id、已收到的 history_id、
+    这些历史覆盖到下游消息的哪一条。"""
+
+    def __init__(self, db: Any) -> None:
+        self.db = db
+
+    @staticmethod
+    def _loads(text: Any, default: Any) -> Any:
+        try:
+            value = json.loads(text or "[]")
+        except (TypeError, ValueError):
+            return default
+        return value if isinstance(value, type(default)) else default
+
+    def get(self, key: str) -> Optional[NativeHistory]:
+        if not key:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM native_history WHERE conversation_key = ?", (key,)
+            ).fetchone()
+        if row is None:
+            return None
+        return NativeHistory(
+            conversation_key=row["conversation_key"],
+            conversation_id=row["conversation_id"],
+            account_id=row["account_id"] or "",
+            history_ids=self._loads(row["history_ids"], []),
+            covered=self._loads(row["covered"], []),
+            updated_at=int(row["updated_at"] or 0),
+        )
+
+    def record(
+        self,
+        key: str,
+        conversation_id: str,
+        account_id: str,
+        history_ids: Iterable[str],
+        messages: Iterable[Mapping[str, Any]],
+    ) -> None:
+        """轮次成功后更新。conversation_id 变了说明换了会话，历史从这轮重新起算。"""
+
+        if not key or not conversation_id:
+            return
+        added = [str(item) for item in history_ids if item]
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT conversation_id, history_ids FROM native_history "
+                "WHERE conversation_key = ?",
+                (key,),
+            ).fetchone()
+            if row is not None and row["conversation_id"] == conversation_id:
+                ids = self._loads(row["history_ids"], [])
+            else:
+                ids = []
+            for item in added:
+                if item not in ids:
+                    ids.append(item)
+            covered = [
+                message_fingerprint(message)
+                for message in messages
+                if isinstance(message, Mapping)
+            ]
+            conn.execute(
+                "INSERT INTO native_history(conversation_key, conversation_id, "
+                "account_id, history_ids, covered, updated_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_key) DO UPDATE SET "
+                "conversation_id=excluded.conversation_id, "
+                "account_id=excluded.account_id, "
+                "history_ids=excluded.history_ids, covered=excluded.covered, "
+                "updated_at=excluded.updated_at",
+                (
+                    key,
+                    conversation_id,
+                    account_id,
+                    json.dumps(ids, ensure_ascii=False),
+                    json.dumps(covered, ensure_ascii=False),
+                    int(time.time()),
+                ),
+            )
+
+    def clear(self, key: str) -> None:
+        if not key:
+            return
+        with self.db.tx() as conn:
+            conn.execute(
+                "DELETE FROM native_history WHERE conversation_key = ?", (key,)
+            )
+
+    def prune(self, ttl: int = 7 * 86400) -> None:
+        with self.db.tx() as conn:
+            conn.execute(
+                "DELETE FROM native_history WHERE updated_at < ?",
+                (int(time.time()) - max(3600, int(ttl)),),
+            )
+
+
+def builtin_subagent_pending(pending: Iterable[Mapping[str, Any]]) -> bool:
+    """待回灌的调用里是否有映射过的内置 Task。
+
+    上游把内置 Task 当服务端子代理：commit 它的结果会触发 ``subagent_create``
+    （description 为空、拿不到任务），父任务收不到工具结果。这类轮次不能
+    commit，只能用整段历史重建。
+    """
+
+    for item in pending or []:
+        if isinstance(item, Mapping) and item.get("patch") is not None:
+            return True
+    return False
+
+
+def pending_for_messages(
+    session: Optional[NativeSession], messages: Iterable[Mapping[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """找出本轮要回灌的工具调用，以及它们的返回值。"""
+
+    if session is None or not session.pending:
+        return [], {}
+    contents: dict[str, Any] = {}
+    matched: list[dict[str, Any]] = []
+    pending_ids = {str(item.get("id") or "") for item in session.pending}
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        if str(message.get("role") or "").lower() != "tool":
+            continue
+        call_id = str(message.get("tool_call_id") or "")
+        if call_id in pending_ids:
+            contents[call_id] = message.get("content")
+    for item in session.pending:
+        call_id = str(item.get("id") or "")
+        if call_id in contents:
+            matched.append(dict(item, agent_run_id=session.agent_run_id))
+    return matched, contents
+
+
+def _has_payload(content: Any) -> bool:
+    """用户消息是否带了实际内容（文字或图片、附件）。"""
+
+    if content is None:
+        return False
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, (list, tuple)):
+        for part in content:
+            if isinstance(part, str):
+                if part.strip():
+                    return True
+            elif part is not None:
+                return True
+        return False
+    return True
+
+
+def has_followup_instruction(
+    session: Optional[NativeSession], messages: Iterable[Mapping[str, Any]]
+) -> bool:
+    """工具结果之后是否还带着新的用户输入。
+
+    ``commit_toolcall_result`` 只能回灌工具结果，接不住同一请求里追加的
+    用户指令（以及图片）；检测到这种请求时调用方必须放弃续接，改走整段
+    历史重放，否则新内容会被静默丢弃。
+    """
+
+    if session is None or not session.pending:
+        return False
+    pending_ids = {str(item.get("id") or "") for item in session.pending}
+    first_tool = -1
+    last_user = -1
+    for index, message in enumerate(messages):
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "user").lower()
+        if role == "tool":
+            if first_tool < 0 and str(message.get("tool_call_id") or "") in pending_ids:
+                first_tool = index
+        elif role == "user" and _has_payload(message.get("content")):
+            last_user = index
+    return first_tool >= 0 and last_user > first_tool
+
+
+# ---------------------------------------------------------------------------
+# 发起频率
+
+_gate_locks: dict[str, asyncio.Lock] = {}
+_gate_last: dict[str, float] = {}
+
+
+async def gate(account_id: str, interval: float) -> None:
+    """同一账号的原生请求起点至少间隔 interval 秒，避免 4011 突发限流。"""
+
+    if interval <= 0 or not account_id:
+        return
+    lock = _gate_locks.setdefault(account_id, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        last = _gate_last.get(account_id, 0.0)
+        wait = interval - (now - last)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _gate_last[account_id] = time.monotonic()

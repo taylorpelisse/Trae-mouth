@@ -1,0 +1,1886 @@
+from __future__ import annotations
+
+import base64
+import json
+import time
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from fastapi.testclient import TestClient
+
+from app.accounts.models import build_device
+from app.main import create_app
+from app.upstream import ide_upload, native_agent
+from tests.conftest import make_jwt
+
+
+def sse(*events: tuple[str, dict]) -> bytes:
+    out: list[str] = []
+    for name, data in events:
+        out.append(f"event: {name}")
+        out.append("data: " + json.dumps(data, ensure_ascii=False))
+        out.append("")
+    return ("\n".join(out) + "\n").encode("utf-8")
+
+
+def decrypt_body(content: bytes, headers: httpx.Headers) -> dict:
+    raw = base64.b64decode(content)
+    key = bytearray(native_agent.master_key())
+    pin = bytes.fromhex(headers["x-request-pin"])
+    for index in range(8):
+        key[index] ^= pin[index]
+    plain = AESGCM(bytes(key)).decrypt(
+        raw[:12], raw[12:], headers["x-requested-at"].encode()
+    )
+    return json.loads(plain)
+
+
+def prepare_account(app) -> None:
+    store = app.state.accounts
+    token = make_jwt({"data": {"id": "user-1"}, "exp": 4102444800})
+    store.add_manual(
+        token=token,
+        user_id="user-1",
+        refresh_token="refresh-1",
+        token_expires_at=int(time.time()) + 86400,
+        device=build_device(),
+    )
+    app.state.catalog_cache.put(
+        "ide",
+        {
+            "groups": {
+                "ide": {
+                    "label": "IDE Agent",
+                    "functions": ["chat_v3"],
+                    "models": [
+                        {
+                            "config_name": "test-model",
+                            "display_name": "Test Model",
+                            "provider_models": ["test-model__dev"],
+                            "functions": ["chat_v3"],
+                            "config_source": 1,
+                            "context_window": 100000,
+                            "max_context": 100000,
+                            "max_output": 64000,
+                            "multimodal": False,
+                            "max_mode": False,
+                            "reasoning": {
+                                "supported": True,
+                                "levels": ["light", "high"],
+                                "default": "high",
+                            },
+                        }
+                    ],
+                    "model_count": 1,
+                }
+            },
+            "errors": {},
+            "fetched_at": int(time.time()),
+            "model_count": 1,
+        },
+    )
+
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "查询城市天气",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+]
+
+
+def make_app(
+    config,
+    native_events=None,
+    native_status=200,
+    raw_events=None,
+    seen=None,
+    upload_ok=False,
+    commit_events=None,
+    commit_queue=None,
+    commit_status=200,
+    create_queue=None,
+    query_response=None,
+):
+    seen = seen if seen is not None else []
+    config.api_key = "test-key"
+    config.native_tools = True
+    config.native_interval = 0
+    # 账单基线查询不应打到真实上游
+    config.usage_api_host = "http://127.0.0.1:9"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/agent/v3/query_history_state"):
+            seen.append(("query", decrypt_body(request.content, request.headers)))
+            return httpx.Response(
+                200, json=query_response if query_response is not None else {
+                    "missing": None, "code": None, "message": None
+                }
+            )
+        if path.endswith("/api/agent/v3/sync_history_state"):
+            seen.append(("sync", decrypt_body(request.content, request.headers)))
+            return httpx.Response(
+                200, json={"code": None, "message": "success"}
+            )
+        if path.endswith("/api/ide/v1/get_resource_upload_url"):
+            if not upload_ok:
+                return httpx.Response(500, text="upload disabled")
+            seen.append(("upload_url", json.loads(request.content)))
+            return httpx.Response(
+                200,
+                json={
+                    "session_key": "session-1",
+                    "upload_hosts": ["upload.test"],
+                    "store_infos": [
+                        {"store_uri": "tos/x/image/a_1x1.trae", "auth": "auth-1"}
+                    ],
+                },
+            )
+        if request.url.host == "upload.test":
+            if not upload_ok:
+                return httpx.Response(500, text="upload disabled")
+            seen.append(("upload_put", {"bytes": len(request.content)}))
+            return httpx.Response(200, json={"success": 0})
+        if path.endswith("/api/ide/v1/commit_resource_upload_result"):
+            if not upload_ok:
+                return httpx.Response(500, text="upload disabled")
+            seen.append(("upload_commit", json.loads(request.content)))
+            return httpx.Response(200, json={})
+        if path.endswith("/api/agent/v3/create_agent_task"):
+            seen.append(("create", decrypt_body(request.content, request.headers)))
+            if native_status != 200:
+                return httpx.Response(native_status, text="native unavailable")
+            events = create_queue.pop(0) if create_queue else (native_events or [])
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse(*events),
+            )
+        if path.endswith("/api/agent/v3/commit_toolcall_result"):
+            seen.append(("commit", decrypt_body(request.content, request.headers)))
+            if native_status != 200 or commit_status != 200:
+                return httpx.Response(
+                    commit_status if native_status == 200 else native_status,
+                    text="native unavailable",
+                )
+            if commit_queue:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=sse(*commit_queue.pop(0)),
+                )
+            if commit_events is not None:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=sse(*commit_events),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse(
+                    (
+                        "thought",
+                        {
+                            "thought": "北京晴",
+                            "reasoning_content": "",
+                        },
+                    ),
+                    ("turn_completion", {"task_completion": True}),
+                ),
+            )
+        if path.endswith("/llm_raw_chat"):
+            seen.append(("raw", json.loads(request.content)))
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse(
+                    *(
+                        raw_events
+                        or [
+                            ("text_delta", {"delta": "fallback answer"}),
+                            ("done", {"finish_reason": "stop"}),
+                        ]
+                    )
+                ),
+            )
+        return httpx.Response(500, text="unexpected " + path)
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    return app, TestClient(app)
+
+
+CREATE_EVENTS = [
+    ("agent_identity", {"agent_type": "solo_agent"}),
+    (
+        "task_created",
+        {"task_id": "task-1", "agent_run_id": "run-1"},
+    ),
+    ("thought", {"thought": "查一下", "reasoning_content": ""}),
+    (
+        "tool_call",
+        {
+            "toolcall_id": "call_1",
+            "tool_name": "mcp_local_get_weather",
+            "arguments": "{}",
+        },
+    ),
+    (
+        "tool_call",
+        {
+            "toolcall_id": "call_1",
+            "tool_name": "mcp_local_get_weather",
+            "arguments": '{"city":"北京"}',
+        },
+    ),
+    ("token_usage", {"usage": {"prompt_tokens": 12, "completion_tokens": 3}}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+
+def test_native_tool_call_and_commit_roundtrip(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen)
+    with client:
+        prepare_account(app)
+        first = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+            },
+        )
+        assert first.status_code == 200, first.text
+        body = first.json()
+        call = body["choices"][0]["message"]["tool_calls"][0]
+        assert call["id"] == "call_1"
+        assert call["function"]["name"] == "get_weather"
+        assert json.loads(call["function"]["arguments"]) == {"city": "北京"}
+        assert body["choices"][0]["finish_reason"] == "tool_calls"
+        assert body["trae"]["transport"] == "native"
+
+        create = next(payload for kind, payload in seen if kind == "create")
+        assert create["mcp_tool_list"][0]["server_name"] == "local"
+        assert create["mcp_tool_name"] == {"local": ["get_weather"]}
+        entry = create["mcp_tool_list"][0]["tools"][0]
+        assert entry["name"] == "get_weather"
+        assert json.loads(entry["input_schema"])["properties"]["city"]
+
+        second = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "北京天气"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city":"北京"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": "晴 25 度",
+                    },
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["choices"][0]["message"]["content"] == "北京晴"
+        commit = next(payload for kind, payload in seen if kind == "commit")
+        result = commit["toolcall_results"][0]
+        assert result["toolcall_id"] == "call_1"
+        assert result["toolcall_name"] == "mcp_local_get_weather"
+        assert result["agent_run_id"] == "run-1"
+        assert json.loads(result["toolcall_resp"])["content"][0]["text"] == "晴 25 度"
+
+        with app.state.accounts.db.read() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM native_sessions").fetchone()
+        assert row["n"] == 0
+
+
+def test_native_followup_instruction_rebuilds_instead_of_commit(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen)
+    with client:
+        prepare_account(app)
+        first = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+            },
+        )
+        assert first.status_code == 200, first.text
+
+        second = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "北京天气"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city":"北京"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": "晴 25 度",
+                    },
+                    {"role": "user", "content": "顺便看看上海"},
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert second.status_code == 200, second.text
+        kinds = [kind for kind, _payload in seen]
+        # commit 只能回灌工具结果；带新指令的请求必须重开任务，不能丢指令
+        assert "commit" not in kinds
+        creates = [payload for kind, payload in seen if kind == "create"]
+        assert len(creates) == 2
+        prompt = creates[-1]["user_input"]["messages"][0]["text_content"]
+        assert "晴 25 度" in prompt
+        assert "顺便看看上海" in prompt
+
+
+def test_has_followup_instruction() -> None:
+    session = native_agent.NativeSession(
+        conversation_key="k",
+        conversation_id="c",
+        task_id="t",
+        pending=[
+            {"id": "call_9", "name": "mcp_local_get_weather", "arguments": "{}"}
+        ],
+    )
+    base = [
+        {"role": "user", "content": "北京天气"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_9",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_9", "content": "晴"},
+    ]
+    assert native_agent.has_followup_instruction(session, base) is False
+    assert native_agent.has_followup_instruction(
+        session, base + [{"role": "user", "content": "顺便看看上海"}]
+    ) is True
+    # 空白追加消息不算新指令
+    assert native_agent.has_followup_instruction(
+        session, base + [{"role": "user", "content": "   "}]
+    ) is False
+    # 只带图片的追加消息也要重建，否则 commit 会把它丢掉
+    assert native_agent.has_followup_instruction(
+        session,
+        base
+        + [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AAA"},
+                    }
+                ],
+            }
+        ],
+    ) is True
+    assert native_agent.has_followup_instruction(None, base) is False
+
+
+def test_render_messages_truncates_on_block_boundaries() -> None:
+    messages = [
+        {"role": "user", "content": "第一段" * 50},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "工具结果" * 200},
+        {"role": "user", "content": "最后一问"},
+    ]
+    text = native_agent.render_messages(messages, limit=600)
+    # 只丢整块：要么完整保留，要么整块丢弃，不能把工具结果切成半截
+    assert "...[history truncated]..." in text
+    assert "第一段" in text
+    assert "最后一问" in text
+    assert "工具结果" not in text
+
+
+def test_native_falls_back_to_text_channel(config) -> None:
+    app, client = make_app(config, native_status=404)
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "你好"}],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["choices"][0]["message"]["content"] == "fallback answer"
+        assert body["trae"]["transport"] == "raw"
+        with app.state.accounts.db.read() as conn:
+            count = conn.execute("SELECT COUNT(*) AS n FROM native_sessions").fetchone()
+        assert count["n"] == 0
+
+
+def test_build_create_body_attaches_image_ids(config) -> None:
+    body = native_agent.build_create_body(
+        {"config_name": "test-model", "config_source": 1},
+        config,
+        build_device(),
+        conversation_id="conv-1",
+        prompt="看图",
+        entries=[],
+        image_ids=["tos/a.trae", ""],
+    )
+    assert body["user_input"]["messages"] == [
+        {"type": "text", "text_content": "看图"},
+        {"type": "image", "image_id": "tos/a.trae"},
+    ]
+
+
+def test_render_messages_inlines_attachment_text() -> None:
+    body = base64.b64encode("NATIVE-ATTACH-MARKER".encode("utf-8")).decode("ascii")
+    text = native_agent.render_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "读这个文件"},
+                    {
+                        "type": "file",
+                        "file": {
+                            "filename": "a.txt",
+                            "file_data": "data:text/plain;base64," + body,
+                        },
+                    },
+                ],
+            }
+        ]
+    )
+    assert "读这个文件" in text
+    # 附件正文要真的进 prompt，否则模型会以为没收到
+    assert "NATIVE-ATTACH-MARKER" in text
+    assert "base64" not in text
+
+
+def test_build_create_body_ignores_attachments(config) -> None:
+    # 附件没有可用的引用字段，不能写进 query 假装支持
+    body = native_agent.build_create_body(
+        {"config_name": "test-model", "config_source": 1},
+        config,
+        build_device(),
+        conversation_id="conv-1",
+        prompt="读文件",
+        entries=[],
+    )
+    query = json.loads(body["user_input"]["query"])
+    assert query == [{"type": "text", "data": {"content": "读文件"}}]
+
+
+def test_render_messages_skips_image_placeholder() -> None:
+    text = native_agent.render_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "描述这张图"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AAA"},
+                    },
+                ],
+            }
+        ]
+    )
+    assert "描述这张图" in text
+    assert "omitted" not in text
+
+
+def test_render_messages_drops_all_images_from_text() -> None:
+    text = native_agent.render_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "第一轮"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                ],
+            },
+            {"role": "assistant", "content": "红色"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "第三轮"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+                ],
+            },
+        ]
+    )
+    # 正文是纯文字：没有图片占位，也没有额外说明
+    assert "第一轮" in text and "第三轮" in text
+    assert "图片" not in text
+    assert "[说明]" not in text
+    assert "base64" not in text
+
+
+def test_native_uses_uploaded_image_reference(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "这是什么颜色"},
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,QUJD",
+                            },
+                        ],
+                    }
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        kinds = [kind for kind, _ in seen]
+        assert "upload_url" in kinds and "upload_put" in kinds
+        create = next(payload for kind, payload in seen if kind == "create")
+        parts = create["user_input"]["messages"]
+        assert parts[0]["type"] == "text"
+        assert {"type": "image", "image_id": "tos/x/image/a_1x1.trae"} in parts
+        # 图片单独引用后，正文不再出现占位说明
+        assert "image omitted" not in parts[0]["text_content"]
+        assert response.json()["trae"]["transport"] == "native"
+
+
+def test_native_uploads_only_current_turn_images(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "第一轮"},
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,QUJD",
+                            },
+                        ],
+                    },
+                    {"role": "assistant", "content": "红色"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "这一轮发了几张图"},
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,REVG",
+                            },
+                        ],
+                    },
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        # 只上传最后一条用户消息里的图片
+        uploads = [payload for kind, payload in seen if kind == "upload_url"]
+        assert len(uploads) == 1
+        create = next(payload for kind, payload in seen if kind == "create")
+        parts = create["user_input"]["messages"]
+        assert len([part for part in parts if part.get("type") == "image"]) == 1
+        # 历史图片不进入请求，正文保持纯文字
+        assert "图片" not in parts[0]["text_content"]
+        assert "base64" not in parts[0]["text_content"]
+
+
+def test_image_request_falls_back_when_upload_fails(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "这是什么颜色"},
+                            {"type": "image_url", "image_url": "data:image/png;base64,AAA"},
+                        ],
+                    }
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        kinds = [kind for kind, _ in seen]
+        # 上传不可用时不进原生通道，改走 IDE 通道直传图片
+        assert "create" not in kinds
+        raw = next(payload for kind, payload in seen if kind == "raw")
+        images = [
+            block
+            for block in raw["messages"][-1]["content"]
+            if block.get("type") == "image_url"
+        ]
+        assert images == [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+        ]
+        assert response.json()["trae"]["transport"] == "raw"
+
+
+def test_native_stream_translates_tool_calls(config) -> None:
+    app, client = make_app(config, CREATE_EVENTS)
+    with client:
+        prepare_account(app)
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+                "stream": True,
+            },
+        ) as response:
+            assert response.status_code == 200
+            text = "".join(response.iter_text())
+        chunks = [
+            json.loads(line[6:])
+            for line in text.splitlines()
+            if line.startswith("data: ") and line[6:] != "[DONE]"
+        ]
+        tool_chunks = [
+            chunk
+            for chunk in chunks
+            if chunk.get("choices", [{}])[0].get("delta", {}).get("tool_calls")
+        ]
+        assert tool_chunks
+        # 调用头带名称，之后的增量只补参数
+        head = tool_chunks[0]["choices"][0]["delta"]["tool_calls"][0]
+        assert head["function"]["name"] == "get_weather"
+        function = tool_chunks[-1]["choices"][0]["delta"]["tool_calls"][0]["function"]
+        assert json.loads(function["arguments"]) == {"city": "北京"}
+        assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_tool_payload_sanitizes_and_maps_back() -> None:
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get weather!",
+                "description": "天气",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    entries, back = native_agent.tool_payload(tools)
+    assert entries[0]["name"] == "get_weather"
+    assert back == {"mcp_local_get_weather": "get weather!"}
+
+    entries, _back = native_agent.tool_payload(
+        tools, {"type": "function", "function": {"name": "other"}}
+    )
+    assert entries == []
+
+
+def test_render_messages_and_pending_match() -> None:
+    text = native_agent.render_messages(
+        [
+            {"role": "system", "content": "你是助手"},
+            {"role": "user", "content": "查天气"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_9",
+                        "function": {"name": "get_weather", "arguments": '{"city":"北京"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_9", "content": "晴"},
+        ]
+    )
+    assert "[system]\n你是助手" in text
+    # 历史工具结果要标成已执行，避免无状态重放时模型重复发起同一调用
+    assert "[tool result for call_9 | the client already executed" in text
+    assert "must not be re-run]\n晴" in text
+
+    session = native_agent.NativeSession(
+        conversation_key="k",
+        conversation_id="c",
+        task_id="t",
+        agent_run_id="r",
+        pending=[
+            {"id": "call_9", "name": "mcp_local_get_weather", "arguments": "{}"}
+        ],
+    )
+    matched, contents = native_agent.pending_for_messages(
+        session,
+        [
+            {"role": "tool", "tool_call_id": "call_9", "content": "晴"},
+        ],
+    )
+    assert matched[0]["agent_run_id"] == "r"
+    assert contents == {"call_9": "晴"}
+
+
+def test_encrypt_body_roundtrip() -> None:
+    import os
+
+    pin = os.urandom(8)
+    at = int(time.time())
+    encrypted = native_agent.encrypt_body(b'{"a":1}', pin=pin, at=at)
+    raw = base64.b64decode(encrypted)
+    key = bytearray(native_agent.master_key())
+    for index in range(8):
+        key[index] ^= pin[index]
+    plain = AESGCM(bytes(key)).decrypt(raw[:12], raw[12:], str(at).encode())
+    assert json.loads(plain) == {"a": 1}
+
+
+def test_run_mcp_alias_maps_to_client_tool() -> None:
+    name, arguments = native_agent.client_call(
+        "run_mcp",
+        '{"args":{"city":"北京"},"server_name":"local","tool_name":"get_weather"}',
+        {"mcp_local_get_weather": "get_weather"},
+    )
+    assert name == "get_weather"
+    assert json.loads(arguments) == {"city": "北京"}
+
+
+def test_merge_fragment_handles_snapshot_and_incremental() -> None:
+    # 上游多数时候发累计快照（"{}" → 完整参数），偶尔发真增量
+    assert native_agent._merge_fragment("", '{"city":"北京"}') == '{"city":"北京"}'
+    assert native_agent._merge_fragment("{}", '{"city":"北京"}') == '{"city":"北京"}'
+    assert native_agent._merge_fragment('{"city":', '"北京"}') == '{"city":"北京"}'
+    # 旧快照晚到不能把更完整的参数覆盖回去
+    assert native_agent._merge_fragment('{"city":"北京"}', '{"city":') == '{"city":"北京"}'
+
+
+def test_adapt_emits_call_header_before_completion() -> None:
+    import asyncio
+
+    async def events():
+        yield {
+            "event": "tool_call",
+            "data": {
+                "toolcall_id": "call_1",
+                "tool_name": "mcp_local_get_weather",
+                "arguments": "{}",
+            },
+        }
+        yield {
+            "event": "tool_call",
+            "data": {
+                "toolcall_id": "call_1",
+                "tool_name": "mcp_local_get_weather",
+                "arguments": '{"city":"北京"}',
+            },
+        }
+        yield {"event": "turn_completion", "data": {}}
+
+    async def consume():
+        turn = native_agent.NativeTurn(conversation_id="c")
+        return [
+            event
+            async for event in native_agent.adapt(
+                events(), turn, {"mcp_local_get_weather": "get_weather"}
+            )
+        ]
+
+    out = asyncio.run(consume())
+    # 名称一到就发调用头，参数留到收尾整段发（快照语义不适合逐字增量）
+    assert out[0] == {
+        "event": "tool_call_start",
+        "data": {"tool_call": {"id": "call_1", "name": "get_weather"}},
+    }
+    assert out[1]["event"] == "tool_call"
+    assert out[1]["data"]["tool_calls"][0]["function"]["arguments"] == (
+        '{"city":"北京"}'
+    )
+    assert out[2]["event"] == "turn_completion"
+
+
+def test_adapt_skips_call_header_for_run_mcp() -> None:
+    import asyncio
+
+    async def events():
+        yield {
+            "event": "tool_call",
+            "data": {
+                "toolcall_id": "call_run",
+                "tool_name": "run_mcp",
+                "arguments": (
+                    '{"args":{"city":"北京"},"server_name":"local",'
+                    '"tool_name":"get_weather"}'
+                ),
+            },
+        }
+        yield {"event": "turn_completion", "data": {}}
+
+    async def consume():
+        turn = native_agent.NativeTurn(conversation_id="c")
+        return [
+            event
+            async for event in native_agent.adapt(
+                events(), turn, {"mcp_local_get_weather": "get_weather"}
+            )
+        ]
+
+    out = asyncio.run(consume())
+    # run_mcp 要等参数到齐才能还原真实工具名，不能提前开调用头
+    assert all(event["event"] != "tool_call_start" for event in out)
+    calls = [event for event in out if event["event"] == "tool_call"]
+    assert calls
+    assert calls[0]["data"]["tool_calls"][0]["function"]["name"] == "get_weather"
+
+
+def test_adapt_skips_call_header_when_arguments_truncated() -> None:
+    import asyncio
+
+    async def events():
+        yield {
+            "event": "tool_call",
+            "data": {
+                "toolcall_id": "call_t",
+                "tool_name": "mcp_local_get_weather",
+                "arguments": '{"city":',
+            },
+        }
+        yield {"event": "turn_completion", "data": {}}
+
+    async def consume():
+        turn = native_agent.NativeTurn(conversation_id="c")
+        return [
+            event
+            async for event in native_agent.adapt(
+                events(), turn, {"mcp_local_get_weather": "get_weather"}
+            )
+        ]
+
+    out = asyncio.run(consume())
+    # 参数被截断时不能提前开调用头：下游会丢弃这条调用，客户端只会拿到
+    # 一个空参数、可执行的假调用。
+    assert all(event["event"] != "tool_call_start" for event in out)
+    assert any(event["event"] == "tool_call" for event in out)
+
+
+def test_adapt_skips_call_header_for_non_object_arguments() -> None:
+    import asyncio
+
+    async def events():
+        yield {
+            "event": "tool_call",
+            "data": {
+                "toolcall_id": "call_a",
+                "tool_name": "mcp_local_get_weather",
+                "arguments": "[1,2]",
+            },
+        }
+        yield {"event": "turn_completion", "data": {}}
+
+    async def consume():
+        turn = native_agent.NativeTurn(conversation_id="c")
+        return [
+            event
+            async for event in native_agent.adapt(
+                events(), turn, {"mcp_local_get_weather": "get_weather"}
+            )
+        ]
+
+    out = asyncio.run(consume())
+    # 合法 JSON 但不是对象：下游会按非法参数丢弃，同样不能提前开头
+    assert all(event["event"] != "tool_call_start" for event in out)
+
+
+def test_native_stream_truncated_arguments_never_sends_call(config) -> None:
+    events = [
+        ("task_created", {"task_id": "task-3", "agent_run_id": "run-3"}),
+        (
+            "tool_call",
+            {
+                "toolcall_id": "call_t",
+                "tool_name": "mcp_local_get_weather",
+                "arguments": '{"city":',
+            },
+        ),
+        ("turn_completion", {"task_completion": True}),
+    ]
+    app, client = make_app(config, events)
+    with client:
+        prepare_account(app)
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+                "stream": True,
+            },
+        ) as response:
+            assert response.status_code == 200
+            text = "".join(response.iter_text())
+    # 参数截断：从头到尾不下发调用，客户端收到模型输出错误而不是空参数调用
+    assert "get_weather" not in text
+    assert "invalid arguments" in text
+
+
+def test_native_stream_sends_call_header_before_arguments(config) -> None:
+    app, client = make_app(config, CREATE_EVENTS)
+    with client:
+        prepare_account(app)
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+                "stream": True,
+            },
+        ) as response:
+            assert response.status_code == 200
+            text = "".join(response.iter_text())
+    chunks = [
+        json.loads(line[6:])
+        for line in text.splitlines()
+        if line.startswith("data: ") and line[6:] != "[DONE]"
+    ]
+    calls = [
+        call
+        for chunk in chunks
+        for choice in chunk.get("choices") or []
+        for call in (choice.get("delta") or {}).get("tool_calls") or []
+    ]
+    assert len(calls) == 2
+    # 先到调用头（名称 + 空参数），再补参数；同一个 index
+    assert calls[0]["id"] == "call_1"
+    assert calls[0]["function"] == {"name": "get_weather", "arguments": ""}
+    assert calls[0]["index"] == calls[1]["index"]
+    assert "id" not in calls[1]
+    assert json.loads(calls[1]["function"]["arguments"]) == {"city": "北京"}
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_native_run_mcp_stream_returns_client_tool(config) -> None:
+    events = [
+        ("task_created", {"task_id": "task-2", "agent_run_id": "run-2"}),
+        ("thought", {"thought": "调用工具", "reasoning_content": ""}),
+        (
+            "tool_call",
+            {
+                "toolcall_id": "call_run",
+                "tool_name": "run_mcp",
+                "arguments": (
+                    '{"args":{"city":"北京"},"server_name":"local",'
+                    '"tool_name":"get_weather"}'
+                ),
+            },
+        ),
+        ("turn_completion", {"task_completion": True}),
+    ]
+    app, client = make_app(config, events)
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        call = response.json()["choices"][0]["message"]["tool_calls"][0]
+        assert call["function"]["name"] == "get_weather"
+        assert json.loads(call["function"]["arguments"]) == {"city": "北京"}
+
+
+def test_native_error_code_1005_is_not_account_fault() -> None:
+    import asyncio
+
+    from app.upstream.ide_chat import UpstreamError
+
+    async def events():
+        yield {"event": "error", "data": {"code": 1005, "message": "", "extra": '{"plan":5}'}}
+
+    async def consume() -> None:
+        turn = native_agent.NativeTurn(conversation_id="c")
+        async for _event in native_agent.adapt(events(), turn, {}):
+            pass
+
+    with pytest.raises(UpstreamError) as caught:
+        asyncio.run(consume())
+    assert caught.value.account_fault is False
+    assert "1005" in str(caught.value)
+
+
+def test_gate_serializes_starts(monkeypatch) -> None:
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(native_agent.asyncio, "sleep", fake_sleep)
+    native_agent._gate_last.clear()
+    native_agent._gate_locks.clear()
+
+    import asyncio
+
+    async def run() -> None:
+        await native_agent.gate("acct-gate", 6.0)
+        await native_agent.gate("acct-gate", 6.0)
+
+    asyncio.run(run())
+    assert sleep_calls and sleep_calls[0] > 0
+
+
+def _agent_tools(name: str = "Agent") -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": "subagent",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "description": {"type": "string"},
+                        "prompt": {"type": "string"},
+                        "subagent_type": {"type": "string"},
+                        "response_language": {"type": "string"},
+                    },
+                },
+            },
+        },
+    ]
+
+
+def test_subagent_target_detects_client_agent_tool() -> None:
+    tools = _agent_tools()
+    _entries, back_map = native_agent.tool_payload(tools, None)
+    target = native_agent.subagent_target(tools, back_map)
+    assert target is not None
+    assert target.name == "Agent"
+    assert {"prompt", "subagent_type"} <= target.params
+    weather_only = [tools[0]]
+    _entries, weather_map = native_agent.tool_payload(weather_only, None)
+    assert native_agent.subagent_target(weather_only, weather_map) is None
+
+
+def test_adapt_maps_builtin_task_to_client_agent() -> None:
+    import asyncio
+
+    patches = [
+        "{}",
+        json.dumps({"description": "计算 1+"}, ensure_ascii=False),
+        json.dumps({"description": "1", "query": "请"}, ensure_ascii=False),
+        json.dumps({"query": "计算 1+1 的结果，只回复"}, ensure_ascii=False),
+        json.dumps(
+            {"query": "一个数字，不要做其他任何事情。"}, ensure_ascii=False
+        ),
+        json.dumps({"subagent_type": "general-purpose"}, ensure_ascii=False),
+        json.dumps({"response_language": "中文"}, ensure_ascii=False),
+    ]
+
+    async def events():
+        for patch in patches:
+            yield {
+                "event": "tool_call",
+                "data": {
+                    "toolcall_id": "call_task",
+                    "tool_name": "Task",
+                    "arguments": patch,
+                },
+            }
+        yield {"event": "turn_completion", "data": {}}
+
+    target = native_agent.SubagentTarget(
+        name="Agent",
+        params={"description", "prompt", "subagent_type", "response_language"},
+    )
+
+    async def consume():
+        turn = native_agent.NativeTurn(conversation_id="c")
+        out = [
+            event
+            async for event in native_agent.adapt(events(), turn, {}, target)
+        ]
+        return turn, out
+
+    turn, out = asyncio.run(consume())
+    calls = [event for event in out if event["event"] == "tool_call"]
+    assert calls
+    # 收尾 flush 与生成器末尾 flush 会各发一次，交给下游按 id 去重
+    assert {call["data"]["tool_calls"][0]["id"] for call in calls} == {"call_task"}
+    function = calls[0]["data"]["tool_calls"][0]["function"]
+    assert function["name"] == "Agent"
+    arguments = json.loads(function["arguments"])
+    assert arguments["description"] == "计算 1+1"
+    assert arguments["prompt"].startswith("请计算 1+1")
+    assert arguments["prompt"].endswith("不要做其他任何事情。")
+    assert arguments["subagent_type"] == "general-purpose"
+    assert arguments["response_language"] == "中文"
+    # 续接上游任务时仍要用上游自己的工具名
+    assert turn.pending[0]["name"] == "Task"
+    # 分片补丁不提前发调用头，避免客户端拿空参数执行
+    assert not [event for event in out if event["event"] == "tool_call_start"]
+
+
+def test_subagent_arguments_drop_async_flags() -> None:
+    target = native_agent.SubagentTarget(
+        name="Agent",
+        params={"description", "prompt", "run_in_background", "is_async"},
+    )
+    arguments = json.loads(
+        native_agent._subagent_arguments(
+            {
+                "description": "计算 1+1",
+                "run_in_background": True,
+                "is_async": True,
+            },
+            target,
+        )
+    )
+    # 后台子代理接不住 commit 时序，统一按前台执行
+    assert arguments == {"description": "计算 1+1"}
+
+
+def test_builtin_subagent_pending_detects_mapped_task() -> None:
+    assert native_agent.builtin_subagent_pending(
+        [{"id": "call_1", "name": "Task", "patch": {"description": "x"}}]
+    )
+    assert not native_agent.builtin_subagent_pending(
+        [{"id": "call_2", "name": "mcp_local_get_weather", "arguments": "{}"}]
+    )
+    assert not native_agent.builtin_subagent_pending([])
+
+
+def test_prompt_rules_unchanged_without_subagent() -> None:
+    assert native_agent.prompt_rules("auto", None, [{"name": "Agent"}]) == ""
+    assert "必须调用" in native_agent.prompt_rules(
+        "required", None, [{"name": "Agent"}]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 服务端历史续聊：会话 id 固定，下一轮只发新消息 + history_id_list
+
+
+def history_event(history_id: str, source: str = "user_input") -> tuple:
+    return (
+        "history",
+        {"history_data": {"history_id": history_id, "source": source}},
+    )
+
+
+WEATHER_CALL = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city":"北京"}'},
+        }
+    ],
+}
+
+WEATHER_RESULT = {"role": "tool", "tool_call_id": "call_1", "content": "晴 25 度"}
+
+FIRST_CREATE = [
+    ("agent_identity", {"agent_type": "solo_agent"}),
+    ("task_created", {"task_id": "task-1", "agent_run_id": "run-1"}),
+    history_event("h1"),
+    ("thought", {"thought": "查一下", "reasoning_content": ""}),
+    (
+        "tool_call",
+        {
+            "toolcall_id": "call_1",
+            "tool_name": "mcp_local_get_weather",
+            "arguments": '{"city":"北京"}',
+        },
+    ),
+    history_event("h2", "llm_default"),
+    ("token_usage", {"usage": {"prompt_tokens": 12, "completion_tokens": 3}}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+TOOL_COMMIT = [
+    history_event("h3", "Shell"),
+    ("thought", {"thought": "北京晴", "reasoning_content": ""}),
+    history_event("h4", "llm_default"),
+    ("turn_completion", {"task_completion": True}),
+]
+
+SECOND_CREATE = [
+    ("task_created", {"task_id": "task-2", "agent_run_id": "run-2"}),
+    history_event("h5"),
+    ("thought", {"thought": "上海多云", "reasoning_content": ""}),
+    history_event("h6", "llm_default"),
+    ("token_usage", {"usage": {"prompt_tokens": 20, "completion_tokens": 5}}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+
+def post_chat(client, messages):
+    return client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer test-key"},
+        json={"model": "test-model", "messages": messages, "tools": TOOLS},
+    )
+
+
+def wait_for_seen(seen, kind: str, count: int, timeout: float = 3.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if sum(1 for item, _ in seen if item == kind) >= count:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def run_weather_rounds(client, first_user_text: str = "北京天气"):
+    first = post_chat(client, [{"role": "user", "content": first_user_text}])
+    assert first.status_code == 200, first.text
+    tool_turn = [
+        {"role": "user", "content": first_user_text},
+        WEATHER_CALL,
+        WEATHER_RESULT,
+    ]
+    second = post_chat(client, tool_turn)
+    assert second.status_code == 200, second.text
+    assert second.json()["choices"][0]["message"]["content"] == "北京晴"
+    return tool_turn + [
+        {"role": "assistant", "content": "北京晴"},
+        {"role": "user", "content": "上海呢"},
+    ]
+
+
+def payloads(seen, kind: str) -> list[dict]:
+    return [payload for item, payload in seen if item == kind]
+
+
+def test_incremental_tail_only_accepts_new_user_turn() -> None:
+    base = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "北京天气"},
+    ]
+    covered = [native_agent.message_fingerprint(message) for message in base]
+    followup = base + [
+        {"role": "assistant", "content": "北京晴"},
+        {"role": "user", "content": "上海呢"},
+    ]
+    # 中间夹着上一轮的最终回答：已在服务端历史里，只发新的用户消息
+    assert native_agent.incremental_tail(covered, followup) == [
+        {"role": "user", "content": "上海呢"}
+    ]
+    # assistant 正文被客户端裁剪或改写不算不一致
+    trimmed = base + [
+        {"role": "assistant", "content": "(已裁剪)"},
+        {"role": "user", "content": "上海呢"},
+    ]
+    assert native_agent.incremental_tail(covered, trimmed) is not None
+
+    # 历史被改写或压缩：整段重放
+    assert native_agent.incremental_tail(
+        covered, [{"role": "user", "content": "上海呢"}]
+    ) is None
+    edited = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "天津天气"},
+        {"role": "assistant", "content": "x"},
+        {"role": "user", "content": "上海呢"},
+    ]
+    assert native_agent.incremental_tail(covered, edited) is None
+
+    # 末尾是工具结果轮：走 commit，不走增量
+    tool_turn = base + [WEATHER_CALL, WEATHER_RESULT]
+    assert native_agent.incremental_tail(covered, tool_turn) is None
+    # 中间夹着还没回灌的工具调用
+    assert native_agent.incremental_tail(
+        covered, base + [WEATHER_CALL, {"role": "user", "content": "继续"}]
+    ) is None
+
+    # 工具结果被改写
+    covered_tools = [native_agent.message_fingerprint(message) for message in tool_turn]
+    rewritten = base + [
+        WEATHER_CALL,
+        {"role": "tool", "tool_call_id": "call_1", "content": "雨"},
+        {"role": "assistant", "content": "雨"},
+        {"role": "user", "content": "上海呢"},
+    ]
+    assert native_agent.incremental_tail(covered_tools, rewritten) is None
+    # 没有覆盖记录，或没有新消息
+    assert native_agent.incremental_tail([], followup) is None
+    assert native_agent.incremental_tail(covered, base) is None
+
+
+def test_plan_history_turn_requires_same_account_and_history() -> None:
+    messages = [{"role": "user", "content": "一"}, {"role": "user", "content": "二"}]
+    state = native_agent.NativeHistory(
+        conversation_key="k",
+        conversation_id="c",
+        account_id="a1",
+        history_ids=["h1"],
+        covered=[native_agent.message_fingerprint(messages[0])],
+    )
+    plan = native_agent.plan_history_turn(state, messages, "a1")
+    assert plan.mode == "incremental"
+    assert plan.conversation_id == "c" and plan.history_ids == ["h1"]
+    assert plan.tail == [{"role": "user", "content": "二"}]
+    # 换了账号、没有历史 ID、没有状态：都整段重放
+    assert native_agent.plan_history_turn(state, messages, "a2").mode == "replay"
+    state.history_ids = []
+    assert native_agent.plan_history_turn(state, messages, "a1").mode == "replay"
+    assert native_agent.plan_history_turn(None, messages, "a1").mode == "replay"
+
+
+def test_adapt_collects_history_ids_and_flags_missing() -> None:
+    import asyncio
+
+    async def events():
+        yield {"event": "task_created", "data": {"task_id": "t", "agent_run_id": "r"}}
+        yield {"event": "history", "data": {"history_data": {"history_id": "h1"}}}
+        yield {"event": "history", "data": {"history_data": {"history_id": "h1"}}}
+        yield {"event": "history", "data": {"history_data": {"history_id": "h2"}}}
+        yield {"event": "thought", "data": {"thought": "答", "reasoning_content": ""}}
+        yield {"event": "turn_completion", "data": {"task_completion": True}}
+
+    async def missing_events():
+        yield {"event": "history", "data": {"history_data": {"history_id": "h9"}}}
+        yield {"event": "missing_history", "data": {"history_id_list": ["h0"]}}
+
+    async def consume(source):
+        turn = native_agent.NativeTurn(conversation_id="c")
+        return [
+            event
+            async for event in native_agent.adapt(source(), turn, {})
+        ], turn
+
+    out, turn = asyncio.run(consume(events))
+    # history 事件不往下游透传
+    assert [event["event"] for event in out] == ["text_delta", "turn_completion"]
+    assert turn.history_ids == ["h1", "h2"]
+    assert turn.completed and not turn.missing_history
+
+    _out, turn = asyncio.run(consume(missing_events))
+    assert turn.missing_history and not turn.completed
+
+
+def test_build_create_body_accepts_session_and_history_ids(config) -> None:
+    device = build_device()
+    plain = native_agent.build_create_body(
+        {"config_name": "test-model", "config_source": 1},
+        config,
+        device,
+        conversation_id="conversation-1",
+        prompt="你好",
+        entries=[],
+    )
+    assert plain["session_id"] == "conversation-1"
+    assert plain["user_input"]["id"] == "conversation-1"
+    assert plain["history_id_list"] == []
+
+    incremental = native_agent.build_create_body(
+        {"config_name": "test-model", "config_source": 1},
+        config,
+        device,
+        conversation_id="conversation-1",
+        session_id="session-2",
+        history_ids=["h1", "h2"],
+        prompt="上海呢",
+        entries=[],
+    )
+    assert incremental["conversation_id"] == "conversation-1"
+    assert incremental["session_id"] == "session-2"
+    assert incremental["user_input"]["id"] == "session-2"
+    assert incremental["history_id_list"] == ["h1", "h2"]
+    assert incremental["server_history_cache_limit"] == 1000
+    assert incremental["user_input"]["messages"][0]["text_content"] == "上海呢"
+
+
+def test_native_server_history_second_turn_sends_only_new_message(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        commit_events=TOOL_COMMIT,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+    )
+    with client:
+        prepare_account(app)
+        messages = run_weather_rounds(client)
+        third = post_chat(client, messages)
+        assert third.status_code == 200, third.text
+        assert third.json()["choices"][0]["message"]["content"] == "上海多云"
+
+        creates = payloads(seen, "create")
+        assert len(creates) == 2
+        # 首轮：新会话，没有历史可引用
+        assert creates[0]["history_id_list"] == []
+        assert creates[0]["session_id"] == creates[0]["conversation_id"]
+        # 第三轮：会话 id 不变，session_id 新建，只发新消息，历史靠 ID 引用
+        second = creates[1]
+        assert second["conversation_id"] == creates[0]["conversation_id"]
+        assert second["session_id"] != second["conversation_id"]
+        assert second["user_input"]["id"] == second["session_id"]
+        assert second["history_id_list"] == ["h1", "h2", "h3", "h4"]
+        text = second["user_input"]["messages"][0]["text_content"]
+        assert "上海呢" in text and "北京天气" not in text and "晴 25 度" not in text
+
+        queries = payloads(seen, "query")
+        assert [query["history_id_list"] for query in queries] == [
+            ["h1", "h2", "h3", "h4"]
+        ]
+        assert wait_for_seen(seen, "sync", 3)
+        assert [sync["received"] for sync in payloads(seen, "sync")] == [
+            ["h1", "h2"],
+            ["h3", "h4"],
+            ["h5", "h6"],
+        ]
+        with app.state.accounts.db.read() as conn:
+            rows = conn.execute("SELECT * FROM native_history").fetchall()
+        assert len(rows) == 1
+        assert json.loads(rows[0]["history_ids"]) == ["h1", "h2", "h3", "h4", "h5", "h6"]
+        assert rows[0]["conversation_id"] == creates[0]["conversation_id"]
+
+
+def test_native_server_history_replays_when_history_changes(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        commit_events=TOOL_COMMIT,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+    )
+    with client:
+        prepare_account(app)
+        messages = run_weather_rounds(client)
+        # 客户端改写了之前的工具结果，与已存的历史对不上（首条消息没动，
+        # 所以还是同一个会话键）
+        messages[2]["content"] = "雨 10 度"
+        third = post_chat(client, messages)
+        assert third.status_code == 200, third.text
+
+        creates = payloads(seen, "create")
+        assert len(creates) == 2
+        assert creates[1]["history_id_list"] == []
+        assert creates[1]["conversation_id"] != creates[0]["conversation_id"]
+        text = creates[1]["user_input"]["messages"][0]["text_content"]
+        assert "雨 10 度" in text and "上海呢" in text
+        # 对不上就不去问服务端
+        assert payloads(seen, "query") == []
+        # 改写后的这一轮成为新会话的历史起点
+        with app.state.accounts.db.read() as conn:
+            rows = conn.execute("SELECT * FROM native_history").fetchall()
+        assert len(rows) == 1
+        assert json.loads(rows[0]["history_ids"]) == ["h5", "h6"]
+        assert rows[0]["conversation_id"] == creates[1]["conversation_id"]
+
+
+def test_native_server_history_replays_when_server_reports_missing(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        commit_events=TOOL_COMMIT,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+        query_response={"missing": ["h1"], "code": None, "message": None},
+    )
+    with client:
+        prepare_account(app)
+        messages = run_weather_rounds(client)
+        third = post_chat(client, messages)
+        assert third.status_code == 200, third.text
+
+        creates = payloads(seen, "create")
+        assert len(payloads(seen, "query")) == 1
+        assert creates[1]["history_id_list"] == []
+        assert creates[1]["conversation_id"] != creates[0]["conversation_id"]
+        assert "北京天气" in creates[1]["user_input"]["messages"][0]["text_content"]
+
+
+def test_native_history_disabled_keeps_full_replay(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    assert config.native_server_history is False
+    app, client = make_app(
+        config,
+        seen=seen,
+        commit_events=TOOL_COMMIT,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+    )
+    with client:
+        prepare_account(app)
+        messages = run_weather_rounds(client)
+        third = post_chat(client, messages)
+        assert third.status_code == 200, third.text
+
+        creates = payloads(seen, "create")
+        assert len(creates) == 2
+        assert creates[1]["history_id_list"] == []
+        assert creates[1]["conversation_id"] != creates[0]["conversation_id"]
+        assert creates[1]["session_id"] == creates[1]["conversation_id"]
+        text = creates[1]["user_input"]["messages"][0]["text_content"]
+        assert "北京天气" in text and "上海呢" in text
+        assert payloads(seen, "query") == []
+        with app.state.accounts.db.read() as conn:
+            rows = conn.execute("SELECT * FROM native_history").fetchall()
+        assert rows == []
+
+
+def test_native_history_store_records_and_clears(config) -> None:
+    from app.db import Database
+
+    db = Database(config.db_path)
+    db.migrate()
+    store = native_agent.NativeHistoryStore(db)
+    first = [{"role": "user", "content": "一"}]
+    second = first + [{"role": "assistant", "content": "答"}, {"role": "user", "content": "二"}]
+    store.record("k", "c1", "a1", ["h1", "h2"], first)
+    state = store.get("k")
+    assert state.history_ids == ["h1", "h2"] and state.covered == [
+        native_agent.message_fingerprint(first[0])
+    ]
+    # 同一会话：追加并去重，覆盖位置前移
+    store.record("k", "c1", "a1", ["h2", "h3"], second)
+    state = store.get("k")
+    assert state.history_ids == ["h1", "h2", "h3"]
+    assert len(state.covered) == 3
+    # 换了会话：历史从这轮重新起算
+    store.record("k", "c2", "a2", ["h9"], second)
+    state = store.get("k")
+    assert state.conversation_id == "c2" and state.history_ids == ["h9"]
+    store.clear("k")
+    assert store.get("k") is None
+
+
+# ---------------------------------------------------------------------------
+# 网关代答：模型调了客户端没有声明的上游内置工具
+
+
+def builtin_call(call_id: str, name: str, arguments: str = "{}") -> tuple:
+    return (
+        "tool_call",
+        {"toolcall_id": call_id, "tool_name": name, "arguments": arguments},
+    )
+
+
+UNSUPPORTED_CREATE = [
+    ("agent_identity", {"agent_type": "solo_agent"}),
+    ("task_created", {"task_id": "task-1", "agent_run_id": "run-1"}),
+    ("thought", {"thought": "先开个新上下文。", "reasoning_content": ""}),
+    builtin_call("call_9", "new_context"),
+    ("token_usage", {"usage": {"prompt_tokens": 12, "completion_tokens": 3}}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+AFTER_REPLY = [
+    ("thought", {"thought": "直接回答。", "reasoning_content": ""}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+
+def test_unsupported_calls_requires_every_call_to_be_unimplemented() -> None:
+    back_map = {"mcp_local_get_weather": "get_weather"}
+    done = {"completed": True, "task_id": "task-1"}
+    turn = native_agent.NativeTurn(
+        pending=[{"id": "c1", "name": "new_context", "arguments": "{}"}], **done
+    )
+    assert native_agent.unsupported_calls(turn, back_map)[0]["name"] == "new_context"
+    # 客户端工具（含 run_mcp 包装）不算
+    turn.pending = [{"id": "c1", "name": "mcp_local_get_weather", "arguments": "{}"}]
+    assert native_agent.unsupported_calls(turn, back_map) == []
+    turn.pending = [
+        {
+            "id": "c1",
+            "name": "run_mcp",
+            "arguments": '{"args":{"city":"北京"},"server_name":"local","tool_name":"get_weather"}',
+        }
+    ]
+    assert native_agent.unsupported_calls(turn, back_map) == []
+    # 和客户端工具混在一起：不代答
+    turn.pending = [
+        {"id": "c1", "name": "mcp_local_get_weather", "arguments": "{}"},
+        {"id": "c2", "name": "new_context", "arguments": "{}"},
+    ]
+    assert native_agent.unsupported_calls(turn, back_map) == []
+    # 没收尾、没有任务、没有调用：不代答
+    assert native_agent.unsupported_calls(
+        native_agent.NativeTurn(pending=turn.pending, task_id="task-1"), back_map
+    ) == []
+    assert native_agent.unsupported_calls(
+        native_agent.NativeTurn(pending=turn.pending, completed=True), back_map
+    ) == []
+    assert native_agent.unsupported_calls(native_agent.NativeTurn(**done), back_map) == []
+
+
+def test_unsupported_calls_keeps_mapped_builtin_subagent() -> None:
+    back_map = {"mcp_local_Agent": "Agent"}
+    turn = native_agent.NativeTurn(
+        completed=True,
+        task_id="task-1",
+        pending=[
+            {
+                "id": "c1",
+                "name": "Task",
+                "patch": {"description": "x", "query": "y"},
+                "arguments": "",
+            }
+        ],
+    )
+    target = native_agent.subagent_target(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "Agent",
+                    "description": "launch a subagent",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"prompt": {"type": "string"}},
+                    },
+                },
+            }
+        ],
+        back_map,
+    )
+    # 客户端声明了子代理工具：内置 Task 已映射，不能代答
+    assert native_agent.unsupported_calls(turn, back_map, target) == []
+    # 没声明：才轮到网关代答
+    assert native_agent.unsupported_calls(turn, back_map, None) != []
+
+
+def test_adapt_sends_no_call_header_for_unsupported_tool() -> None:
+    import asyncio
+
+    async def events():
+        yield {"event": "tool_call", "data": {"toolcall_id": "c1", "tool_name": "new_context", "arguments": "{}"}}
+        yield {"event": "tool_call", "data": {"toolcall_id": "c1", "tool_name": "new_context", "arguments": '{"a":1}'}}
+        yield {"event": "turn_completion", "data": {}}
+
+    async def consume():
+        turn = native_agent.NativeTurn(conversation_id="c", task_id="t")
+        return [
+            event["event"]
+            async for event in native_agent.adapt(events(), turn, {"mcp_local_get_weather": "get_weather"})
+        ]
+
+    # 没有调用头（调用最终由网关代答，不会交到客户端手里）
+    names = asyncio.run(consume())
+    assert "tool_call" in names and "tool_call_start" not in names
+
+
+def test_gateway_replies_to_unsupported_builtin_tool(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[UNSUPPORTED_CREATE],
+        commit_queue=[AFTER_REPLY],
+    )
+    with client:
+        prepare_account(app)
+        response = post_chat(client, [{"role": "user", "content": "帮我整理一下"}])
+        assert response.status_code == 200, response.text
+        body = response.json()
+        message = body["choices"][0]["message"]
+        # 下游看到的是一条连续的回答，没有收到那个它不认识的工具调用
+        assert message["content"] == "先开个新上下文。直接回答。"
+        assert not message.get("tool_calls")
+        assert body["trae"]["transport"] == "native"
+
+        commits = payloads(seen, "commit")
+        assert len(commits) == 1
+        result = commits[0]["toolcall_results"][0]
+        assert result["toolcall_id"] == "call_9"
+        assert result["toolcall_name"] == "new_context"
+        assert result["toolcall_status"] == "failed"
+        assert result["agent_run_id"] == "run-1"
+        assert commits[0]["request_seq"] == 2
+        payload = json.loads(result["toolcall_resp"])
+        assert payload["is_error"] is True
+        assert "not available" in payload["content"][0]["text"]
+        # 最终回答没有待回灌的调用
+        with app.state.accounts.db.read() as conn:
+            assert conn.execute("SELECT COUNT(*) AS n FROM native_sessions").fetchone()["n"] == 0
+
+
+def test_gateway_replies_to_unsupported_tool_when_streaming(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[UNSUPPORTED_CREATE],
+        commit_queue=[AFTER_REPLY],
+    )
+    with client:
+        prepare_account(app)
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "帮我整理一下"}],
+                "tools": TOOLS,
+                "stream": True,
+            },
+        ) as response:
+            assert response.status_code == 200
+            text = "".join(chunk for chunk in response.iter_text())
+        assert "先开个新上下文。" in text and "直接回答。" in text
+        assert "tool_calls" not in text and "new_context" not in text
+        assert len(payloads(seen, "commit")) == 1
+
+
+def test_gateway_passes_through_when_mixed_with_client_tool(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    mixed = list(UNSUPPORTED_CREATE)[:-2] + [
+        builtin_call("call_1", "mcp_local_get_weather", '{"city":"北京"}'),
+        ("turn_completion", {"task_completion": True}),
+    ]
+    app, client = make_app(config, seen=seen, create_queue=[mixed])
+    with client:
+        prepare_account(app)
+        response = post_chat(client, [{"role": "user", "content": "查天气"}])
+        assert response.status_code == 200, response.text
+        calls = response.json()["choices"][0]["message"]["tool_calls"]
+        # 混着客户端工具时不代答。翻译层只认声明过的工具，那个内置调用到不了
+        # 客户端，但仍留在待回灌列表里，与代答之前一致
+        assert [call["function"]["name"] for call in calls] == ["get_weather"]
+        assert payloads(seen, "commit") == []
+
+
+def test_gateway_passes_through_when_reply_fails(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[UNSUPPORTED_CREATE],
+        commit_status=500,
+    )
+    with client:
+        prepare_account(app)
+        response = post_chat(client, [{"role": "user", "content": "帮我整理一下"}])
+        assert response.status_code == 200, response.text
+        message = response.json()["choices"][0]["message"]
+        # 代答没接上：退回代答之前的行为。翻译层只认声明过的工具，那个内置
+        # 调用到不了客户端，所以下游只拿到思考文本
+        assert message["content"] == "先开个新上下文。"
+        assert not message.get("tool_calls")
+        assert len(payloads(seen, "commit")) == 1
+
+
+def test_gateway_stops_replying_after_round_limit(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    again = [
+        builtin_call("call_10", "new_context"),
+        ("turn_completion", {"task_completion": True}),
+    ]
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[UNSUPPORTED_CREATE],
+        commit_queue=[list(again), list(again)],
+    )
+    with client:
+        prepare_account(app)
+        response = post_chat(client, [{"role": "user", "content": "帮我整理一下"}])
+        assert response.status_code == 200, response.text
+        # 代答两轮后模型还在调，不再继续，退回代答之前的行为
+        assert len(payloads(seen, "commit")) == native_agent.MAX_AUTO_ROUNDS
+        assert not response.json()["choices"][0]["message"].get("tool_calls")

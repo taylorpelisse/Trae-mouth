@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from app.upstream.native_billing import NativeBillingTracker
+
+
+def make_tracker(totals: list[dict | None], seen: list[tuple[str, int, float]]):
+    calls = list(totals)
+
+    async def fetch(token: str, session_id: str):
+        return calls.pop(0) if calls else None
+
+    tracker = NativeBillingTracker(
+        fetch,
+        lambda request_id, cached, credits: seen.append(
+            (request_id, cached, credits)
+        ),
+        poll_interval=999,
+    )
+    return tracker
+
+
+def test_before_settles_previous_round() -> None:
+    seen: list[tuple[str, int, float]] = []
+    tracker = make_tracker(
+        [{"input_tokens": 100, "cached_tokens": 80, "credits": 0.1}], seen
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100)
+        await tracker.before("session", "token", "r2")
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 80, 0.1)]
+
+
+def test_unsettled_rounds_are_apportioned() -> None:
+    seen: list[tuple[str, int, float]] = []
+    tracker = make_tracker(
+        [
+            {"input_tokens": 50, "cached_tokens": 0, "credits": 0.0},
+            {
+                "input_tokens": 250,
+                "cached_tokens": 200,
+                "credits": 0.2,
+            },
+        ],
+        seen,
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100)
+        await tracker.before("session", "token", "r2")
+        await tracker.after("session", "r2", 150)
+        await tracker.before("session", "token", "r3")
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 80, 0.08), ("r2", 120, 0.12)]
+
+
+def test_poll_settles_without_next_request() -> None:
+    seen: list[tuple[str, int, float]] = []
+    tracker = NativeBillingTracker(
+        _poll_fetch,
+        lambda request_id, cached, credits: seen.append(
+            (request_id, cached, credits)
+        ),
+        poll_interval=0.01,
+        settle_grace=0.01,
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100)
+        await asyncio.sleep(0.08)
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 80, 0.1)]
+
+
+_calls = 0
+
+
+async def _poll_fetch(token: str, session_id: str):
+    global _calls
+    _calls += 1
+    if _calls == 1:
+        return None
+    return {"input_tokens": 100, "cached_tokens": 80, "credits": 0.1}
+
+
+def test_failed_round_does_not_block_settlement() -> None:
+    seen: list[tuple[str, int, float]] = []
+    tracker = make_tracker(
+        [{"input_tokens": 100, "cached_tokens": 80, "credits": 0.1}], seen
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "failed")
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100)
+        await tracker.before("session", "token", "r2")
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 80, 0.1)]

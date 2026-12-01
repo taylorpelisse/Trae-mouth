@@ -1,0 +1,369 @@
+# Trae Mouth
+
+<img src="assets/logo.svg" alt="Trae Mouth" width="88" align="right">
+
+把 Trae CN 账号池变成标准的 OpenAI / Anthropic 接口。
+
+```text
+客户端（Codex · Claude Code · OpenAI / Anthropic SDK） → Trae Mouth → Trae CN 账号池
+```
+
+一个 Python 进程加一个 SQLite 文件，自带管理后台。[更新日志](https://github.com/taylorpelisse/Trae-mouth/releases) · [问题反馈](https://github.com/taylorpelisse/Trae-mouth/issues)
+
+**适用场景**
+
+- 单账号也要标准接口：给 Codex、Claude Code 或任何 OpenAI 兼容客户端用
+- 多账号分摊额度：自动选号、粘性、换号、临期积分优先
+- 多人多 Key：配额、IP 白名单、scope、按 Key 绑定账号，各管各的
+
+## 管理后台
+
+| 仪表盘 | 模型 |
+| --- | --- |
+| <img src="assets/dashboard.png" alt="仪表盘：账号健康、调用趋势与上游状态"> | <img src="assets/models.png" alt="模型目录：42 个模型与能力标记"> |
+
+- **仪表盘**：账号健康与调用概览，调用趋势、Token 构成、积分收支，0.5 秒自动刷新
+- **账号**：登录助手 / 手动 / 本机三种导入方式，备注、排序、单账号并发、启停、临期积分提醒
+- **模型**：全部账号目录的合并视图，标注上下文、推理档位、视觉、原生工具与 1M 变体，一键复制模型 ID
+- **密钥**：下游 Key 的配额、IP 白名单、scope 与账号绑定；只存哈希，明文仅创建时展示一次
+- **设置 / 功能**：通道、原生工具、并发限流、维护时刻、模型别名、在线更新，改完即时生效
+- **测试台**：选模型、选通道直接对话，带工具探针与 1M 探针
+
+---
+
+## 快速开始
+
+```bash
+# Docker（推荐）
+docker run -d --name trae-mouth -p 18792:18792 \
+  -v /srv/trae-mouth/data:/data --env-file .env \
+  ghcr.io/taylorpelisse/trae-mouth:latest
+
+# 或本机运行（Python 3.10+）
+python -m pip install -r requirements.txt
+cp .env.example .env
+python run.py
+```
+
+打开 `http://127.0.0.1:18792/admin` 创建管理员，然后：
+
+- **导入账号** — 登录助手生成导入码并下载脚本，浏览器授权后自动回传；也可以粘贴 Cloud-IDE-JWT / refreshToken，或在与 Trae 同机时直接读本机 `storage.json`
+- **创建密钥** — 在「密钥」页创建下游 API Key，可限制配额、IP 和账号
+- **接入客户端** — 把 `base_url` 指向本服务，见[客户端接入](#客户端接入)
+
+模型 ID 以 `GET /v1/models` 为准，或在「模型」页复制。
+
+<details>
+<summary><strong>对外部署</strong></summary>
+
+```dotenv
+TRAE_MOUTH_HOST=0.0.0.0
+TRAE_MOUTH_API_KEY=<随机长串>
+TRAE_MOUTH_ADMIN_PASSWORD=<强密码>
+TRAE_MOUTH_PUBLIC_BASE_URL=https://trae.example.com
+TRAE_MOUTH_COOKIE_SECURE=1
+TRAE_MOUTH_TRUST_PROXY=1
+TRAE_MOUTH_ALLOW_LOCAL_IMPORT=0
+```
+
+未配置 `TRAE_MOUTH_API_KEY` 时只接受本机回环请求。`data/` 必须挂载为卷，数据库、主密钥和运行时锁都在里面。
+
+</details>
+
+<details>
+<summary><strong>反向代理</strong></summary>
+
+流式响应需要关闭代理缓冲，并把读超时设长：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:18792;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_read_timeout 600s;
+}
+```
+
+</details>
+
+---
+
+## 架构
+
+```text
+ Trae Mouth（单进程）
+ ├─ 协议层     /v1/chat/completions · /v1/responses · /v1/messages
+ │             只做协议翻译，其余全部复用 chat 链路
+ ├─ 对话链路   鉴权 → 模型解析 → 账号选择 → 通道选择 → 流式转换
+ │             失败换号 · 心跳 · 用量与计费
+ ├─ 账号池     导入 · 粘性 · 轮转 · 冷却 · 并发 · Key 绑定
+ ├─ 维护调度   令牌续期 · 保活 · 积分 · 签到 · 模型目录（全部错峰）
+ └─ 上游适配   IDE / Web 通道 · 原生工具 · 图片上传 · 附件解析
+
+ 存储 SQLite（WAL）+ master.key  ·  管理后台 /admin（React）
+```
+
+| 层 | 职责 |
+| --- | --- |
+| 协议层 | 三套下游协议的请求解析、响应与 SSE 事件转换；Responses 与 Messages 不自己选号、不计费 |
+| 对话链路 | 鉴权、Key 配额与 scope、模型解析、账号选择、失败换号、流式心跳、用量记录 |
+| 账号池 | 导入与加密存储、会话粘性、轮转、冷却、并发上限、按 Key 绑定 |
+| 维护调度 | 令牌续期、保活、积分刷新、自动签到、模型目录刷新 |
+| 上游适配 | IDE / Web 通道对话、原生工具通道、图片上传、附件解析、模型目录、签到 |
+| 管理后台 | React 单页应用，由 FastAPI 在 `/admin` 直接提供 |
+
+<details>
+<summary><strong>一次请求的处理顺序</strong></summary>
+
+1. **鉴权**：`Authorization: Bearer <key>` 或 `x-api-key`；校验 scope、配额、IP 白名单
+2. **模型解析**：按模型名（可带通道前缀）和全局配置决定通道与是否用 1M 变体
+3. **账号选择**：显式指定 → 会话粘性 → Key 绑定范围 → 临期积分优先 → 最小在途；跳过冷却中、低于闸值的账号
+4. **构造上游请求**：带 `tools` 且 `tool_choice` 不为 `none` 走原生工具通道，否则走普通对话通道
+5. **流式解析**：上游 SSE 转回下游协议事件；无输出期间按 `TRAE_MOUTH_STREAM_HEARTBEAT` 发心跳
+6. **失败处理**：首字超时、限流、账号级错误触发换号，单次最多换 `TRAE_MOUTH_ACCOUNT_FAILOVER_LIMIT` 个账号；工具会话换号后用完整历史重建
+7. **用量记录**：Token、缓存命中、首字延迟、耗时、错误落库；积分从账单接口异步回查
+
+</details>
+
+---
+
+## 核心功能
+
+### 能力总览
+
+| 通道 | 前缀 | 工具调用 | 1M 上下文 |
+| --- | --- | --- | --- |
+| **IDE** | 默认 | 支持 | 支持 |
+| Solo | `solo/` | — | — |
+| Remote | `remote/` | — | — |
+| Work | `work/` | — | — |
+| Design | `design/` | — | — |
+
+下游协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages，均支持流式与工具调用，思考内容放在 `reasoning_content`。
+
+<details>
+<summary><strong>切换通道</strong></summary>
+
+```dotenv
+# 全局 IDE（默认开启）：模型 ID 直接写，所有请求走 IDE 通道
+TRAE_MOUTH_GLOBAL_IDE=1
+# 关闭后用前缀选通道：remote/<模型 ID>、work/<模型 ID> …
+# 也可以用请求头 X-Trae-Channel
+```
+
+</details>
+
+<details>
+<summary><strong>响应头与状态码</strong></summary>
+
+每个响应都带排查用的头：
+
+| 头 | 含义 |
+| --- | --- |
+| `X-Request-Id` | 请求 ID，用于 `GET /v1/usage/{request_id}` 回查用量与结算 |
+| `X-Trae-Account-Id` | 处理本次请求的账号 |
+| `X-Trae-Model` / `X-Trae-Provider-Model` | 解析到的上游配置名与模型 ID |
+| `X-Trae-Max-Mode` | 是否使用了 1M 变体 |
+| `X-Trae-Failover` | `1` 表示发生过换号 |
+
+`/v1/*` 错误统一为 OpenAI 结构 `{"error":{"message","type","code"}}`：
+
+| 码 | 场景 |
+| --- | --- |
+| 400 | 参数校验失败；Anthropic 缺 `max_tokens`；工具参数不是合法 JSON |
+| 401 / 403 | Key 无效 / scope 不足、IP 不在白名单 |
+| 404 | 模型不在目录中 |
+| 429 | Key 配额用尽 |
+| 503 | 无可用账号；Key 绑定账号全部不可用时 `no allowed account for this api key` |
+| 504 | 等待上游首字超时 |
+
+</details>
+
+### 工具调用
+
+带 `tools` 且 `tool_choice` 不为 `none` 的请求走原生工具通道：模型发起调用后网关下发 `tool_calls`，客户端执行完回传结果，网关在同一任务里续轮。
+
+- **工具在调用方执行** — 网关只做协议转换，不碰文件和命令
+- **自动回退** — 原生通道不可用时退回提示词桥接，对客户端行为一致
+- **未声明的内置工具** — 模型调用客户端没声明的工具时，网关回灌「工具不可用」让它直接作答，不丢内容
+- **内置子代理映射** — 模型倾向调用上游 `Task` 子代理时，映射到客户端声明的子代理工具
+
+<details>
+<summary><strong>原生工具配置</strong></summary>
+
+```dotenv
+TRAE_MOUTH_NATIVE_TOOLS=1            # 原生工具通道，默认开启
+TRAE_MOUTH_NATIVE_INTERVAL=2         # 单账号两次原生请求的最小间隔（秒），上游按突发限流
+TRAE_MOUTH_NATIVE_SERVER_HISTORY=0   # 服务端历史续聊（实验）：同一会话只发增量消息，历史由服务端 ID 引用
+```
+
+</details>
+
+### 多模态
+
+- **图片** — 按官方流程上传换取引用，只上传最后一条用户消息里的图片
+- **附件** — PDF、docx / xlsx / pptx、文本在网关侧解析为文本随消息提交
+- **不支持** — 扫描版 PDF、旧版 `.doc` / `.xls` / `.ppt`、音视频
+
+### 账号池
+
+- **会话粘性** — 对话 key 由模型 + 首条消息 + API Key 派生，同一会话优先落同一账号，TTL 7 天
+- **失败换号** — 首字超时、限流、账号错误时自动换号，单次最多换 2 个；原生工具会话换号后用完整历史重建
+- **冷却与闸值** — 失败账号冷却 120 秒；余额低于 100 的账号不接新请求
+- **临期积分优先** — 新对话优先选 14 天内最早到期积分的账号
+- **轮转分摊** — 空闲 30 分钟或消耗余额 20% 后允许换号
+- **按 Key 绑定** — 把不同 Key 的流量固定到不同账号
+
+### 自动维护
+
+全部按上游风控特征调整过，针对账号池的操作一律错峰执行。
+
+- **令牌续期** — 与官方客户端一致，剩余不足 24 小时才续期；按各账号自己的到期时间排队并随机延迟 0–6 小时，避免同批账号挤在同一分钟
+- **自动签到** — 每账号独立设备号，被按设备限流时自动换号并冷却 15 分钟
+- **积分与目录** — 积分默认每天 08:30 / 14:30 / 20:30 刷新，模型目录 IDE 按天、Web 按周过期
+- **错峰** — 账号间隔 10 秒、抖动 0–60 秒，不需要发请求的账号不占间隔
+
+---
+
+## 客户端接入
+
+OpenAI SDK：
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:18792/v1", api_key="<你的 Key>")
+rsp = client.chat.completions.create(model="<模型 ID>", messages=[{"role": "user", "content": "你好"}])
+```
+
+Anthropic SDK：
+
+```python
+import anthropic
+client = anthropic.Anthropic(base_url="http://127.0.0.1:18792", api_key="<你的 Key>")
+rsp = client.messages.create(model="<模型 ID>", max_tokens=1024, messages=[{"role": "user", "content": "你好"}])
+```
+
+Claude Code：
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:18792
+export ANTHROPIC_AUTH_TOKEN=<你的 Key>
+claude
+```
+
+Codex（`~/.codex/config.toml`）：
+
+```toml
+model = "<模型 ID>"
+model_provider = "trae-mouth"
+
+[model_provider.trae-mouth]
+name = "Trae Mouth"
+base_url = "http://127.0.0.1:18792/v1"
+wire_api = "responses"
+```
+
+---
+
+## 配置
+
+| 文件 | 说明 |
+| --- | --- |
+| `.env` | 监听、管理员、账号策略、对话与工具、上游地址；全部变量见 `.env.example` |
+| `data/trae_mouth.db` | SQLite 数据库：账号、Key、设置、日志、用量 |
+| `data/master.key` | 32 字节主密钥，首次启动自动生成；丢失后已加密的令牌不可恢复 |
+
+后台「设置」页保存过的项存在数据库里，优先于环境变量。
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `TRAE_MOUTH_HOST` / `TRAE_MOUTH_PORT` | `127.0.0.1` / `18792` | 监听地址与端口 |
+| `TRAE_MOUTH_API_KEY` | 空 | 下游主 Key，逗号分隔多个；留空只允许本机访问 |
+| `TRAE_MOUTH_DATA_DIR` | `./data` | 数据目录 |
+| `TRAE_MOUTH_ADMIN_PASSWORD` | — | 管理员初始密码，留空则首次访问时创建 |
+| `TRAE_MOUTH_ALLOW_LOCAL_IMPORT` | `1` | 允许读本机 Trae `storage.json`，公网置 0 |
+| `TRAE_MOUTH_NATIVE_TOOLS` | `1` | 原生工具通道 |
+| `TRAE_MOUTH_GLOBAL_IDE` | `1` | 全局 IDE |
+| `TRAE_MOUTH_FIRST_TOKEN_TIMEOUT` | `60` | 等待上游首字超时（秒） |
+| `TRAE_MOUTH_MIN_ACCOUNT_CREDITS` | `100` | 最低积分闸值，0 不限制 |
+| `TRAE_MOUTH_UPDATE_REPO` | `taylorpelisse/Trae-mouth` | 在线更新源，显式留空则不联网 |
+| `TRAE_MOUTH_DISABLE_SELF_UPDATE` | `0` | 容器部署置 1 |
+| `TRAE_MOUTH_LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+
+---
+
+## 运维
+
+<details>
+<summary><strong>备份与恢复</strong></summary>
+
+```bash
+python tools/backup.py --root . --data ./data --out ./backups --keep 7
+python tools/backup.py --root . --with-code   # 连同源码与前端构建
+```
+
+SQLite 在线备份导出一致快照，连同 `master.key`、管理员密码文件与 `.env` 打成 zip，带 `manifest.sha256` 校验。恢复：停止服务，解压覆盖 `data/` 与 `.env`，重新启动。
+
+</details>
+
+<details>
+<summary><strong>升级</strong></summary>
+
+- **Docker** — 拉新镜像后重建容器；容器内自更新已禁用
+- **在线更新** — 「设置」页每小时检查一次 Release，可一键安装
+- **手动** — 下载 `trae-mouth-<tag>.zip`，替换程序文件后重启
+
+数据库启动时自动迁移，`.env` 与 `data/` 不受影响。回滚：换回旧版程序文件重启。
+
+</details>
+
+```bash
+curl http://127.0.0.1:18792/healthz     # 200 即正常，Docker 已内置 HEALTHCHECK
+curl http://127.0.0.1:18792/v1/status   # 版本、运行时长、账号供给、通道与工具能力
+curl http://127.0.0.1:18792/metrics     # Prometheus 文本格式
+```
+
+---
+
+## 版本号规则
+
+版本号统一三段式，按 semver 排序：
+
+| 位 | 含义 | 例子 |
+| --- | --- | --- |
+| `x.0.0` | 大版本 | 2.0.0 |
+| `0.x.0` | 小版本 | 1.1.0 |
+| `0.0.x` | 补丁 | 1.0.1 |
+
+---
+
+## 已知限制
+
+- 单实例运行：同一 `data/` 目录有文件锁，不支持多 worker 或多机共享
+- 账号令牌 AES-256-GCM 加密存储；管理端 HttpOnly Cookie + CSRF，写操作校验；登录按用户名 + IP 限流
+- Web 通道（Solo / Remote / Work / Design）不支持下游工具
+- 历史图片不重复上传，追问旧图内容只能依赖当时的文字回答
+- 带 `tools` 但模型只产出思考时，思考会镜像成正文并返回 `finish_reason=length`
+- 多账号模型信息是合并视图：上下文取最大值，推理能力取并集
+
+---
+
+## 开发
+
+```bash
+python -m pytest -q                        # 后端
+cd admin-web && npm ci && npm run build    # 前端；修改后必须重新构建 dist/
+```
+
+Python / FastAPI / SQLite WAL；React / Vite / TypeScript / Tailwind。前端构建产物随仓库提交，无外部 CDN 依赖。
+
+## 许可证
+
+Apache-2.0，见 [LICENSE](LICENSE)。
+
+## 免责声明
+
+本项目仅供学习与个人使用。使用前请确认符合 Trae 服务条款与当地法律法规；因使用本项目导致的账号限制、额度损失等后果由使用者自行承担。

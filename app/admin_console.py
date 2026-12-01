@@ -1,0 +1,1351 @@
+from __future__ import annotations
+
+import builtins
+import datetime as dt
+import json
+import os
+import time
+from typing import Any, AsyncIterator, Optional
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from .accounts.router import AccountRouter
+from .accounts.store import AccountStore, STATUS_ACTIVE
+from .admin import AdminStore
+from .api_keys import ApiKeyStore
+from . import checkin as checkin_service
+from . import maintenance as maintenance_service
+from .config import Config
+from .db import Database
+from . import features
+from .security import now_ts
+from .upstream.ide_chat import map_usage
+
+SESSION_COOKIE = "tm_session"
+
+
+class SettingsPatchBody(BaseModel):
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelAliasesBody(BaseModel):
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PlaygroundBody(BaseModel):
+    model: str = ""
+    message: str = ""
+    account_id: str = ""
+    one_m: bool = True
+    reasoning_effort: str = ""
+    stream: bool = True
+    # 工具探针：附带一个无参测试工具，用来验证整条工具链是否可用
+    probe: bool = False
+    # 指定端点测试；填了就只在该端点找模型，找不到直接报错，不跨端点回落
+    channel: str = ""
+
+
+class CheckinBody(BaseModel):
+    account_id: str = ""
+
+
+def _parse_range(value: str, default: int = 14) -> int:
+    raw = str(value or "").strip().lower()
+    if raw.endswith("d"):
+        raw = raw[:-1]
+    try:
+        days = int(raw)
+    except ValueError:
+        return default
+    return max(1, min(90, days))
+
+
+def _day_labels(days: int) -> list[str]:
+    today = dt.date.today()
+    return [
+        (today - dt.timedelta(days=offset)).isoformat()
+        for offset in range(days - 1, -1, -1)
+    ]
+
+
+def _calendar_range(value: str) -> tuple[dt.date, dt.date]:
+    """自然周期：本周周一到周日、本月 1 号到月末；其他按最近 N 天。
+
+    仪表盘的使用趋势与积分收支共用这一套口径，横轴要铺满整个周期，
+    没有数据的日期显示为 0，不能以今天为最后一天截断。
+    """
+
+    today = dt.date.today()
+    raw = str(value or "week").strip().lower()
+    if raw in {"today", "1d"}:
+        return today, today
+    if raw in {"month", "30d"}:
+        start = today.replace(day=1)
+        end = (start + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
+        return start, end
+    if raw in {"week", "7d"}:
+        start = today - dt.timedelta(days=today.weekday())
+        return start, start + dt.timedelta(days=6)
+    days = _parse_range(raw, 7)
+    return today - dt.timedelta(days=days - 1), today
+
+
+def create_admin_console_router(
+    *,
+    config: Config,
+    db: Database,
+    accounts: AccountStore,
+    api_keys: ApiKeyStore,
+    admin: AdminStore,
+    refresher: Any,
+    catalog_cache: Any,
+    account_router: AccountRouter,
+    model_catalog_for: Any,
+    version: str,
+    started_at: int,
+    checkin: Any,
+    maintenance: Any,
+    transport: Any = None,
+) -> APIRouter:
+    router = APIRouter(prefix="/admin/api")
+
+    def current_admin(request: Request) -> str:
+        token = request.cookies.get(SESSION_COOKIE, "")
+        user_id = admin.get_session(token)
+        if not user_id:
+            raise HTTPException(status_code=401, detail="login required")
+        return user_id
+
+    def settings_payload() -> dict[str, Any]:
+        raw = {
+            "upstream_mode": "ide",
+            "upstream_base_url": config.model_gateway,
+            "web_api_base": config.web_api_base,
+            "upstream_timeout": 600,
+            "upstream_connect_timeout": 30,
+            "ide_version": config.ide_version,
+            "ide_version_code": config.ide_version_code,
+            "catalog_function": "chat_v3",
+            "allow_unknown_models": False,
+            "native_tools": config.native_tools,
+            "send_max_tokens": False,
+            "send_reasoning_effort": True,
+            "sse_heartbeat": 0,
+            "model_cache_ttl": config.model_catalog_ttl,
+            "default_concurrency": config.default_concurrency,
+            "account_max_concurrency": config.default_concurrency,
+            "account_cooldown_seconds": config.account_cooldown,
+            "account_failover_limit": config.account_failover_limit,
+            "min_account_credits": config.min_account_credits,
+            "prefer_expiring_credits": config.prefer_expiring_credits,
+            # 续期开关、单会话消耗占比（百分比）与原生通道最小间隔
+            "refresh_device_info": config.refresh_device_info,
+            "session_credit_share": round(
+                config.account_rotation_credit_share * 100, 1
+            ),
+            "native_interval": config.native_interval,
+            "first_token_timeout": config.first_token_timeout,
+            "session_sticky_ttl": config.conversation_affinity_ttl,
+            "token_refresh_enabled": True,
+            "token_refresh_margin": config.refresh_window,
+            "telemetry_retention_days": 30,
+            "refresh_interval": config.refresh_interval,
+            "reasoning_as_content": config.reasoning_as_content,
+            "strict_tool_args": config.strict_tool_args,
+            "tool_duplicate_warning": config.tool_duplicate_warning,
+            "global_ide": config.global_ide,
+            "prewarm_catalogs": config.prewarm_catalogs,
+            "max_request_bytes": config.max_request_bytes,
+            "tool_result_max_chars": config.tool_result_max_chars,
+            "history_max_chars": config.history_max_chars,
+            "history_max_messages": config.history_max_messages,
+            "model_gateway": config.model_gateway,
+            "auth_host": config.trae_auth_host,
+            "client_id": config.trae_client_id,
+            "allow_local_import": config.allow_local_import,
+            "checkin_auto": config.checkin_auto,
+            "checkin_auto_time": config.checkin_auto_time,
+            "account_stagger_seconds": config.account_stagger_seconds,
+            "account_jitter_seconds": config.account_jitter_seconds,
+            "token_refresh_margin_hours": config.token_refresh_margin_hours,
+            "keepalive_time": config.keepalive_time,
+            "credit_refresh_times": config.credit_refresh_times,
+            "catalog_refresh_time": config.catalog_refresh_time,
+            "version": version,
+        }
+        return raw
+
+    def all_credits(refresh: bool = False) -> dict[str, Any]:
+        """积分列表只读本地记录，不请求上游；带 refresh 时在后台错峰刷新一次。"""
+        started = maintenance.start_manual("credits") if refresh else False
+        records = [row for row in accounts.list() if row.status == STATUS_ACTIVE]
+        items = []
+        for record in records:
+            cached = maintenance_service.cached_credit(db, record.id)
+            items.append(
+                {
+                    "account_id": record.id,
+                    "account_label": record.label or record.username or record.id,
+                    "plan": record.plan or "",
+                    "balance": cached["balance"],
+                    "used_today": cached["used_today"],
+                    "updated_at": cached["updated_at"],
+                    # 14 天内会过期的权益包，按到期时间升序
+                    "expiring": cached.get("expiring", []),
+                    "ok": True,
+                    "message": "",
+                }
+            )
+        available = sum(
+            item["balance"] for item in items if isinstance(item["balance"], (int, float))
+        )
+        used_today = sum(
+            item["used_today"]
+            for item in items
+            if isinstance(item["used_today"], (int, float))
+        )
+        return {
+            "supported": True,
+            "credits": round(available, 2) if available or items else None,
+            "available": round(available, 2) if available or items else None,
+            "used_today": round(used_today, 2),
+            "today_used": round(used_today, 2),
+            "updated_at": max((item["updated_at"] for item in items), default=0)
+            or now_ts(),
+            "refreshing": started or maintenance.is_running("credits"),
+            "started": started,
+            "accounts": [
+                {
+                    "account_id": item["account_id"],
+                    "account_label": item["account_label"],
+                    "plan": item["plan"],
+                    "balance": item["balance"],
+                    "used_today": item["used_today"],
+                    "expiring": item["expiring"],
+                    "ok": item["ok"],
+                    "message": item["message"],
+                }
+                for item in items
+            ],
+        }
+
+    @router.get("/status")
+    def status() -> dict[str, Any]:
+        return {"initialized": admin.has_admin(), "version": version}
+
+    @router.get("/metrics")
+    def metrics(range: str = "14d", _: str = Depends(current_admin)) -> dict[str, Any]:
+        days = _parse_range(range, 14)
+        labels = _day_labels(days)
+        series: dict[str, dict[str, Any]] = {
+            label: {
+                "day": label,
+                "requests": 0,
+                "errors": 0,
+                "total_tokens": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "credits": 0.0,
+                "billed_cached": 0,
+                "billed_prompt": 0,
+                "billed_count": 0,
+                "first_token_total": 0,
+                "first_token_count": 0,
+            }
+            for label in labels
+        }
+        # 读每日汇总而不是调用日志：日志只留最近 2000 条，按日志统计会让
+        # 今日和近 7/14/30 天的数字随裁剪变少
+        with db.read() as conn:
+            rows = conn.execute(
+                "SELECT day, requests, errors, total_tokens, prompt_tokens, "
+                "completion_tokens, cached_tokens, credits, billed_cached, "
+                "billed_prompt, billed_count, "
+                "first_token_total AS ft_total, first_token_count AS ft_count "
+                "FROM usage_daily WHERE day >= ? ORDER BY day",
+                (labels[0],),
+            ).fetchall()
+            today_row = conn.execute(
+                "SELECT requests, errors, total_tokens, cached_tokens, credits, "
+                "billed_cached, billed_prompt, billed_count "
+                "FROM usage_daily WHERE day = ?",
+                (dt.date.today().isoformat(),),
+            ).fetchone()
+        for row in rows:
+            item = series.get(str(row["day"]))
+            if not item:
+                continue
+            item["requests"] = int(row["requests"] or 0)
+            item["errors"] = int(row["errors"] or 0)
+            item["total_tokens"] = int(row["total_tokens"] or 0)
+            item["prompt_tokens"] = int(row["prompt_tokens"] or 0)
+            item["completion_tokens"] = int(row["completion_tokens"] or 0)
+            item["cached_tokens"] = int(row["cached_tokens"] or 0)
+            item["credits"] = round(float(row["credits"] or 0), 4)
+            item["billed_cached"] = int(row["billed_cached"] or 0)
+            item["billed_prompt"] = int(row["billed_prompt"] or 0)
+            item["billed_count"] = int(row["billed_count"] or 0)
+            item["first_token_total"] = int(row["ft_total"] or 0)
+            item["first_token_count"] = int(row["ft_count"] or 0)
+        trend = []
+        total_first = 0
+        total_first_count = 0
+        for label in labels:
+            item = series[label]
+            total_first += item["first_token_total"]
+            total_first_count += item["first_token_count"]
+            trend.append(
+                {
+                    "day": label,
+                    "requests": item["requests"],
+                    "errors": item["errors"],
+                    "total_tokens": item["total_tokens"],
+                    "prompt_tokens": item["prompt_tokens"],
+                    "completion_tokens": item["completion_tokens"],
+                    "cached_tokens": item["cached_tokens"],
+                    "credits": item["credits"],
+                }
+            )
+        total_requests = sum(item["requests"] for item in series.values())
+        total_errors = sum(item["errors"] for item in series.values())
+        total_tokens = sum(item["total_tokens"] for item in series.values())
+        prompt_tokens = sum(item["prompt_tokens"] for item in series.values())
+        completion_tokens = sum(item["completion_tokens"] for item in series.values())
+        cached_tokens = sum(item["cached_tokens"] for item in series.values())
+        total_credits = round(sum(item["credits"] for item in series.values()), 4)
+        # 命中率的分母只用账单查到的行
+        billed_prompt = sum(item["billed_prompt"] for item in series.values())
+        billed_cached = sum(item["billed_cached"] for item in series.values())
+        billed_count = sum(item["billed_count"] for item in series.values())
+        records = accounts.list()
+        now = now_ts()
+        active = sum(1 for row in records if row.status == STATUS_ACTIVE)
+        cooldown = sum(1 for row in records if row.status == "cooldown")
+        relogin = sum(
+            1
+            for row in records
+            if row.status in {"relogin_required", "invalid"}
+        )
+        disabled = sum(1 for row in records if row.status == "disabled")
+        expiring = sum(
+            1
+            for row in records
+            if row.token_expires_at and now < row.token_expires_at <= now + 7 * 86400
+        )
+        sticky_sessions = 0
+        try:
+            with db.read() as conn:
+                sticky_sessions = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM conversation_accounts "
+                        "WHERE updated_at >= ?",
+                        (now - config.conversation_affinity_ttl,),
+                    ).fetchone()[0]
+                )
+        except Exception:
+            sticky_sessions = 0
+        return {
+            "range": range,
+            "range_days": days,
+            "generated_at": now,
+            "accounts": {
+                "total": len(records),
+                "active": active,
+                "cooldown": cooldown,
+                "expiring": expiring,
+                "relogin": relogin,
+                "disabled": disabled,
+            },
+            "usage": {
+                "requests": total_requests,
+                "errors": total_errors,
+                "total_tokens": total_tokens,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cached_tokens": cached_tokens,
+                # 命中率只按账单查到的行算；查不到的行 cached 记 0，
+                # 混进分母会得出偏低的假命中率
+                "cache_hit_rate": (
+                    round(billed_cached / billed_prompt * 100, 2)
+                    if billed_prompt
+                    else 0
+                ),
+                "billed_requests": billed_count,
+                "credits": total_credits,
+                "avg_first_token_ms": (
+                    round(total_first / total_first_count, 1)
+                    if total_first_count
+                    else 0
+                ),
+                "success_rate": (
+                    round((total_requests - total_errors) / total_requests * 100, 2)
+                    if total_requests
+                    else 100
+                ),
+            },
+            "today": {
+                "requests": int(today_row["requests"] or 0) if today_row else 0,
+                "tokens": int(today_row["total_tokens"] or 0) if today_row else 0,
+                "errors": int(today_row["errors"] or 0) if today_row else 0,
+                "cached_tokens": (
+                    int(today_row["cached_tokens"] or 0) if today_row else 0
+                ),
+                # 今日真实消耗：逐请求账单回查的累计，比按余额差推算准确
+                "credits": (
+                    round(float(today_row["credits"] or 0), 4) if today_row else 0.0
+                ),
+            },
+            "trend": trend,
+            "credits": {
+                "available": None,
+                "used_today": (
+                    round(float(today_row["credits"] or 0), 4) if today_row else 0.0
+                ),
+                "changed": None,
+                "supported": True,
+            },
+            "upstream": {
+                "status": "正常" if active else "异常",
+                "healthy_accounts": active,
+                "cooldown_accounts": cooldown,
+                "relogin_accounts": relogin,
+                "sticky_sessions": sticky_sessions,
+                "redis_mode": "noop",
+            },
+            "version": version,
+        }
+
+    @router.get("/models")
+    async def models(refresh: int = 0, _: str = Depends(current_admin)) -> dict[str, Any]:
+        merged: dict[str, dict[str, Any]] = {}
+        records = [
+            row
+            for row in accounts.list()
+            if row.status == STATUS_ACTIVE
+        ]
+        if refresh:
+            # 刷新全部放到后台按错峰间隔进行；这里照常返回手头的目录
+            maintenance.start_manual("catalogs", force=True)
+        missing = False
+        try:
+            catalog = model_catalog_for("", False)
+        except Exception:
+            catalog = None
+        catalogs = [catalog] if isinstance(catalog, dict) else []
+        if not catalogs:
+            missing = True
+        for catalog in catalogs:
+            groups = catalog.get("groups") or {}
+            for channel, group in groups.items():
+                if not isinstance(group, dict):
+                    continue
+                if config.global_ide:
+                    if channel != "ide":
+                        continue
+                elif channel not in {"remote", "work", "ide"}:
+                    continue
+                for entry in group.get("models") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    config_name = str(entry.get("config_name") or "")
+                    if not config_name:
+                        continue
+                    model_id = (
+                        config_name
+                        if channel == "ide"
+                        else f"{channel}/{config_name}"
+                    )
+                    key = model_id.lower()
+                    item = merged.setdefault(
+                        key,
+                        {
+                            "id": model_id,
+                            "name": entry.get("display_name") or config_name,
+                            "series": str(entry.get("source") or ""),
+                            "channels": [],
+                            "context_window": None,
+                            "max_context": None,
+                            "max_output": None,
+                            "prompt_max_tokens": None,
+                            "reasoning_levels": [],
+                            "default_reasoning_level": "",
+                            "multimodal": False,
+                            "tools_supported": False,
+                            "max_mode": False,
+                            "account_count": 0,
+                            "provider_models": [],
+                            # Trae 目录里的计费倍率（model_entitlement_usage_cost
+                            # 或 Web 目录的 consumption_rate），没有时为 None
+                            "usage_cost": None,
+                            "_accounts": set(),
+                        },
+                    )
+                    if channel not in item["channels"]:
+                        item["channels"].append(channel)
+                    for field in ("context_window", "max_context", "max_output"):
+                        value = entry.get(field)
+                        if isinstance(value, (int, float)):
+                            item[field] = max(item[field] or 0, int(value))
+                    cost = entry.get("usage_cost")
+                    if isinstance(cost, (int, float)) and cost > 0:
+                        # 同一模型可能出现在多个通道，取最大的那个倍率
+                        item["usage_cost"] = max(item["usage_cost"] or 0, float(cost))
+                    for variant in entry.get("variants") or []:
+                        if not isinstance(variant, dict):
+                            continue
+                        prompt_max = variant.get("prompt_max_tokens")
+                        if isinstance(prompt_max, (int, float)):
+                            item["prompt_max_tokens"] = max(
+                                item["prompt_max_tokens"] or 0, int(prompt_max)
+                            )
+                        provider = variant.get("model_name")
+                        if provider and provider not in item["provider_models"]:
+                            item["provider_models"].append(str(provider))
+                    reasoning = entry.get("reasoning") or {}
+                    for level in reasoning.get("levels") or []:
+                        if level not in item["reasoning_levels"]:
+                            item["reasoning_levels"].append(str(level))
+                    if not item["default_reasoning_level"]:
+                        item["default_reasoning_level"] = str(
+                            reasoning.get("default") or ""
+                        )
+                    item["multimodal"] = bool(
+                        item["multimodal"] or entry.get("multimodal")
+                    )
+                    item["max_mode"] = bool(
+                        item["max_mode"] or entry.get("max_mode")
+                    )
+                    if channel in {"ide", "solo"}:
+                        item["tools_supported"] = True
+        models = []
+        for item in merged.values():
+            item.pop("_accounts", None)
+            # 目录是全局快照，所有活跃账号都能用这些模型
+            item["account_count"] = len(records)
+            models.append(item)
+        models.sort(key=lambda item: item["id"].lower())
+        if missing and records:
+            # 一份快照都没有（通常是刚部署）：后台用轮询到的账号拉一次
+            maintenance.start_manual("catalogs")
+        fetched_at = 0
+        for catalog in catalogs:
+            fetched_at = max(fetched_at, int(catalog.get("fetched_at") or 0))
+        return {
+            "models": models,
+            "fetched_at": fetched_at or now_ts(),
+            "loading": missing,
+        }
+
+    @router.get("/logs")
+    def logs(
+        range: str = "1d",
+        limit: int = 50,
+        offset: int = 0,
+        key: str = "",
+        model: str = "",
+        ip: str = "",
+        request_id: str = "",
+        errors: bool = False,
+        success: bool = False,
+        _: str = Depends(current_admin),
+    ) -> dict[str, Any]:
+        days = _parse_range(range, 1)
+        since = int(time.time()) - days * 86400
+        clauses = ["created_at >= ?"]
+        values: list[Any] = [since]
+        if key:
+            clauses.append("api_key_id = ?")
+            values.append(key)
+        if model:
+            clauses.append("model LIKE ?")
+            values.append(f"%{model}%")
+        if ip:
+            clauses.append("source_ip LIKE ?")
+            values.append(f"%{ip}%")
+        if request_id:
+            clauses.append("request_id = ?")
+            values.append(request_id)
+        if errors:
+            clauses.append("(status >= 400 OR error <> '')")
+        if success:
+            clauses.append("(status >= 200 AND status < 400 AND error = '')")
+        where = " WHERE " + " AND ".join(clauses)
+        limit = max(1, min(200, int(limit)))
+        offset = max(0, int(offset))
+        with db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM usage_events" + where
+                + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*values, limit, offset),
+            ).fetchall()
+            total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM usage_events" + where, tuple(values)
+                ).fetchone()[0]
+            )
+        account_labels = {row.id: (row.label or row.username) for row in accounts.list()}
+        items = []
+        for row in rows:
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "request_id": row["request_id"],
+                    "time": int(row["created_at"]),
+                    "key_id": row["api_key_id"],
+                    "ip": row["source_ip"] if "source_ip" in row.keys() else "",
+                    "account_id": row["account_id"],
+                    "account_label": account_labels.get(row["account_id"])
+                    or row["account_id"],
+                    "endpoint": row["endpoint"],
+                    "model": row["model"],
+                    "reasoning_effort": (
+                        row["reasoning_effort"]
+                        if "reasoning_effort" in row.keys()
+                        else ""
+                    ),
+                    "context_window": (
+                        int(row["context_window"] or 0)
+                        if "context_window" in row.keys()
+                        else 0
+                    ),
+                    "first_token_ms": int(row["first_token_ms"] or 0),
+                    "total_ms": int(row["latency_ms"] or 0),
+                    # 账单回查补上的真实值：0 表示还没查到或确实没有
+                    "credits": (
+                        round(float(row["credits"]), 4)
+                        if "credits" in row.keys() and row["credits"]
+                        else None
+                    ),
+                    "cached_tokens": (
+                        int(row["cached_tokens"] or 0)
+                        if "cached_tokens" in row.keys()
+                        else 0
+                    ),
+                    "prompt_tokens": int(row["prompt_tokens"] or 0),
+                    "completion_tokens": int(row["completion_tokens"] or 0),
+                    "total_tokens": int(row["total_tokens"] or 0),
+                    "status": int(row["status"] or 0),
+                    # 本轮是否带工具、是否真的产出了工具调用
+                    "tools_used": (
+                        bool(row["tools_used"])
+                        if "tools_used" in row.keys()
+                        else False
+                    ),
+                    "tool_calls": (
+                        int(row["tool_calls"] or 0)
+                        if "tool_calls" in row.keys()
+                        else 0
+                    ),
+                    "error_code": row["error"] or "",
+                }
+            )
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+    @router.delete("/logs")
+    def clear_logs(_: str = Depends(current_admin)) -> dict[str, Any]:
+        removed = api_keys.purge_events(int(time.time()) + 1)
+        return {"ok": True, "removed": removed}
+
+    @router.get("/instance")
+    def instance(_: str = Depends(current_admin)) -> dict[str, Any]:
+        records = accounts.list()
+        return {
+            "version": version,
+            "started_at": started_at,
+            "uptime_seconds": max(0, int(time.time()) - started_at),
+            "mode": "async",
+            "pid": os.getpid(),
+            "accounts": len(records),
+            "active_accounts": sum(
+                1 for row in records if row.status == STATUS_ACTIVE
+            ),
+            "database": str(config.db_path),
+            "locked": True,
+        }
+
+    @router.get("/concurrency")
+    def concurrency(_: str = Depends(current_admin)) -> dict[str, Any]:
+        records = accounts.list()
+        return {
+            "default_limit": config.default_concurrency,
+            "accounts": {
+                row.id: {
+                    "active": account_router.inflight(row.id),
+                    "limit": row.concurrency_limit,
+                }
+                for row in records
+            },
+            "updated_at": now_ts(),
+            "version": version,
+        }
+
+    # 这两个接口要启动后台任务，必须跑在事件循环里，所以是 async
+    @router.get("/credits")
+    async def credits(
+        refresh: int = 0, _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return all_credits(bool(refresh))
+
+    @router.post("/credits")
+    async def refresh_credits(_: str = Depends(current_admin)) -> dict[str, Any]:
+        return all_credits(True)
+
+    @router.get("/credits/history")
+    def credit_history(
+        range: str = "week", _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        start, end = _calendar_range(range)
+        labels = [
+            (start + dt.timedelta(days=offset)).isoformat()
+            for offset in builtins.range((end - start).days + 1)
+        ]
+        income = {label: 0.0 for label in labels}
+        expense = {label: 0.0 for label in labels}
+        # 按本地日零点起算；此前用 now 作下限，range=today 时几乎过滤掉全部记录
+        since = int(dt.datetime.combine(start, dt.time.min).timestamp())
+        start_day = start.isoformat()
+        with db.read() as conn:
+            # 支出用逐请求账单回查的真实扣费，比按每日余额差推算准确：
+            # 余额差受签到、充值、并发请求影响，算不准单日消耗。
+            # 读每日汇总，避免调用日志被裁到 2000 条后历史支出消失。
+            rows = conn.execute(
+                "SELECT day, credits AS amount FROM usage_daily "
+                "WHERE day >= ? ORDER BY day",
+                (start_day,),
+            ).fetchall()
+            for row in rows:
+                if str(row["day"]) in expense:
+                    expense[str(row["day"])] = round(
+                        float(row["amount"] or 0), 4
+                    )
+            rows = conn.execute(
+                "SELECT date(created_at, 'unixepoch', 'localtime') AS day, "
+                "SUM(amount) AS amount FROM credit_events "
+                "WHERE created_at >= ? GROUP BY day",
+                (since,),
+            ).fetchall()
+            for row in rows:
+                if str(row["day"]) in income:
+                    income[str(row["day"])] = float(row["amount"] or 0)
+        series = []
+        total_income = 0.0
+        total_expense = 0.0
+        for label in labels:
+            net = income[label] - expense[label]
+            total_income += income[label]
+            total_expense += expense[label]
+            series.append(
+                {
+                    "date": label,
+                    "income": round(income[label], 2),
+                    "expense": round(expense[label], 2),
+                    "net": round(net, 2),
+                }
+            )
+        return {
+            "range": range,
+            "range_days": len(labels),
+            "series": series,
+            "totals": {
+                "income": round(total_income, 2),
+                "expense": round(total_expense, 2),
+                "net": round(total_income - total_expense, 2),
+            },
+            "supported": True,
+        }
+
+    @router.get("/usage/history")
+    def usage_history(
+        range: str = "week", _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        """本周 / 本月的 Token 与积分消耗，按天铺满自然周期。
+
+        与积分收支同一套区间口径，读每日汇总表，调用日志被裁剪也不影响。
+        """
+
+        start, end = _calendar_range(range)
+        labels = [
+            (start + dt.timedelta(days=offset)).isoformat()
+            for offset in builtins.range((end - start).days + 1)
+        ]
+        series: dict[str, dict[str, Any]] = {
+            label: {
+                "date": label,
+                "requests": 0,
+                "errors": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "tokens": 0,
+                "credits": 0.0,
+                "first_token_total": 0,
+                "first_token_count": 0,
+                "billed_cached": 0,
+                "billed_prompt": 0,
+                "billed_count": 0,
+            }
+            for label in labels
+        }
+        with db.read() as conn:
+            rows = conn.execute(
+                "SELECT day, requests, errors, prompt_tokens, completion_tokens, "
+                "total_tokens, credits, first_token_total, first_token_count, "
+                "billed_cached, billed_prompt, billed_count FROM usage_daily "
+                "WHERE day >= ? AND day <= ? ORDER BY day",
+                (start.isoformat(), end.isoformat()),
+            ).fetchall()
+        for row in rows:
+            item = series.get(str(row["day"]))
+            if not item:
+                continue
+            item["requests"] = int(row["requests"] or 0)
+            item["errors"] = int(row["errors"] or 0)
+            item["prompt_tokens"] = int(row["prompt_tokens"] or 0)
+            item["completion_tokens"] = int(row["completion_tokens"] or 0)
+            item["tokens"] = int(row["total_tokens"] or 0)
+            item["credits"] = round(float(row["credits"] or 0), 4)
+            item["first_token_total"] = int(row["first_token_total"] or 0)
+            item["first_token_count"] = int(row["first_token_count"] or 0)
+            item["billed_cached"] = int(row["billed_cached"] or 0)
+            item["billed_prompt"] = int(row["billed_prompt"] or 0)
+            item["billed_count"] = int(row["billed_count"] or 0)
+        items = [series[label] for label in labels]
+        return {
+            "range": range,
+            "range_days": len(labels),
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "series": items,
+            "totals": {
+                "requests": sum(item["requests"] for item in items),
+                "errors": sum(item["errors"] for item in items),
+                "prompt_tokens": sum(item["prompt_tokens"] for item in items),
+                "completion_tokens": sum(
+                    item["completion_tokens"] for item in items
+                ),
+                "tokens": sum(item["tokens"] for item in items),
+                "credits": round(sum(item["credits"] for item in items), 4),
+                "first_token_total": sum(
+                    item["first_token_total"] for item in items
+                ),
+                "first_token_count": sum(
+                    item["first_token_count"] for item in items
+                ),
+                # 缓存命中率只看账单已回查的请求，未知的不能混进分母
+                "billed_cached": sum(item["billed_cached"] for item in items),
+                "billed_prompt": sum(item["billed_prompt"] for item in items),
+                "billed_count": sum(item["billed_count"] for item in items),
+            },
+        }
+
+    @router.post("/activity/checkin/account")
+    async def checkin_account(
+        body: CheckinBody, _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        account = accounts.get(body.account_id)
+        if not account:
+            return {
+                "account_id": body.account_id,
+                "account_label": "",
+                "ok": False,
+                "already": False,
+                "claimed": False,
+                "rate_limited": False,
+                "code": 0,
+                "message": "account not found",
+            }
+        return await checkin.run(account)
+
+    @router.get("/checkin/auto")
+    def checkin_auto(_: str = Depends(current_admin)) -> dict[str, Any]:
+        return checkin_service.AutoCheckin(checkin).status()
+
+    @router.post("/accounts/refresh-all")
+    async def refresh_all(_: str = Depends(current_admin)) -> dict[str, Any]:
+        # 在后台逐个刷新令牌、资料和积分，账号之间按设置的间隔错峰
+        started = maintenance.start_manual("sync")
+        return {
+            "ok": True,
+            "success": True,
+            "started": started,
+            "running": True,
+        }
+
+    @router.get("/maintenance")
+    def maintenance_status(_: str = Depends(current_admin)) -> dict[str, Any]:
+        return maintenance.status()
+
+    @router.patch("/settings")
+    def patch_settings(
+        body: SettingsPatchBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        changed: list[str] = []
+        values = body.values or {}
+        allowed = {
+            "default_concurrency",
+            "account_max_concurrency",
+            "account_cooldown",
+            "account_cooldown_seconds",
+            "account_failover_limit",
+            "min_account_credits",
+            "prefer_expiring_credits",
+            "refresh_device_info",
+            "session_credit_share",
+            "native_interval",
+            "first_token_timeout",
+            "model_catalog_ttl",
+            "refresh_interval",
+            "reasoning_as_content",
+            "strict_tool_args",
+            "tool_duplicate_warning",
+            "global_ide",
+            "native_tools",
+            "prewarm_catalogs",
+            "max_request_bytes",
+            "tool_result_max_chars",
+            "history_max_chars",
+            "history_max_messages",
+            "model_gateway",
+            "web_api_base",
+            "checkin_auto",
+            "checkin_auto_time",
+            "account_stagger_seconds",
+            "account_jitter_seconds",
+            "token_refresh_margin_hours",
+            "keepalive_time",
+            "credit_refresh_times",
+            "catalog_refresh_time",
+        }
+        unknown = [key for key in values if key not in allowed]
+        if unknown:
+            raise HTTPException(
+                status_code=400, detail=f"settings_not_writable: {unknown[0]}"
+            )
+        # 先把数值项统一转换，坏值直接 400；否则会在中途抛 ValueError，
+        # 表现为 500，且前面的项已经被部分应用。
+        int_keys = {
+            "default_concurrency",
+            "account_max_concurrency",
+            "account_cooldown",
+            "account_cooldown_seconds",
+            "account_failover_limit",
+            "first_token_timeout",
+            "model_catalog_ttl",
+            "refresh_interval",
+            "max_request_bytes",
+            "tool_result_max_chars",
+            "history_max_chars",
+            "history_max_messages",
+            "account_stagger_seconds",
+            "account_jitter_seconds",
+            "token_refresh_margin_hours",
+        }
+        float_keys = {"min_account_credits", "session_credit_share", "native_interval"}
+        for key, value in list(values.items()):
+            try:
+                if key in int_keys:
+                    values[key] = int(value)
+                elif key in float_keys:
+                    values[key] = float(value)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"{key} 需要数值"
+                ) from exc
+        # 时间类同样先校验再应用，避免中途 400 时前面的项已写入
+        time_keys = {
+            "checkin_auto_time",
+            "keepalive_time",
+            "catalog_refresh_time",
+        }
+        for key, value in list(values.items()):
+            if key in time_keys:
+                text = (
+                    ""
+                    if value in (None, "")
+                    else checkin_service.normalize_time(value)
+                )
+                if value not in (None, "") and not text:
+                    raise HTTPException(
+                        status_code=400, detail="时刻需写成 HH:MM，留空表示关闭"
+                    )
+                values[key] = text
+            elif key == "credit_refresh_times":
+                slots = maintenance_service.normalize_times(value)
+                if value not in (None, "") and not slots:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="积分刷新时刻需写成 HH:MM，多个用逗号隔开",
+                    )
+                values[key] = ",".join(slots)
+        for key, value in values.items():
+            if key in {"default_concurrency", "account_max_concurrency"}:
+                number = max(1, int(value))
+                config.default_concurrency = number
+                accounts.default_concurrency = number
+                for record in accounts.list():
+                    accounts.set_concurrency(record.id, number)
+            elif key in {"account_cooldown", "account_cooldown_seconds"}:
+                number = max(30, int(value))
+                config.account_cooldown = number
+                account_router.cooldown = number
+            elif key == "account_failover_limit":
+                max_failover = max(0, len(accounts.list()) - 1)
+                config.account_failover_limit = max(
+                    0, min(max_failover, int(value))
+                )
+                values[key] = config.account_failover_limit
+            elif key == "min_account_credits":
+                # 余额低于闸值的账号不接新请求；0 表示不限制
+                config.min_account_credits = max(0.0, min(1e9, float(value)))
+                account_router.min_credits = config.min_account_credits
+                values[key] = config.min_account_credits
+            elif key == "prefer_expiring_credits":
+                # 临期优先：新对话先花 14 天内会过期的积分
+                config.prefer_expiring_credits = bool(value)
+                account_router.prefer_expiring = config.prefer_expiring_credits
+                values[key] = config.prefer_expiring_credits
+            elif key == "refresh_device_info":
+                # 关闭后所有续期走旧接口，适合原生续期反复失败的账号
+                config.refresh_device_info = bool(value)
+                refresher.use_device_info = config.refresh_device_info
+                values[key] = config.refresh_device_info
+            elif key == "session_credit_share":
+                # 页面按百分比填写，内部按 0-1 比例使用与持久化
+                percent = max(0.0, min(100.0, float(value)))
+                share = round(percent / 100.0, 4)
+                config.account_rotation_credit_share = share
+                account_router.rotation_credit_share = share
+                values[key] = share
+            elif key == "native_interval":
+                # 原生通道单账号最小发起间隔，防上游按突发频率限流
+                config.native_interval = max(0.0, min(120.0, float(value)))
+                values[key] = config.native_interval
+            elif key == "first_token_timeout":
+                config.first_token_timeout = max(10, min(600, int(value)))
+                values[key] = config.first_token_timeout
+            elif key == "model_catalog_ttl":
+                number = max(10, int(value))
+                config.model_catalog_ttl = number
+                catalog_cache.ttl = number
+                setattr(catalog_cache, "ttl", number)
+            elif key == "refresh_interval":
+                config.refresh_interval = max(30, int(value))
+                refresher.interval = config.refresh_interval
+            elif key == "max_request_bytes":
+                config.max_request_bytes = max(1024, int(value))
+            elif key == "tool_result_max_chars":
+                config.tool_result_max_chars = max(
+                    1000, min(1_000_000, int(value))
+                )
+                values[key] = config.tool_result_max_chars
+            elif key == "history_max_chars":
+                config.history_max_chars = max(
+                    10_000, min(10_000_000, int(value))
+                )
+                values[key] = config.history_max_chars
+            elif key == "history_max_messages":
+                config.history_max_messages = max(0, min(1000, int(value)))
+                values[key] = config.history_max_messages
+            elif key == "global_ide":
+                config.global_ide = bool(value)
+            elif key == "native_tools":
+                config.native_tools = bool(value)
+            elif key in {
+                "reasoning_as_content",
+                "strict_tool_args",
+                "tool_duplicate_warning",
+                "prewarm_catalogs",
+            }:
+                setattr(config, key, bool(value))
+            elif key == "model_gateway":
+                config.model_gateway = str(value).rstrip("/")
+            elif key == "web_api_base":
+                config.web_api_base = str(value).rstrip("/")
+            elif key == "checkin_auto":
+                config.checkin_auto = bool(value)
+                values[key] = config.checkin_auto
+            elif key == "checkin_auto_time":
+                text = checkin_service.normalize_time(value)
+                if not text:
+                    raise HTTPException(
+                        status_code=400, detail="签到时刻需写成 HH:MM，例如 09:00"
+                    )
+                config.checkin_auto_time = text
+                values[key] = text
+            elif key in {"account_stagger_seconds", "account_jitter_seconds"}:
+                upper = 600 if key == "account_stagger_seconds" else 3600
+                setattr(config, key, max(0, min(upper, int(value))))
+                values[key] = getattr(config, key)
+            elif key == "token_refresh_margin_hours":
+                hours = int(value)
+                if not 1 <= hours <= 24 * 14:
+                    raise HTTPException(
+                        status_code=400, detail="令牌刷新提前量需在 1 到 336 小时之间"
+                    )
+                config.token_refresh_margin_hours = hours
+                config.refresh_window = hours * 3600
+                refresher.refresh_window = config.refresh_window
+                values[key] = hours
+            elif key == "keepalive_time":
+                # 留空表示关闭对应的定时任务
+                text = "" if value in (None, "") else checkin_service.normalize_time(value)
+                if value not in (None, "") and not text:
+                    raise HTTPException(
+                        status_code=400, detail="时刻需写成 HH:MM，留空表示关闭"
+                    )
+                setattr(config, key, text)
+                values[key] = text
+            elif key == "credit_refresh_times":
+                slots = maintenance_service.normalize_times(value)
+                if value not in (None, "") and not slots:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="积分刷新时刻需写成 HH:MM，多个用逗号隔开",
+                    )
+                config.credit_refresh_times = ",".join(slots)
+                values[key] = config.credit_refresh_times
+            elif key == "catalog_refresh_time":
+                text = "" if value in (None, "") else checkin_service.normalize_time(value)
+                if value not in (None, "") and not text:
+                    raise HTTPException(
+                        status_code=400, detail="时刻需写成 HH:MM，留空表示关闭"
+                    )
+                config.catalog_refresh_time = text
+                values[key] = text
+            changed.append(key)
+        persist_map = {
+            "account_max_concurrency": "default_concurrency",
+            "account_cooldown_seconds": "account_cooldown",
+            # 页面填百分比，落库与配置统一用 0-1 比例
+            "session_credit_share": "account_rotation_credit_share",
+        }
+        persist_keys = {
+            "global_ide",
+            "native_tools",
+            "default_concurrency",
+            "account_cooldown",
+            "account_failover_limit",
+            "min_account_credits",
+            "prefer_expiring_credits",
+            "refresh_device_info",
+            "native_interval",
+            "account_rotation_credit_share",
+            "first_token_timeout",
+            "model_catalog_ttl",
+            "refresh_interval",
+            "reasoning_as_content",
+            "strict_tool_args",
+            "tool_duplicate_warning",
+            "prewarm_catalogs",
+            "max_request_bytes",
+            "tool_result_max_chars",
+            "history_max_chars",
+            "history_max_messages",
+            "model_gateway",
+            "web_api_base",
+            "checkin_auto",
+            "checkin_auto_time",
+            "account_stagger_seconds",
+            "account_jitter_seconds",
+            "token_refresh_margin_hours",
+            "keepalive_time",
+            "credit_refresh_times",
+            "catalog_refresh_time",
+        }
+        for key in changed:
+            target = persist_map.get(key, key)
+            if target in persist_keys:
+                db.set_setting("config:" + target, json.dumps(values[key]))
+        if changed:
+            admin.audit(user_id, "settings_update", ",".join(changed))
+        return {
+            "ok": True,
+            "success": True,
+            "changed": changed,
+            "persisted": True,
+            "settings": settings_payload(),
+        }
+
+    @router.get("/features/model-aliases")
+    def model_aliases(_: str = Depends(current_admin)) -> dict[str, Any]:
+        items = features.list_entries()
+        return {"ok": True, "items": items, "count": len(items)}
+
+    @router.post("/features/model-aliases")
+    def save_model_aliases(
+        body: ModelAliasesBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        try:
+            items = features.save(db, body.items)
+        except features.AliasError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, "feature_model_aliases", f"{len(items)} aliases")
+        return {"ok": True, "items": items, "count": len(items)}
+
+    @router.post("/playground/chat")
+    async def playground_chat(
+        body: PlaygroundBody, _: str = Depends(current_admin)
+    ) -> Any:
+        model = body.model.strip()
+        message = body.message.strip()
+        if not model:
+            raise HTTPException(status_code=400, detail="invalid_model")
+        if not message:
+            raise HTTPException(status_code=400, detail="empty_message")
+        # 指定端点时用 channel/model 前缀，resolve_model 只在该端点找模型；
+        # 找不到就报错，不会悄悄换到别的端点。
+        channel = str(body.channel or "").strip().lower()
+        if channel in {"ide", "solo", "work", "design", "remote"} and "/" not in model:
+            model = channel + "/" + model
+        if body.one_m and not model.lower().endswith((":1m", "-1m", "__max")):
+            model = model + ":1m"
+        headers = {"Content-Type": "application/json"}
+        if config.api_key:
+            headers["Authorization"] = f"Bearer {config.api_key.split(',')[0].strip()}"
+        if body.account_id:
+            headers["X-Trae-Account-Id"] = body.account_id
+        host = config.host
+        if host in {"0.0.0.0", "::", "[::]"}:
+            host = "127.0.0.1"
+        url = f"http://{host}:{config.port}/v1/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": message}],
+            "stream": True,
+            "reasoning_effort": body.reasoning_effort or None,
+        }
+        if body.probe:
+            # 只验工具链：声明一个无参工具，模型调用即算通过，不执行任何真实动作
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_current_time",
+                        "description": "返回当前时间（测试用，无参数）",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {},
+                            "required": [],
+                        },
+                    },
+                }
+            ]
+            payload["tool_choice"] = "auto"
+        timeout = httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=30.0)
+        client = httpx.AsyncClient(timeout=timeout)
+
+        async def events() -> AsyncIterator[dict[str, Any]]:
+            content = ""
+            reasoning = ""
+            tool_calls: dict[int, dict[str, Any]] = {}
+            usage: Optional[dict[str, Any]] = None
+            finish_reason = "stop"
+            try:
+                request = client.build_request(
+                    "POST", url, headers=headers, json=payload
+                )
+                response = await client.send(request, stream=True)
+                if response.status_code >= 400:
+                    detail = (await response.aread()).decode("utf-8", "replace")
+                    yield {"type": "error", "message": detail[:500]}
+                    return
+                try:
+                    async for line in response.aiter_lines():
+                        text = line.strip()
+                        if not text.startswith("data:"):
+                            continue
+                        raw = text[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            data = json.loads(raw)
+                        except ValueError:
+                            continue
+                        choices = data.get("choices") or []
+                        if choices:
+                            choice = choices[0]
+                            delta = choice.get("delta") or {}
+                            chunk = delta.get("content")
+                            if isinstance(chunk, str) and chunk:
+                                content += chunk
+                                yield {"type": "text", "text": chunk}
+                            thought = delta.get("reasoning_content")
+                            if isinstance(thought, str) and thought:
+                                reasoning += thought
+                            for call in delta.get("tool_calls") or []:
+                                index = int(call.get("index") or 0)
+                                item = tool_calls.setdefault(index, {})
+                                function = call.get("function") or {}
+                                if function.get("name"):
+                                    item["name"] = function["name"]
+                                if function.get("arguments"):
+                                    item["arguments"] = (
+                                        item.get("arguments", "")
+                                        + function["arguments"]
+                                    )
+                                yield {
+                                    "type": "tool_call",
+                                    "index": index,
+                                    "name": item.get("name", ""),
+                                    "arguments": item.get("arguments", ""),
+                                }
+                            if choice.get("finish_reason"):
+                                finish_reason = choice["finish_reason"]
+                        if data.get("usage"):
+                            usage = map_usage(data.get("usage"))
+                finally:
+                    await response.aclose()
+            except httpx.HTTPError as exc:
+                yield {"type": "error", "message": f"上游连接失败: {exc}"}
+            finally:
+                await client.aclose()
+            result = {
+                "content": content,
+                "reasoning": reasoning,
+                "tool_calls": list(tool_calls.values()),
+                "usage": usage,
+            }
+            if not body.stream:
+                yield {"type": "done", "result": result, "finish_reason": finish_reason}
+                return
+            yield {"type": "result", "result": result}
+            if usage:
+                yield {"type": "usage", **usage}
+            yield {"type": "finish", "reason": finish_reason}
+
+        if not body.stream:
+            collected = [event async for event in events()]
+            result = next(
+                (
+                    event["result"]
+                    for event in collected
+                    if event.get("type") == "done"
+                ),
+                None,
+            )
+            if result is None:
+                error = next(
+                    (event for event in collected if event.get("type") == "error"),
+                    None,
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail=(error or {}).get("message", "playground failed"),
+                )
+            return result
+
+        async def generator() -> AsyncIterator[str]:
+            async for event in events():
+                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return router

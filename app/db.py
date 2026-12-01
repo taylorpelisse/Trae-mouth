@@ -1,0 +1,470 @@
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admin_users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    edition TEXT NOT NULL DEFAULT 'cn',
+    host TEXT NOT NULL DEFAULT 'https://api.trae.cn',
+    client_id TEXT NOT NULL DEFAULT '',
+    plan TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    status_reason TEXT NOT NULL DEFAULT '',
+    cooldown_until INTEGER,
+    concurrency_limit INTEGER NOT NULL DEFAULT 2,
+    last_used_at INTEGER,
+    last_refreshed_at INTEGER,
+    last_error TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_secrets (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    token_enc TEXT NOT NULL,
+    refresh_token_enc TEXT NOT NULL DEFAULT '',
+    token_expires_at INTEGER,
+    refresh_expires_at INTEGER,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_devices (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    machine_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    brand TEXT NOT NULL,
+    cpu TEXT NOT NULL,
+    device_type TEXT NOT NULL,
+    os_version TEXT NOT NULL,
+    app_version TEXT NOT NULL,
+    ide_version TEXT NOT NULL,
+    ide_version_code TEXT NOT NULL,
+    web_id TEXT NOT NULL DEFAULT '',
+    device_name TEXT NOT NULL DEFAULT '',
+    device_model TEXT NOT NULL DEFAULT '',
+    device_manufacturer TEXT NOT NULL DEFAULT '',
+    cpu_manufacturer TEXT NOT NULL DEFAULT '',
+    cpu_brand TEXT NOT NULL DEFAULT '',
+    cpu_model TEXT NOT NULL DEFAULT '',
+    cpu_family TEXT NOT NULL DEFAULT '',
+    cpu_stepping TEXT NOT NULL DEFAULT '',
+    cpu_speed REAL NOT NULL DEFAULT 0,
+    cpu_count INTEGER NOT NULL DEFAULT 0,
+    memory INTEGER NOT NULL DEFAULT 0,
+    os_name TEXT NOT NULL DEFAULT '',
+    os_release TEXT NOT NULL DEFAULT '',
+    os_kernel TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    platform_code TEXT NOT NULL DEFAULT '',
+    device_class TEXT NOT NULL DEFAULT '',
+    screen_width INTEGER NOT NULL DEFAULT 0,
+    screen_height INTEGER NOT NULL DEFAULT 0,
+    language TEXT NOT NULL DEFAULT '',
+    public_key TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_device_keys (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    private_key_enc TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT,
+    event TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_codes (
+    code_hash TEXT PRIMARY KEY,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS conversation_accounts (
+    conversation_key TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    key_hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL DEFAULT '',
+    scopes TEXT NOT NULL DEFAULT 'chat,models',
+    allowed_ips TEXT NOT NULL DEFAULT '',
+    quota_tokens INTEGER NOT NULL DEFAULT 0,
+    quota_requests INTEGER NOT NULL DEFAULT 0,
+    used_tokens INTEGER NOT NULL DEFAULT 0,
+    used_requests INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    expires_at INTEGER,
+    disabled INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id TEXT NOT NULL,
+    api_key_id TEXT NOT NULL DEFAULT '',
+    account_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    status INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    first_token_ms INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    source_ip TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT '',
+    reasoning_effort TEXT NOT NULL DEFAULT '',
+    context_window INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
+CREATE INDEX IF NOT EXISTS idx_events_account ON account_events(account_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON admin_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_import_codes_expiry ON import_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_conversation_accounts_updated
+    ON conversation_accounts(updated_at);
+CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_key ON usage_events(api_key_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_account ON usage_events(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_events(model, created_at DESC);
+
+-- 每日用量汇总：调用日志只保留最近 2000 条，趋势和收支不能依赖它，
+-- 否则高频使用一天就会把前几天甚至当天早上的数据挤掉。
+CREATE TABLE IF NOT EXISTS usage_daily (
+    day TEXT PRIMARY KEY,
+    requests INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    credits REAL NOT NULL DEFAULT 0,
+    billed_cached INTEGER NOT NULL DEFAULT 0,
+    billed_prompt INTEGER NOT NULL DEFAULT 0,
+    billed_count INTEGER NOT NULL DEFAULT 0,
+    first_token_total INTEGER NOT NULL DEFAULT 0,
+    first_token_count INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credit_daily (
+    account_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    baseline REAL NOT NULL,
+    latest REAL NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(account_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS credit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    amount REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credit_balance (
+    account_id TEXT PRIMARY KEY,
+    balance REAL NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- 权益包明细：刷新积分时按上游返回整体替换。
+-- 到期时间来自 expire_time，剩余额度 = credits_limit - credits_amount，
+-- 用来提示近期会过期作废的积分。
+CREATE TABLE IF NOT EXISTS credit_packs (
+    account_id TEXT NOT NULL,
+    pack_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    remaining REAL NOT NULL DEFAULT 0,
+    expire_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(account_id, pack_id)
+);
+CREATE INDEX IF NOT EXISTS idx_credit_packs_expire
+    ON credit_packs(account_id, expire_at);
+
+CREATE TABLE IF NOT EXISTS model_catalog_snapshot (
+    scope TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    account_id TEXT NOT NULL DEFAULT ''
+);
+
+-- 原生 agent 通道的工具轮次状态：下游回灌工具结果时按这张表续接
+CREATE TABLE IF NOT EXISTS native_sessions (
+    conversation_key TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    agent_run_id TEXT NOT NULL DEFAULT '',
+    account_id TEXT NOT NULL DEFAULT '',
+    request_seq INTEGER NOT NULL DEFAULT 1,
+    pending TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+);
+
+-- 原生通道的服务端历史续聊：会话 id、已收到的 history_id、以及这些历史
+-- 覆盖到下游消息的哪一条（指纹），下一轮据此判断能否只发增量
+CREATE TABLE IF NOT EXISTS native_history (
+    conversation_key TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    history_ids TEXT NOT NULL DEFAULT '[]',
+    covered TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+);
+
+-- 账单接口按会话累计返回，这里记住上一次的累计值，用来算每次请求的增量
+CREATE TABLE IF NOT EXISTS billing_state (
+    session_id TEXT PRIMARY KEY,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    credits REAL NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+-- Responses API 的续轮历史：只存每轮增量，previous_response_id 沿 previous_id 还原
+CREATE TABLE IF NOT EXISTS response_history (
+    response_id TEXT PRIMARY KEY,
+    previous_id TEXT NOT NULL DEFAULT '',
+    messages TEXT NOT NULL DEFAULT '[]',
+    assistant TEXT NOT NULL DEFAULT '{}',
+    response TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    api_key_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_response_history_created
+    ON response_history(created_at DESC);
+"""
+
+DEVICE_COLUMNS = {
+    "device_name": "TEXT NOT NULL DEFAULT ''",
+    "device_model": "TEXT NOT NULL DEFAULT ''",
+    "device_manufacturer": "TEXT NOT NULL DEFAULT ''",
+    "cpu_manufacturer": "TEXT NOT NULL DEFAULT ''",
+    "cpu_brand": "TEXT NOT NULL DEFAULT ''",
+    "cpu_model": "TEXT NOT NULL DEFAULT ''",
+    "cpu_family": "TEXT NOT NULL DEFAULT ''",
+    "cpu_stepping": "TEXT NOT NULL DEFAULT ''",
+    "cpu_speed": "REAL NOT NULL DEFAULT 0",
+    "cpu_count": "INTEGER NOT NULL DEFAULT 0",
+    "memory": "INTEGER NOT NULL DEFAULT 0",
+    "os_name": "TEXT NOT NULL DEFAULT ''",
+    "os_release": "TEXT NOT NULL DEFAULT ''",
+    "os_kernel": "TEXT NOT NULL DEFAULT ''",
+    "platform": "TEXT NOT NULL DEFAULT ''",
+    "platform_code": "TEXT NOT NULL DEFAULT ''",
+    "device_class": "TEXT NOT NULL DEFAULT ''",
+    "screen_width": "INTEGER NOT NULL DEFAULT 0",
+    "screen_height": "INTEGER NOT NULL DEFAULT 0",
+    "language": "TEXT NOT NULL DEFAULT ''",
+    "public_key": "TEXT NOT NULL DEFAULT ''",
+}
+
+ACCOUNT_COLUMNS = {
+    "note": "TEXT NOT NULL DEFAULT ''",
+    # 后台列表与轮转使用的排序位；同值时按导入时间排
+    "sort_order": "INTEGER NOT NULL DEFAULT 0",
+    # 账号级「模型请求」开关：关掉只停止对外供模型，签到与令牌刷新照常
+    "model_requests_enabled": "INTEGER NOT NULL DEFAULT 1",
+}
+
+API_KEY_COLUMNS = {
+    "note": "TEXT NOT NULL DEFAULT ''",
+    # Key 级账号绑定：逗号分隔的 account_id，空表示全部账号。
+    # 填了之后该 Key 只在这些账号里挑号，绑定的账号全不可用时直接 503，
+    # 不回落其他账号，否则绑定等于没绑。
+    "allowed_accounts": "TEXT NOT NULL DEFAULT ''",
+}
+
+USAGE_COLUMNS = {
+    "source_ip": "TEXT NOT NULL DEFAULT ''",
+    "client": "TEXT NOT NULL DEFAULT ''",
+    "reasoning_effort": "TEXT NOT NULL DEFAULT ''",
+    "context_window": "INTEGER NOT NULL DEFAULT 0",
+    # 账单回查补上的真实数据：流式事件不报缓存命中，只有账单里有
+    "cached_tokens": "INTEGER NOT NULL DEFAULT 0",
+    "credits": "REAL NOT NULL DEFAULT 0",
+    # 账单是否查到了。查不到时 cached/credits 是 0，不能当成"没命中"统计
+    "billing_ok": "INTEGER NOT NULL DEFAULT 0",
+    # 请求所属对话，用来统计单个对话累计消耗了多少积分
+    "conversation_key": "TEXT NOT NULL DEFAULT ''",
+    # 本轮请求是否带了工具定义、响应里是否真的产出了工具调用
+    "tools_used": "INTEGER NOT NULL DEFAULT 0",
+    "tool_calls": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
+class Database:
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        conn = self.connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def migrate(self) -> None:
+        conn = self.connect()
+        try:
+            conn.executescript(SCHEMA)
+            existing = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(account_devices)").fetchall()
+            }
+            for name, declaration in DEVICE_COLUMNS.items():
+                if name not in existing:
+                    conn.execute(
+                        f"ALTER TABLE account_devices ADD COLUMN {name} {declaration}"
+                    )
+            for table, columns in (
+                ("accounts", ACCOUNT_COLUMNS),
+                ("api_keys", API_KEY_COLUMNS),
+                ("usage_events", USAGE_COLUMNS),
+                ("response_history", {"api_key_id": "TEXT NOT NULL DEFAULT ''"}),
+            ):
+                present = {
+                    row["name"]
+                    for row in conn.execute(
+                        f"PRAGMA table_info({table})"
+                    ).fetchall()
+                }
+                for name, declaration in columns.items():
+                    if name not in present:
+                        conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
+                        )
+            # 首次建 usage_daily 时用现存的调用日志回填一次；之后的增量
+            # 由写入路径维护，日志被裁剪不会再影响趋势和收支
+            if not conn.execute(
+                "SELECT 1 FROM settings WHERE key = 'usage_daily_backfill_v1'"
+            ).fetchone():
+                billed = "billing_ok = 1 AND prompt_tokens > 0"
+                conn.execute(
+                    "INSERT INTO usage_daily(day, requests, errors, prompt_tokens, "
+                    "completion_tokens, total_tokens, cached_tokens, credits, "
+                    "billed_cached, billed_prompt, billed_count, "
+                    "first_token_total, first_token_count, updated_at) "
+                    "SELECT date(created_at, 'unixepoch', 'localtime'), COUNT(*), "
+                    "SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), "
+                    "SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), "
+                    "SUM(cached_tokens), SUM(credits), "
+                    f"SUM(CASE WHEN {billed} THEN cached_tokens ELSE 0 END), "
+                    f"SUM(CASE WHEN {billed} THEN prompt_tokens ELSE 0 END), "
+                    f"SUM(CASE WHEN {billed} THEN 1 ELSE 0 END), "
+                    "SUM(CASE WHEN first_token_ms > 0 THEN first_token_ms ELSE 0 END), "
+                    "SUM(CASE WHEN first_token_ms > 0 THEN 1 ELSE 0 END), ? "
+                    "FROM usage_events GROUP BY 1 "
+                    "ON CONFLICT(day) DO NOTHING",
+                    (int(time.time()),),
+                )
+                conn.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES(?,?,?)",
+                    ("usage_daily_backfill_v1", "1", int(time.time())),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        import time
+
+        now = int(time.time())
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                "updated_at=excluded.updated_at",
+                (key, value, now),
+            )
