@@ -1,0 +1,602 @@
+"""图片/视频生成：账号选择、上游调用、文件落盘与历史记录。
+
+上游协议来自 Trae 客户端 3.4.25：
+- 图片：GET /api/ide/v1/text_to_image?prompt=&image_size=，
+  x-ide-sign = md5(prompt.lower() + image_size + SALT)
+- 视频：POST /api/ide/v1/tool_text_to_video_stream（SSE），
+  结果里的 TOS uri 再通过 /api/ide/v1/get_resource_url 换签名 URL
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import httpx
+
+from .accounts.store import AccountStore, STATUS_ACTIVE
+from .api_keys import ApiKeyStore
+from .config import Config
+from .db import Database
+from .security import now_ts
+from .upstream import activity
+from .upstream.catalog import ide_headers
+
+logger = logging.getLogger(__name__)
+
+SALT = "D39&a9..f0+c2-b5e.@"
+IMAGE_MODEL = "seedream_5"
+VIDEO_MODEL = "doubao-seedance-2-0-mini"
+IMAGE_ENDPOINT = "/v1/images/generations"
+VIDEO_ENDPOINT = "/v1/videos/generations"
+
+STATUS_QUEUED = "queued"
+STATUS_RUNNING = "running"
+STATUS_SUCCEEDED = "succeeded"
+STATUS_FAILED = "failed"
+
+BILL_BILL = "bill"
+BILL_OBSERVED = "observed"
+BILL_UNMETERED = "unmetered"
+BILL_UNKNOWN = "unknown"
+
+IMAGE_SIZES = ("512x512", "1024x1024", "1792x1024", "1024x1792")
+VIDEO_RESOLUTIONS = ("480p", "720p", "1080p", "4k")
+VIDEO_RATIOS = ("adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+VIDEO_DURATIONS = (5, 10)
+
+
+def image_sign(prompt: str, size: str) -> str:
+    return hashlib.md5(
+        (str(prompt or "").lower() + str(size or "") + SALT).encode("utf-8")
+    ).hexdigest()
+
+
+def _image_ext(body: bytes) -> str:
+    if body[:4] == b"\x89PNG":
+        return ".png"
+    return ".jpg"
+
+
+def _balance(payload: Any) -> Optional[float]:
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    value = data.get("total_balance")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class MediaStore:
+    """media_jobs 表读写。"""
+
+    FIELDS = {
+        "status", "progress", "file_path", "poster_path", "upstream_uri",
+        "account_id", "model", "credits", "billing_type", "error", "finished_at",
+    }
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def create(self, *, kind: str, prompt: str, params: dict[str, Any], account_id: str) -> dict[str, Any]:
+        job_id = uuid.uuid4().hex
+        now = now_ts()
+        with self.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO media_jobs(id, kind, prompt, params, status, "
+                "account_id, created_at) VALUES(?,?,?,?,?,?,?)",
+                (
+                    job_id,
+                    kind,
+                    prompt,
+                    json.dumps(params, ensure_ascii=False),
+                    STATUS_QUEUED,
+                    account_id,
+                    now,
+                ),
+            )
+        return self.get(job_id) or {}
+
+    def get(self, job_id: str) -> Optional[dict[str, Any]]:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM media_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        return self._row(row) if row else None
+
+    def list(self, kind: str, limit: int = 200) -> list[dict[str, Any]]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM media_jobs WHERE kind = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (kind, max(1, min(500, int(limit)))),
+            ).fetchall()
+        return [self._row(row) for row in rows]
+
+    def update(self, job_id: str, **fields: Any) -> None:
+        clean = {key: value for key, value in fields.items() if key in self.FIELDS}
+        if not clean:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in clean)
+        with self.db.tx() as conn:
+            conn.execute(
+                f"UPDATE media_jobs SET {assignments} WHERE id = ?",
+                (*clean.values(), job_id),
+            )
+
+    def delete(self, job_id: str) -> Optional[dict[str, Any]]:
+        job = self.get(job_id)
+        if job is None:
+            return None
+        with self.db.tx() as conn:
+            conn.execute("DELETE FROM media_jobs WHERE id = ?", (job_id,))
+        return job
+
+    def fail_stale(self) -> int:
+        """进程重启后，上次没跑完的任务不会再有人推进。"""
+
+        with self.db.tx() as conn:
+            cursor = conn.execute(
+                "UPDATE media_jobs SET status = ?, error = ?, billing_type = ?, "
+                "finished_at = ? WHERE status IN (?, ?)",
+                (
+                    STATUS_FAILED,
+                    "服务重启，任务中断",
+                    BILL_UNKNOWN,
+                    now_ts(),
+                    STATUS_QUEUED,
+                    STATUS_RUNNING,
+                ),
+            )
+            return int(cursor.rowcount or 0)
+
+    @staticmethod
+    def _row(row: Any) -> dict[str, Any]:
+        data = dict(row)
+        try:
+            data["params"] = json.loads(data.get("params") or "{}")
+        except (TypeError, ValueError):
+            data["params"] = {}
+        data["credits"] = round(float(data.get("credits") or 0), 4)
+        return data
+
+
+class MediaService:
+    """后台任务：一次生成对应一条 media_jobs。"""
+
+    def __init__(
+        self,
+        *,
+        config: Config,
+        db: Database,
+        accounts: AccountStore,
+        api_keys: ApiKeyStore,
+        ensure_device: Callable[..., Any],
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> None:
+        self.config = config
+        self.accounts = accounts
+        self.api_keys = api_keys
+        self.ensure_device = ensure_device
+        self.transport = transport
+        self.store = MediaStore(db)
+        self.root = Path(config.data_dir) / "media"
+        try:
+            self.store.fail_stale()
+        except Exception:  # noqa: BLE001
+            logger.debug("failed to mark stale media jobs", exc_info=True)
+        self._busy: set[str] = set()
+        self._tasks: set[asyncio.Task] = set()
+
+    # ---------- 对外 ----------
+
+    def start_image(self, prompt: str, size: str) -> dict[str, Any]:
+        account = self._pick_account()
+        self._busy.add(account.id)
+        try:
+            job = self.store.create(
+                kind="image",
+                prompt=prompt,
+                params={"size": size},
+                account_id=account.id,
+            )
+            self._spawn(self._run_image(job["id"], account, prompt, size))
+            return job
+        except BaseException:
+            self._busy.discard(account.id)
+            raise
+
+    def start_video(
+        self, prompt: str, resolution: str, ratio: str, duration: int
+    ) -> dict[str, Any]:
+        account = self._pick_account()
+        self._busy.add(account.id)
+        try:
+            job = self.store.create(
+                kind="video",
+                prompt=prompt,
+                params={
+                    "resolution": resolution,
+                    "ratio": ratio,
+                    "duration": duration,
+                },
+                account_id=account.id,
+            )
+            self._spawn(
+                self._run_video(
+                    job["id"], account, prompt, resolution, ratio, duration
+                )
+            )
+            return job
+        except BaseException:
+            self._busy.discard(account.id)
+            raise
+
+    def public(self, job: dict[str, Any]) -> dict[str, Any]:
+        item = dict(job)
+        item["file_url"] = (
+            f"/admin/api/features/media/{job['id']}" if job.get("file_path") else ""
+        )
+        item["poster_url"] = (
+            f"/admin/api/features/media/{job['id']}/poster"
+            if job.get("poster_path")
+            else ""
+        )
+        item.pop("file_path", None)
+        item.pop("poster_path", None)
+        item.pop("upstream_uri", None)
+        started = int(job.get("created_at") or 0)
+        finished = int(job.get("finished_at") or 0)
+        item["latency_ms"] = (
+            max(0, finished - started) * 1000 if started and finished else 0
+        )
+        return item
+
+    def media_path(self, job_id: str, poster: bool = False) -> Optional[Path]:
+        job = self.store.get(job_id)
+        if not job:
+            return None
+        raw = job.get("poster_path" if poster else "file_path") or ""
+        if not raw:
+            return None
+        path = Path(raw)
+        try:
+            path.resolve().relative_to(self.root.resolve())
+        except (OSError, ValueError):
+            return None
+        return path if path.exists() else None
+
+    def delete(self, job_id: str) -> bool:
+        job = self.store.delete(job_id)
+        if job is None:
+            return False
+        for key in ("file_path", "poster_path"):
+            raw = job.get(key) or ""
+            if not raw:
+                continue
+            try:
+                Path(raw).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("failed to remove media file %s", raw)
+        return True
+
+    # ---------- 账号与请求 ----------
+
+    def _pick_account(self) -> Any:
+        records = [
+            item
+            for item in self.accounts.list()
+            if item.status == STATUS_ACTIVE
+            and getattr(item, "model_requests_enabled", True)
+            and item.id not in self._busy
+        ]
+        if not records:
+            raise RuntimeError("没有可用的账号")
+        records.sort(key=lambda item: item.last_used_at or 0)
+        return records[0]
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _headers(self, account: Any, accept: str) -> tuple[dict[str, str], Any, str]:
+        secrets = self.accounts.get_secrets(account.id)
+        device = self.ensure_device(self.accounts, account.id, self.config)
+        headers = ide_headers(
+            self.config, secrets.token, account.user_id, device, function="chat_v3"
+        )
+        headers["Accept"] = accept
+        return headers, device, secrets.token
+
+    def _hosts(self) -> list[str]:
+        values = []
+        for host in (self.config.usage_api_host, self.config.model_gateway):
+            base = str(host or "").rstrip("/")
+            if base and base not in values:
+                values.append(base)
+        return values
+
+    async def _run_image(
+        self, job_id: str, account: Any, prompt: str, size: str
+    ) -> None:
+        started = time.time()
+        self.store.update(job_id, status=STATUS_RUNNING, model=IMAGE_MODEL)
+        try:
+            headers, _, _ = self._headers(account, "image/avif,image/webp,image/png,image/*,*/*;q=0.8")
+            headers.pop("Content-Type", None)
+            headers["x-ide-sign"] = image_sign(prompt, size)
+            body = b""
+            content_type = ""
+            last_error = ""
+            async with httpx.AsyncClient(
+                transport=self.transport, timeout=httpx.Timeout(120)
+            ) as client:
+                for base in self._hosts():
+                    resp = await client.get(
+                        f"{base}/api/ide/v1/text_to_image",
+                        params={"prompt": prompt, "image_size": size},
+                        headers=headers,
+                    )
+                    if resp.status_code in (404, 405, 410, 501):
+                        last_error = f"HTTP {resp.status_code}"
+                        continue
+                    if resp.status_code != 200:
+                        raise RuntimeError(
+                            f"图片生成失败：HTTP {resp.status_code} "
+                            f"{resp.text[:200]}"
+                        )
+                    body = resp.content
+                    content_type = resp.headers.get("content-type") or ""
+                    break
+            if not body:
+                raise RuntimeError(f"图片生成失败：{last_error or '空响应'}")
+            if body[:4] == b"\x89PNG" or body[:3] == b"\xff\xd8\xff":
+                pass
+            elif content_type.startswith("image/"):
+                pass
+            else:
+                raise RuntimeError(body[:200].decode("utf-8", "replace") or "返回不是图片")
+
+            folder = self.root / "images"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{job_id}{_image_ext(body)}"
+            path.write_bytes(body)
+            finished = time.time()
+            self.store.update(
+                job_id,
+                status=STATUS_SUCCEEDED,
+                file_path=str(path),
+                credits=0.0,
+                billing_type=BILL_UNMETERED,
+                finished_at=now_ts(),
+                progress="",
+            )
+            self.api_keys.add_event(
+                request_id=job_id,
+                account_id=account.id,
+                model=IMAGE_MODEL,
+                endpoint=IMAGE_ENDPOINT,
+                status=200,
+                latency_ms=int((finished - started) * 1000),
+                credits=0.0,
+                billing_ok=False,
+                billing_type=BILL_UNMETERED,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("image generation failed: %s", exc)
+            self._fail(job_id, account, IMAGE_MODEL, IMAGE_ENDPOINT, started, exc)
+        finally:
+            self._busy.discard(account.id)
+
+    async def _run_video(
+        self,
+        job_id: str,
+        account: Any,
+        prompt: str,
+        resolution: str,
+        ratio: str,
+        duration: int,
+    ) -> None:
+        started = time.time()
+        self.store.update(job_id, status=STATUS_RUNNING, model=VIDEO_MODEL)
+        before_balance: Optional[float] = None
+        try:
+            headers, device, token = self._headers(account, "text/event-stream")
+            try:
+                before_balance = _balance(
+                    await activity.credit_usage(
+                        self.config, token, device, transport=self.transport
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("credit snapshot before video failed", exc_info=True)
+            result: Optional[dict[str, Any]] = None
+            last_error = ""
+            base_used = ""
+            async with httpx.AsyncClient(
+                transport=self.transport,
+                timeout=httpx.Timeout(30, read=300),
+            ) as client:
+                for base in self._hosts():
+                    async with client.stream(
+                        "POST",
+                        f"{base}/api/ide/v1/tool_text_to_video_stream",
+                        json={
+                            "prompt": prompt,
+                            "resolution": resolution,
+                            "ratio": ratio,
+                            "duration": duration,
+                        },
+                        headers=headers,
+                    ) as resp:
+                        if resp.status_code in (404, 405, 410, 501):
+                            last_error = f"HTTP {resp.status_code}"
+                            continue
+                        if resp.status_code != 200:
+                            raw = await resp.aread()
+                            raise RuntimeError(
+                                f"视频生成失败：HTTP {resp.status_code} "
+                                f"{raw[:300].decode('utf-8', 'replace')}"
+                            )
+                        base_used = base
+                        event = ""
+                        async for line in resp.aiter_lines():
+                            if not line:
+                                continue
+                            if line.startswith("event:"):
+                                event = line.split(":", 1)[1].strip()
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line.split(":", 1)[1].strip()
+                            try:
+                                data = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if event == "heartbeat":
+                                self.store.update(
+                                    job_id,
+                                    progress=f"processing {int(time.time() - started)}s",
+                                )
+                            elif event == "error":
+                                message = (
+                                    data.get("message")
+                                    or data.get("error")
+                                    or "视频生成失败"
+                                )
+                                raise RuntimeError(str(message))
+                            elif event == "result":
+                                result = data
+                            elif event == "done":
+                                break
+                        break
+            if result is None or not result.get("uri"):
+                raise RuntimeError(f"视频生成失败：{last_error or '没有结果'}")
+
+            uri = str(result.get("uri") or "")
+            frame_uri = str(result.get("last_frame_url") or "")
+            uris = [item for item in (uri, frame_uri) if item]
+            resource_base = base_used or (self._hosts()[0] if self._hosts() else "")
+            if not resource_base:
+                raise RuntimeError("没有可用的上游地址")
+            async with httpx.AsyncClient(
+                transport=self.transport, timeout=httpx.Timeout(120)
+            ) as client:
+                resp = await client.post(
+                    f"{resource_base}/api/ide/v1/get_resource_url",
+                    json={"uri_list": uris},
+                    headers=headers,
+                )
+                if resp.status_code != 200:
+                    raise RuntimeError(
+                        f"获取视频地址失败：HTTP {resp.status_code} {resp.text[:200]}"
+                    )
+                payload = resp.json()
+                url_map = payload.get("url_map") or {}
+                if not url_map and isinstance(payload.get("data"), dict):
+                    url_map = payload["data"].get("url_map") or {}
+                video_url = url_map.get(uri) if isinstance(url_map, dict) else ""
+                frame_url = url_map.get(frame_uri) if isinstance(url_map, dict) else ""
+                if not video_url:
+                    raise RuntimeError("视频地址为空")
+
+                folder = self.root / "videos"
+                folder.mkdir(parents=True, exist_ok=True)
+                video_path = folder / f"{job_id}.mp4"
+                download = await client.get(video_url)
+                if download.status_code != 200 or not download.content:
+                    raise RuntimeError(
+                        f"视频下载失败：HTTP {download.status_code}"
+                    )
+                video_path.write_bytes(download.content)
+                poster_path: Optional[Path] = None
+                if frame_url:
+                    frame = await client.get(frame_url)
+                    if frame.status_code == 200 and frame.content:
+                        candidate = folder / f"{job_id}_poster.jpg"
+                        candidate.write_bytes(frame.content)
+                        poster_path = candidate
+
+            after_balance: Optional[float] = None
+            try:
+                after_balance = _balance(
+                    await activity.credit_usage(
+                        self.config, token, device, transport=self.transport
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("credit snapshot after video failed", exc_info=True)
+            credits = 0.0
+            if before_balance is not None and after_balance is not None:
+                credits = round(max(0.0, before_balance - after_balance), 4)
+            billing = BILL_OBSERVED if credits > 0 else BILL_UNKNOWN
+            finished = time.time()
+            self.store.update(
+                job_id,
+                status=STATUS_SUCCEEDED,
+                file_path=str(video_path),
+                poster_path=str(poster_path) if poster_path else "",
+                upstream_uri=uri,
+                credits=credits,
+                billing_type=billing,
+                finished_at=now_ts(),
+                progress="",
+            )
+            self.api_keys.add_event(
+                request_id=job_id,
+                account_id=account.id,
+                model=VIDEO_MODEL,
+                endpoint=VIDEO_ENDPOINT,
+                status=200,
+                latency_ms=int((finished - started) * 1000),
+                credits=credits,
+                billing_ok=credits > 0,
+                billing_type=billing,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("video generation failed: %s", exc)
+            self._fail(job_id, account, VIDEO_MODEL, VIDEO_ENDPOINT, started, exc)
+        finally:
+            self._busy.discard(account.id)
+
+    def _fail(
+        self,
+        job_id: str,
+        account: Any,
+        model: str,
+        endpoint: str,
+        started: float,
+        exc: BaseException,
+    ) -> None:
+        message = str(exc)[:500] or exc.__class__.__name__
+        self.store.update(
+            job_id,
+            status=STATUS_FAILED,
+            error=message,
+            billing_type=BILL_UNKNOWN,
+            finished_at=now_ts(),
+            progress="",
+        )
+        self.api_keys.add_event(
+            request_id=job_id,
+            account_id=account.id,
+            model=model,
+            endpoint=endpoint,
+            status=500,
+            latency_ms=int((time.time() - started) * 1000),
+            error=message,
+            billing_ok=False,
+            billing_type=BILL_UNKNOWN,
+        )
+        self._busy.discard(account.id)

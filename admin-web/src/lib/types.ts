@@ -76,6 +76,8 @@ export type AdminLog = {
   total_tokens: number;
   status: number;
   error_code: string;
+  /** bill=真实账单，observed=观测扣费，unmetered=未计费，unknown=未知 */
+  billing_type: string;
 };
 
 export type AdminModel = {
@@ -366,4 +368,24 @@ export type ModelHealthState = {
   models: string[];
   checked_at: number;
   items: Record<string, ModelHealthItem>;
+};
+
+/** 图片/视频生成任务与历史 */
+export type MediaJob = {
+  id: string;
+  kind: "image" | "video";
+  prompt: string;
+  params: Record<string, string | number>;
+  status: "queued" | "running" | "succeeded" | "failed";
+  progress: string;
+  error: string;
+  model: string;
+  account_id: string;
+  credits: number;
+  billing_type: "bill" | "observed" | "unmetered" | "unknown" | "";
+  created_at: number;
+  finished_at: number;
+  latency_ms: number;
+  file_url: string;
+  poster_url: string;
 };

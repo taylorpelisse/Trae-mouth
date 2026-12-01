@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .accounts.router import AccountRouter
@@ -21,6 +21,7 @@ from . import maintenance as maintenance_service
 from .config import Config
 from .db import Database
 from . import features
+from . import media_gen
 from .security import now_ts
 from .upstream.ide_chat import map_usage
 
@@ -33,6 +34,18 @@ class SettingsPatchBody(BaseModel):
 
 class ModelAliasesBody(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ImageGenerationBody(BaseModel):
+    prompt: str = ""
+    size: str = "1024x1024"
+
+
+class VideoGenerationBody(BaseModel):
+    prompt: str = ""
+    resolution: str = "720p"
+    ratio: str = "adaptive"
+    duration: int = 5
 
 
 class PlaygroundBody(BaseModel):
@@ -108,6 +121,7 @@ def create_admin_console_router(
     started_at: int,
     checkin: Any,
     maintenance: Any,
+    media: Any,
     transport: Any = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/admin/api")
@@ -551,6 +565,7 @@ def create_admin_console_router(
         request_id: str = "",
         errors: bool = False,
         success: bool = False,
+        billing_type: str = "",
         _: str = Depends(current_admin),
     ) -> dict[str, Any]:
         days = _parse_range(range, 1)
@@ -573,6 +588,9 @@ def create_admin_console_router(
             clauses.append("(status >= 400 OR error <> '')")
         if success:
             clauses.append("(status >= 200 AND status < 400 AND error = '')")
+        if billing_type:
+            clauses.append("billing_type = ?")
+            values.append(billing_type)
         where = " WHERE " + " AND ".join(clauses)
         limit = max(1, min(200, int(limit)))
         offset = max(0, int(offset))
@@ -639,6 +657,15 @@ def create_admin_console_router(
                         int(row["tool_calls"] or 0)
                         if "tool_calls" in row.keys()
                         else 0
+                    ),
+                    "billing_type": (
+                        row["billing_type"]
+                        if "billing_type" in row.keys() and row["billing_type"]
+                        else (
+                            "bill"
+                            if "billing_ok" in row.keys() and row["billing_ok"]
+                            else "unknown"
+                        )
                     ),
                     "error_code": row["error"] or "",
                 }
@@ -1184,6 +1211,110 @@ def create_admin_console_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         admin.audit(user_id, "feature_model_aliases", f"{len(items)} aliases")
         return {"ok": True, "items": items, "count": len(items)}
+
+    @router.get("/features/image-generation")
+    def image_generation_history(
+        _: str = Depends(current_admin),
+    ) -> dict[str, Any]:
+        items = [media.public(item) for item in media.store.list("image")]
+        return {"ok": True, "items": items, "count": len(items)}
+
+    @router.post("/features/image-generation")
+    async def image_generation_start(
+        body: ImageGenerationBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="提示词不能为空")
+        size = body.size.strip()
+        if size not in media_gen.IMAGE_SIZES:
+            raise HTTPException(status_code=400, detail="不支持的图片尺寸")
+        try:
+            job = media.start_image(prompt, size)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, "feature_image_generate", job["id"])
+        return {"ok": True, "job": media.public(job)}
+
+    @router.get("/features/video-generation")
+    def video_generation_history(
+        _: str = Depends(current_admin),
+    ) -> dict[str, Any]:
+        items = [media.public(item) for item in media.store.list("video")]
+        return {"ok": True, "items": items, "count": len(items)}
+
+    @router.post("/features/video-generation")
+    async def video_generation_start(
+        body: VideoGenerationBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="提示词不能为空")
+        resolution = body.resolution.strip()
+        ratio = body.ratio.strip()
+        if resolution not in media_gen.VIDEO_RESOLUTIONS:
+            raise HTTPException(status_code=400, detail="不支持的视频分辨率")
+        if ratio not in media_gen.VIDEO_RATIOS:
+            raise HTTPException(status_code=400, detail="不支持的视频比例")
+        if int(body.duration) not in media_gen.VIDEO_DURATIONS:
+            raise HTTPException(status_code=400, detail="不支持的视频时长")
+        try:
+            job = media.start_video(prompt, resolution, ratio, int(body.duration))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, "feature_video_generate", job["id"])
+        return {"ok": True, "job": media.public(job)}
+
+    def _media_response(path: Any) -> FileResponse:
+        suffix = path.suffix.lower()
+        media_type = (
+            "video/mp4"
+            if suffix == ".mp4"
+            else "image/png"
+            if suffix == ".png"
+            else "image/jpeg"
+        )
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
+    @router.get("/features/media/{job_id}")
+    def media_file(job_id: str, _: str = Depends(current_admin)) -> Any:
+        path = media.media_path(job_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="文件不存在")
+        return _media_response(path)
+
+    @router.get("/features/media/{job_id}/poster")
+    def media_poster(job_id: str, _: str = Depends(current_admin)) -> Any:
+        path = media.media_path(job_id, poster=True)
+        if path is None:
+            raise HTTPException(status_code=404, detail="封面不存在")
+        return _media_response(path)
+
+    def _delete_media(kind: str, job_id: str, user_id: str) -> dict[str, Any]:
+        job = media.store.get(job_id)
+        if not job or job.get("kind") != kind:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        if job.get("status") in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="生成中的任务不能删除")
+        media.delete(job_id)
+        admin.audit(user_id, f"feature_{kind}_delete", job_id)
+        return {"ok": True}
+
+    @router.delete("/features/image-generation/{job_id}")
+    def image_generation_delete(
+        job_id: str, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return _delete_media("image", job_id, user_id)
+
+    @router.delete("/features/video-generation/{job_id}")
+    def video_generation_delete(
+        job_id: str, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return _delete_media("video", job_id, user_id)
 
     @router.post("/playground/chat")
     async def playground_chat(

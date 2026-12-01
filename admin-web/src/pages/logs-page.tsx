@@ -42,6 +42,17 @@ type LogResponse = { items: AdminLog[]; total: number; limit: number; offset: nu
 type KeyList = { ok: boolean; keys: ApiKey[] };
 const PAGE_SIZES = [10, 20, 50, 100, 200] as const;
 
+const BILLING_LABELS: Record<string, string> = {
+  bill: "真实账单",
+  observed: "观测扣费",
+  unmetered: "未计费",
+  unknown: "未知",
+};
+
+function billingLabel(value: string): string {
+  return BILLING_LABELS[value] || "未知";
+}
+
 function logTime(seconds: number): string {
   if (!seconds) return "—";
   const date = new Date(seconds * 1000);
@@ -56,6 +67,7 @@ export function LogsPage() {
   const [range, setRange] = useState("1d");
   const [keyFilter, setKeyFilter] = useState("all");
   const [status, setStatus] = useState("all");
+  const [billingType, setBillingType] = useState("all");
   const [model, setModel] = useState("");
   const [ip, setIp] = useState("");
   const [offset, setOffset] = useState(0);
@@ -65,7 +77,7 @@ export function LogsPage() {
   const [selectedLog, setSelectedLog] = useState<AdminLog | null>(null);
 
   const logsQuery = useQuery({
-    queryKey: ["admin", "logs", range, keyFilter, status, model, ip, offset, pageSize],
+    queryKey: ["admin", "logs", range, keyFilter, status, billingType, model, ip, offset, pageSize],
     queryFn: () =>
       apiGet<LogResponse>(
         `/logs?range=${range}&limit=${pageSize}&offset=${offset}${
@@ -78,6 +90,10 @@ export function LogsPage() {
             : status === "success"
               ? "&success=true"
               : ""
+        }${
+          billingType !== "all"
+            ? `&billing_type=${encodeURIComponent(billingType)}`
+            : ""
         }`,
       ),
     refetchInterval: 500,
@@ -178,6 +194,24 @@ export function LogsPage() {
             <SelectItem value="all">全部状态</SelectItem>
             <SelectItem value="success">成功</SelectItem>
             <SelectItem value="error">失败</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select
+          value={billingType}
+          onValueChange={(value) => {
+            setBillingType(value);
+            setOffset(0);
+          }}
+        >
+          <SelectTrigger className="w-36" aria-label="扣费类型筛选">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部扣费类型</SelectItem>
+            <SelectItem value="bill">真实账单</SelectItem>
+            <SelectItem value="observed">观测扣费</SelectItem>
+            <SelectItem value="unmetered">未计费</SelectItem>
+            <SelectItem value="unknown">未知</SelectItem>
           </SelectContent>
         </Select>
         <Input
@@ -334,6 +368,7 @@ export function LogsPage() {
                   ["账号", selectedLog.account_label || selectedLog.account_id || "—"],
                   ["模型", selectedLog.model || "—"],
                   ["状态", String(selectedLog.status || "—")],
+                  ["扣费类型", billingLabel(selectedLog.billing_type)],
                   ["思考等级", selectedLog.reasoning_effort || "—"],
                   [
                     "上下文",

@@ -53,6 +53,7 @@ from . import update as update_service
 from . import checkin as checkin_service
 from . import maintenance as maintenance_service
 from .model_health import ModelHealthStore, probe_all
+from .media_gen import MediaService
 from .admin_console import create_admin_console_router
 from .api.openai_routes import create_openai_router
 from .api import responses_routes
@@ -75,7 +76,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -592,6 +593,14 @@ def create_app(
     secrets = SecretBox(config.master_key)
     accounts = AccountStore(db, secrets, default_concurrency=config.default_concurrency)
     api_keys = ApiKeyStore(db)
+    media = MediaService(
+        config=config,
+        db=db,
+        accounts=accounts,
+        api_keys=api_keys,
+        ensure_device=_ensure_device,
+        transport=transport,
+    )
     admin = AdminStore(db)
     health_store = ModelHealthStore(db)
     limiter = LoginLimiter()
@@ -682,6 +691,7 @@ def create_app(
     app.state.accounts = accounts
     app.state.admin = admin
     app.state.api_keys = api_keys
+    app.state.media = media
     app.state.limiter = limiter
     app.state.refresher = refresher
     app.state.events = events
@@ -1896,6 +1906,7 @@ exit /b %RC%
             transport=transport,
             checkin=checkin,
             maintenance=maintenance,
+            media=media,
         )
     )
 

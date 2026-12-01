@@ -312,6 +312,28 @@ CREATE TABLE IF NOT EXISTS response_history (
 );
 CREATE INDEX IF NOT EXISTS idx_response_history_created
     ON response_history(created_at DESC);
+
+-- 图片/视频生成历史：文件默认留在 data/media，只有手动删除才清理
+CREATE TABLE IF NOT EXISTS media_jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    params TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued',
+    progress TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL DEFAULT '',
+    poster_path TEXT NOT NULL DEFAULT '',
+    upstream_uri TEXT NOT NULL DEFAULT '',
+    account_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    credits REAL NOT NULL DEFAULT 0,
+    billing_type TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_media_kind_created
+    ON media_jobs(kind, created_at DESC);
 """
 
 DEVICE_COLUMNS = {
@@ -369,6 +391,9 @@ USAGE_COLUMNS = {
     # 本轮请求是否带了工具定义、响应里是否真的产出了工具调用
     "tools_used": "INTEGER NOT NULL DEFAULT 0",
     "tool_calls": "INTEGER NOT NULL DEFAULT 0",
+    # 扣费类型：bill=真实账单，observed=观测扣费，unmetered=未观测到扣费，
+    # unknown=未知；聊天请求账单回查成功后由 attach_billing 标成 bill
+    "billing_type": "TEXT NOT NULL DEFAULT ''",
 }
 
 
@@ -437,6 +462,16 @@ class Database:
                         conn.execute(
                             f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
                         )
+            # 旧日志没有扣费类型：已经回查到账单的标 bill，其余标 unknown。
+            # 新写入的聊天事件默认 unknown，attach_billing 成功后再改成 bill。
+            conn.execute(
+                "UPDATE usage_events SET billing_type = 'bill' "
+                "WHERE billing_type = '' AND billing_ok = 1"
+            )
+            conn.execute(
+                "UPDATE usage_events SET billing_type = 'unknown' "
+                "WHERE billing_type = ''"
+            )
             # 首次建 usage_daily 时用现存的调用日志回填一次；之后的增量
             # 由写入路径维护，日志被裁剪不会再影响趋势和收支
             if not conn.execute(

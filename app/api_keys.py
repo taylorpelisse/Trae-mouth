@@ -309,6 +309,8 @@ class ApiKeyStore:
         conversation_key: str = "",
         tools_used: bool = False,
         tool_calls: int = 0,
+        billing_ok: bool = False,
+        billing_type: str = "unknown",
     ) -> None:
         now = now_ts()
         with self.db.tx() as conn:
@@ -317,8 +319,9 @@ class ApiKeyStore:
                 "endpoint, status, prompt_tokens, completion_tokens, total_tokens, "
                 "first_token_ms, latency_ms, error, source_ip, client, "
                 "reasoning_effort, context_window, cached_tokens, credits, "
-                "conversation_key, tools_used, tool_calls, created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "conversation_key, tools_used, tool_calls, billing_ok, billing_type, "
+                "created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     request_id,
                     api_key_id,
@@ -341,6 +344,8 @@ class ApiKeyStore:
                     str(conversation_key or "")[:200],
                     1 if tools_used else 0,
                     int(tool_calls or 0),
+                    1 if billing_ok else 0,
+                    str(billing_type or "unknown")[:32],
                     now,
                 ),
             )
@@ -411,7 +416,7 @@ class ApiKeyStore:
             was_billed = bool(int(row["billing_ok"] or 0))
             conn.execute(
                 "UPDATE usage_events SET cached_tokens = ?, credits = ?, "
-                "billing_ok = 1 WHERE request_id = ?",
+                "billing_ok = 1, billing_type = 'bill' WHERE request_id = ?",
                 (new_cached, new_credits, request_id),
             )
             billed_cached = 0

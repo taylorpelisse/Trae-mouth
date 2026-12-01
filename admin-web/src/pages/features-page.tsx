@@ -1,9 +1,29 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRightLeft, Gauge, Plus, Save, Trash2, Users, Wand2 } from "lucide-react";
+import {
+  ArrowRightLeft,
+  Download,
+  Film,
+  Gauge,
+  Image as ImageIcon,
+  Loader2,
+  Plus,
+  Save,
+  Trash2,
+  Users,
+  Wand2,
+} from "lucide-react";
 import { toast } from "sonner";
-import { apiGet, apiPatch, apiPost } from "../lib/api";
-import type { Account, AdminModel, ApiKey, ModelAlias, ModelHealthState } from "../lib/types";
+import { apiDelete, apiGet, apiPatch, apiPost } from "../lib/api";
+import type {
+  Account,
+  AdminModel,
+  ApiKey,
+  MediaJob,
+  ModelAlias,
+  ModelHealthState,
+} from "../lib/types";
+import { formatDuration, formatNumber, formatRelative } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import {
@@ -17,7 +37,14 @@ import {
 import { EmptyState, PageHeader } from "../components/ui/feedback";
 import { IconAction } from "../components/ui/icon-action";
 import { SegmentedControl } from "../components/ui/segmented";
-import { Input } from "../components/ui/input";
+import { Input, Textarea } from "../components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
 import { TableSkeleton } from "../components/ui/skeleton";
 import { Switch } from "../components/ui/switch";
 import {
@@ -30,6 +57,8 @@ import {
 } from "../components/ui/table";
 
 const FEATURES = [
+  { id: "image-generation", label: "图片生成", icon: ImageIcon },
+  { id: "video-generation", label: "视频生成", icon: Film },
   { id: "model-aliases", label: "模型映射", icon: ArrowRightLeft },
   { id: "key-bindings", label: "Key 账号绑定", icon: Users },
   { id: "model-health", label: "拥堵探针", icon: Gauge },
@@ -142,7 +171,11 @@ export function FeaturesPage() {
         />
       </div>
 
-      {active === "model-aliases" ? (
+      {active === "image-generation" ? (
+        <ImageGenerationPanel />
+      ) : active === "video-generation" ? (
+        <VideoGenerationPanel />
+      ) : active === "model-aliases" ? (
           <section className="overflow-hidden rounded-card border border-border bg-card">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-[18px] py-3.5">
             <div>
@@ -277,6 +310,420 @@ export function FeaturesPage() {
           <ModelHealthPanel />
         )}
     </>
+  );
+}
+
+const BILLING_LABELS: Record<string, string> = {
+  bill: "真实账单",
+  observed: "观测扣费",
+  unmetered: "未计费",
+  unknown: "未知",
+};
+
+function billingLabel(value: string): string {
+  return BILLING_LABELS[value] || "未知";
+}
+
+function billingVariant(
+  value: string,
+): "success" | "warning" | "accent" | "muted" {
+  if (value === "bill") return "success";
+  if (value === "observed") return "warning";
+  if (value === "unmetered") return "accent";
+  return "muted";
+}
+
+function jobStatusLabel(status: MediaJob["status"]): string {
+  if (status === "succeeded") return "已完成";
+  if (status === "failed") return "失败";
+  if (status === "running") return "生成中";
+  return "排队中";
+}
+
+function jobStatusVariant(
+  status: MediaJob["status"],
+): "success" | "danger" | "warning" {
+  if (status === "succeeded") return "success";
+  if (status === "failed") return "danger";
+  return "warning";
+}
+
+function ImageGenerationPanel() {
+  const queryClient = useQueryClient();
+  const [prompt, setPrompt] = useState("");
+  const [size, setSize] = useState("1024x1024");
+
+  const historyQuery = useQuery({
+    queryKey: ["admin", "feature", "image-generation"],
+    queryFn: () =>
+      apiGet<{ ok: boolean; items: MediaJob[] }>("/features/image-generation"),
+    refetchInterval: 2500,
+  });
+  const items = historyQuery.data?.items ?? [];
+  const running = items.some(
+    (item) => item.status === "queued" || item.status === "running",
+  );
+
+  const startMutation = useMutation({
+    mutationFn: () =>
+      apiPost<{ ok: boolean; job: MediaJob }>("/features/image-generation", {
+        prompt: prompt.trim(),
+        size,
+      }),
+    onSuccess: () => {
+      toast.success("已开始生成图片");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "image-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => apiDelete(`/features/image-generation/${id}`),
+    onSuccess: () => {
+      toast.success("已删除");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "image-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
+  return (
+    <section className="overflow-hidden rounded-card border border-border bg-card">
+      <div className="border-b border-border px-[18px] py-3.5">
+        <h2 className="flex items-center gap-2 text-base font-medium text-ink">
+          <ImageIcon className="h-4 w-4 text-accent" aria-hidden />
+          图片生成
+        </h2>
+        <p className="mt-1 text-13 text-muted">
+          调用 Trae 原生生图接口（Seedream），生成结果默认保存在项目 data/media
+          下，只有手动删除才会清理。
+        </p>
+        <p className="mt-1 text-xs text-muted">
+          当前实测未扣积分；日志里记为「未计费（观测）」。
+        </p>
+      </div>
+
+      <div className="grid gap-3 border-b border-border px-[18px] py-4">
+        <Textarea
+          value={prompt}
+          onChange={(event) => setPrompt(event.target.value)}
+          placeholder="描述要生成的图片，例如：一只戴帽子的橘猫，扁平插画风格"
+          aria-label="图片提示词"
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={size} onValueChange={setSize}>
+            <SelectTrigger className="w-40" aria-label="图片尺寸">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["1024x1024", "512x512", "1792x1024", "1024x1792"].map((value) => (
+                <SelectItem key={value} value={value}>
+                  {value}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button
+            onClick={() => startMutation.mutate()}
+            disabled={!prompt.trim() || startMutation.isPending}
+          >
+            {startMutation.isPending ? "提交中…" : "生成图片"}
+          </Button>
+          {running ? (
+            <span className="inline-flex items-center gap-1 text-xs text-muted">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              生成中…
+            </span>
+          ) : null}
+        </div>
+      </div>
+
+      <MediaHistory
+        jobs={items}
+        loading={historyQuery.isLoading}
+        emptyText="暂无图片生成记录"
+        emptyIcon={<ImageIcon className="h-5 w-5" />}
+        onDelete={(id) => {
+          if (!window.confirm("删除后图片文件和记录都会移除，确定？")) return;
+          deleteMutation.mutate(id);
+        }}
+      />
+    </section>
+  );
+}
+
+function VideoGenerationPanel() {
+  const queryClient = useQueryClient();
+  const [prompt, setPrompt] = useState("");
+  const [resolution, setResolution] = useState("720p");
+  const [ratio, setRatio] = useState("adaptive");
+  const [duration, setDuration] = useState("5");
+
+  const historyQuery = useQuery({
+    queryKey: ["admin", "feature", "video-generation"],
+    queryFn: () =>
+      apiGet<{ ok: boolean; items: MediaJob[] }>("/features/video-generation"),
+    refetchInterval: 2500,
+  });
+  const items = historyQuery.data?.items ?? [];
+  const running = items.some(
+    (item) => item.status === "queued" || item.status === "running",
+  );
+
+  const startMutation = useMutation({
+    mutationFn: () =>
+      apiPost<{ ok: boolean; job: MediaJob }>("/features/video-generation", {
+        prompt: prompt.trim(),
+        resolution,
+        ratio,
+        duration: Number(duration),
+      }),
+    onSuccess: () => {
+      toast.success("已开始生成视频");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "video-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => apiDelete(`/features/video-generation/${id}`),
+    onSuccess: () => {
+      toast.success("已删除");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "video-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
+  return (
+    <section className="overflow-hidden rounded-card border border-border bg-card">
+      <div className="border-b border-border px-[18px] py-3.5">
+        <h2 className="flex items-center gap-2 text-base font-medium text-ink">
+          <Film className="h-4 w-4 text-accent" aria-hidden />
+          视频生成
+        </h2>
+        <p className="mt-1 text-13 text-muted">
+          调用 Trae 原生视频接口（Seedance 2.0 Mini）。单条约 1–2 分钟；生成结果默认保存在项目
+          data/media 下，只有手动删除才会清理。
+        </p>
+        <p className="mt-1 text-xs text-muted">
+          实测 5 秒 720p 约 161 积分，日志里记为「观测扣费」。
+        </p>
+      </div>
+
+      <div className="grid gap-3 border-b border-border px-[18px] py-4">
+        <Textarea
+          value={prompt}
+          onChange={(event) => setPrompt(event.target.value)}
+          placeholder="描述要生成的视频，例如：一只小猫在草地上散步，阳光明媚"
+          aria-label="视频提示词"
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={resolution} onValueChange={setResolution}>
+            <SelectTrigger className="w-32" aria-label="视频分辨率">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["720p", "480p", "1080p", "4k"].map((value) => (
+                <SelectItem key={value} value={value}>
+                  {value}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select value={ratio} onValueChange={setRatio}>
+            <SelectTrigger className="w-32" aria-label="视频比例">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"].map(
+                (value) => (
+                  <SelectItem key={value} value={value}>
+                    {value === "adaptive" ? "自适应" : value}
+                  </SelectItem>
+                ),
+              )}
+            </SelectContent>
+          </Select>
+          <Select value={duration} onValueChange={setDuration}>
+            <SelectTrigger className="w-28" aria-label="视频时长">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {["5", "10"].map((value) => (
+                <SelectItem key={value} value={value}>
+                  {value} 秒
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button
+            onClick={() => startMutation.mutate()}
+            disabled={!prompt.trim() || startMutation.isPending}
+          >
+            {startMutation.isPending ? "提交中…" : "生成视频"}
+          </Button>
+          {running ? (
+            <span className="inline-flex items-center gap-1 text-xs text-muted">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              生成中…
+            </span>
+          ) : null}
+        </div>
+      </div>
+
+      <MediaHistory
+        jobs={items}
+        loading={historyQuery.isLoading}
+        emptyText="暂无视频生成记录"
+        emptyIcon={<Film className="h-5 w-5" />}
+        onDelete={(id) => {
+          if (!window.confirm("删除后视频文件和记录都会移除，确定？")) return;
+          deleteMutation.mutate(id);
+        }}
+      />
+    </section>
+  );
+}
+
+function MediaHistory({
+  jobs,
+  loading,
+  emptyText,
+  emptyIcon,
+  onDelete,
+}: {
+  jobs: MediaJob[];
+  loading: boolean;
+  emptyText: string;
+  emptyIcon: ReactNode;
+  onDelete: (id: string) => void;
+}) {
+  if (loading && jobs.length === 0) {
+    return (
+      <div className="p-[18px]">
+        <TableSkeleton columns={3} rows={3} />
+      </div>
+    );
+  }
+  if (jobs.length === 0) {
+    return (
+      <div className="p-[18px]">
+        <EmptyState
+          icon={emptyIcon}
+          title={emptyText}
+          description="生成记录默认保留在项目 data/media 下，只有手动删除才会清理。"
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="grid grid-cols-1 gap-4 p-[18px] md:grid-cols-2 xl:grid-cols-3">
+      {jobs.map((job) => {
+        const detail =
+          job.kind === "image"
+            ? String(job.params.size || "")
+            : `${job.params.resolution || ""} · ${job.params.ratio || ""} · ${
+                job.params.duration || ""
+              }s`;
+        return (
+          <article
+            key={job.id}
+            className="overflow-hidden rounded-card border border-border bg-card"
+          >
+            {job.kind === "image" ? (
+              job.file_url ? (
+                <img
+                  src={job.file_url}
+                  alt={job.prompt}
+                  className="h-44 w-full object-cover"
+                  loading="lazy"
+                />
+              ) : (
+                <div className="flex h-44 items-center justify-center bg-canvas text-xs text-muted">
+                  {job.status === "failed" ? "生成失败" : "生成中…"}
+                </div>
+              )
+            ) : job.file_url ? (
+              <video
+                controls
+                preload="metadata"
+                poster={job.poster_url || undefined}
+                className="h-44 w-full bg-black object-contain"
+              >
+                <source src={job.file_url} type="video/mp4" />
+              </video>
+            ) : (
+              <div className="flex h-44 items-center justify-center bg-canvas text-xs text-muted">
+                {job.status === "failed" ? "生成失败" : "生成中…"}
+              </div>
+            )}
+            <div className="space-y-2 p-3">
+              <p className="truncate text-13 text-ink" title={job.prompt}>
+                {job.prompt}
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge variant={jobStatusVariant(job.status)}>
+                  {jobStatusLabel(job.status)}
+                </Badge>
+                {job.status === "succeeded" ? (
+                  <Badge variant={billingVariant(job.billing_type)}>
+                    {billingLabel(job.billing_type)}
+                  </Badge>
+                ) : null}
+                <span className="text-xs text-muted">{detail}</span>
+              </div>
+              <div className="flex items-center justify-between text-xs text-muted">
+                <span>{formatRelative(job.created_at)}</span>
+                <span>
+                  {job.status === "succeeded"
+                    ? job.credits > 0
+                      ? `${formatNumber(job.credits)} 积分`
+                      : "0 积分"
+                    : job.progress || "—"}
+                </span>
+              </div>
+              {job.status === "succeeded" ? (
+                <p className="text-xs text-muted">
+                  耗时 {formatDuration(job.latency_ms)}
+                </p>
+              ) : null}
+              {job.error ? (
+                <p className="break-all rounded-field bg-danger/10 px-2 py-1 text-xs text-danger">
+                  {job.error}
+                </p>
+              ) : null}
+              <div className="flex items-center justify-between pt-1">
+                {job.file_url ? (
+                  <Button asChild variant="outline" size="sm">
+                    <a href={job.file_url} download>
+                      <Download className="h-3.5 w-3.5" />
+                      下载
+                    </a>
+                  </Button>
+                ) : (
+                  <span />
+                )}
+                {job.status === "queued" || job.status === "running" ? (
+                  <span className="text-xs text-muted">生成完成后可删除</span>
+                ) : (
+                  <IconAction
+                    label="删除该记录"
+                    onClick={() => onDelete(job.id)}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </IconAction>
+                )}
+              </div>
+            </div>
+          </article>
+        );
+      })}
+    </div>
   );
 }
 
