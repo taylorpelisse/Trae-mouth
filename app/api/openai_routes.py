@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -34,6 +35,7 @@ from ..upstream.ide_chat import (
     map_usage,
 )
 from .. import features
+from .. import media_gen
 from ..image_history import ImageHistoryStore
 from . import anthropic_routes, responses_routes
 
@@ -72,6 +74,30 @@ class ChatRequest(BaseModel):
     max_completion_tokens: Optional[int] = None
     trae_max_mode: Optional[bool] = None
     max_mode: Optional[bool] = None
+
+
+class ImageGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: str = "seedream-5"
+    prompt: str = ""
+    size: str = "1024x1024"
+    n: int = 1
+    response_format: str = "url"
+    watermark: bool = False
+    image: Optional[str] = None
+    reference_images: list[str] = Field(default_factory=list)
+
+
+class VideoGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: str = "doubao-seedance-2-0-mini"
+    prompt: str = ""
+    resolution: str = "720p"
+    ratio: str = "adaptive"
+    duration: int = 5
+    watermark: bool = False
+    reference_images: list[str] = Field(default_factory=list)
+    reference_video: Optional[str] = None
 
 
 def _sse(payload: Mapping[str, Any]) -> str:
@@ -1219,6 +1245,7 @@ def create_openai_router(
     model_catalog_for: Callable[..., Optional[dict[str, Any]]],
     account_router: Optional[AccountRouter] = None,
     async_client: Optional[httpx.AsyncClient] = None,
+    media: Any = None,
     version: str = "",
     started_at: int = 0,
 ) -> APIRouter:
@@ -3068,5 +3095,348 @@ def create_openai_router(
         if stored is None:
             return _responses_error(404, f"response {response_id!r} not found")
         return JSONResponse(content=stored)
+
+    # ---------- 公开图片/视频生成接口 ----------
+
+    def _media_service() -> Any:
+        if media is None:
+            raise HTTPException(status_code=503, detail="media service unavailable")
+        return media
+
+    def _require_media_scope(auth: ApiAuth) -> None:
+        if auth.static or auth.allows("chat") or auth.allows("media"):
+            return
+        raise HTTPException(status_code=403, detail="api key scope denied")
+
+    def _save_image_reference(value: str) -> str:
+        parsed = ide_upload.parse_data_url(value)
+        if not parsed:
+            raise HTTPException(
+                status_code=400,
+                detail="reference image must be data:image/...;base64",
+            )
+        _, raw = parsed
+        try:
+            info = _media_service().save_upload("image", raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return str(info["id"])
+
+    def _save_video_reference(value: str) -> str:
+        if not value.startswith("data:"):
+            raise HTTPException(
+                status_code=400,
+                detail="reference video must be data:video/...;base64",
+            )
+        header, _, payload = value[5:].partition(",")
+        if ";base64" not in header:
+            raise HTTPException(
+                status_code=400,
+                detail="reference video must be data:video/...;base64",
+            )
+        mime = header.split(";", 1)[0].strip().lower()
+        if not mime.startswith("video/"):
+            raise HTTPException(
+                status_code=400,
+                detail="reference video must be data:video/...;base64",
+            )
+        try:
+            raw = base64.b64decode(payload, validate=False)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="invalid reference video") from exc
+        try:
+            info = _media_service().save_upload("video", raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return str(info["id"])
+
+    def _public_base(request: Request) -> str:
+        configured = str(getattr(config, "public_base_url", "") or "").strip()
+        if configured:
+            return configured.rstrip("/")
+        return str(request.base_url).rstrip("/")
+
+    def _media_signature(job_id: str, expires: int) -> str:
+        secret = getattr(config, "master_key", b"") or b""
+        if isinstance(secret, str):
+            secret = secret.encode("utf-8")
+        message = f"{job_id}:{expires}".encode("utf-8")
+        return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+    def _media_token(job_id: str, ttl: int = 3600) -> str:
+        expires = int(time.time()) + ttl
+        return f"{expires}.{_media_signature(job_id, expires)}"
+
+    def _media_token_valid(job_id: str, token: str) -> bool:
+        try:
+            expires_raw, signature = token.split(".", 1)
+            expires = int(expires_raw)
+        except (ValueError, AttributeError):
+            return False
+        if expires < int(time.time()):
+            return False
+        return hmac.compare_digest(
+            signature, _media_signature(job_id, expires)
+        )
+
+    def _media_url(request: Request, job_id: str, poster: bool = False) -> str:
+        suffix = "/poster" if poster else ""
+        token = _media_token(job_id)
+        return f"{_public_base(request)}/v1/media/{job_id}{suffix}?token={token}"
+
+    def _job_url(request: Request, job_id: str) -> str:
+        return f"{_public_base(request)}/v1/videos/generations/{job_id}"
+
+    def _owned_job(job_id: str, auth: ApiAuth) -> dict[str, Any]:
+        job = _media_service().store.owned(job_id, auth.key_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="media job not found")
+        return job
+
+    async def _wait_image(job_id: str, timeout: float = 180.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while True:
+            job = _media_service().store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="media job not found")
+            if job["status"] in {"succeeded", "failed"}:
+                return job
+            if time.monotonic() >= deadline:
+                raise HTTPException(status_code=504, detail="image generation timed out")
+            await asyncio.sleep(0.25)
+
+    def _image_data(request: Request, job: dict[str, Any], fmt: str) -> dict[str, Any]:
+        if fmt == "url":
+            return {"url": _media_url(request, job["id"])}
+        if fmt == "b64_json":
+            path = _media_service().media_path(job["id"])
+            if path is None:
+                raise HTTPException(status_code=404, detail="generated image not found")
+            return {
+                "b64_json": base64.b64encode(path.read_bytes()).decode("ascii")
+            }
+        raise HTTPException(
+            status_code=400, detail="response_format must be url or b64_json"
+        )
+
+    def _image_payload(
+        request: Request, job: dict[str, Any], fmt: str
+    ) -> dict[str, Any]:
+        if job["status"] != "succeeded":
+            raise HTTPException(
+                status_code=502, detail=job.get("error") or "image generation failed"
+            )
+        return {
+            "created": int(job.get("created_at") or 0),
+            "data": [_image_data(request, job, fmt)],
+            "model": job.get("model") or media_gen.IMAGE_MODEL,
+        }
+
+    def _video_payload(request: Request, job: dict[str, Any]) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "id": job["id"],
+            "object": "video.generation",
+            "model": job.get("model") or media_gen.VIDEO_MODEL,
+            "status": job["status"],
+            "created": int(job.get("created_at") or 0),
+            "status_url": _job_url(request, job["id"]),
+        }
+        if job["status"] == "succeeded":
+            payload["url"] = _media_url(request, job["id"])
+            path = _media_service().media_path(job["id"], poster=True)
+            if path is not None:
+                payload["poster_url"] = _media_url(request, job["id"], poster=True)
+        elif job["status"] == "failed":
+            payload["error"] = job.get("error") or "video generation failed"
+        return payload
+
+    def _media_type(path: Any) -> str:
+        suffix = getattr(path, "suffix", "").lower()
+        if suffix == ".mp4":
+            return "video/mp4"
+        if suffix == ".png":
+            return "image/png"
+        if suffix == ".webp":
+            return "image/webp"
+        if suffix == ".gif":
+            return "image/gif"
+        return "image/jpeg"
+
+    def _public_media_job(
+        job_id: str, request: Request, token: str
+    ) -> dict[str, Any]:
+        if token and _media_token_valid(job_id, token):
+            job = _media_service().store.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="media job not found")
+            return job
+        auth = authorize(request)
+        _require_media_scope(auth)
+        return _owned_job(job_id, auth)
+
+    @router.post("/v1/images/generations")
+    async def image_generations(
+        body: ImageGenerationRequest, request: Request
+    ) -> Any:
+        auth = authorize(request)
+        _require_media_scope(auth)
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="prompt is required")
+        if len(prompt) > 4000:
+            raise HTTPException(status_code=400, detail="prompt is too long")
+        if int(body.n) != 1:
+            raise HTTPException(status_code=400, detail="n must be 1")
+        response_format = (body.response_format or "url").strip().lower()
+        if response_format not in {"url", "b64_json"}:
+            raise HTTPException(
+                status_code=400, detail="response_format must be url or b64_json"
+            )
+        size = (body.size or media_gen.IMAGE_STANDARD_SIZE).strip()
+        if size not in media_gen.IMAGE_SIZES:
+            raise HTTPException(status_code=400, detail="unsupported size")
+        references = ([body.image] if body.image else []) + list(
+            body.reference_images
+        )
+        if len(references) > media_gen.MAX_IMAGE_REFS:
+            raise HTTPException(status_code=400, detail="too many reference images")
+        if size == media_gen.IMAGE_STANDARD_SIZE and (
+            body.watermark or references
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="watermark and reference images require a high-resolution size",
+            )
+        idempotency_key = request.headers.get("idempotency-key", "").strip()
+        if idempotency_key:
+            existing = _media_service().store.find_idempotent(
+                "image", idempotency_key, auth.key_id
+            )
+            if existing is not None:
+                return _image_payload(
+                    request, await _wait_image(existing["id"]), response_format
+                )
+        reference_ids = [_save_image_reference(item) for item in references]
+        try:
+            job = _media_service().start_image(
+                prompt,
+                size,
+                watermark=body.watermark,
+                reference_ids=reference_ids,
+                api_key_id=auth.key_id,
+                idempotency_key=idempotency_key,
+            )
+        except RuntimeError as exc:
+            code = 503 if "没有可用账号" in str(exc) else 400
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        api_keys.record_usage(auth.key_id)
+        job = await _wait_image(job["id"])
+        return _image_payload(request, job, response_format)
+
+    @router.post("/v1/videos/generations", status_code=202)
+    async def video_generations(
+        body: VideoGenerationRequest, request: Request
+    ) -> Any:
+        auth = authorize(request)
+        _require_media_scope(auth)
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="prompt is required")
+        if len(prompt) > 4000:
+            raise HTTPException(status_code=400, detail="prompt is too long")
+        resolution = body.resolution.strip()
+        ratio = body.ratio.strip()
+        if resolution not in media_gen.VIDEO_RESOLUTIONS:
+            raise HTTPException(status_code=400, detail="unsupported resolution")
+        if ratio not in media_gen.VIDEO_RATIOS:
+            raise HTTPException(status_code=400, detail="unsupported ratio")
+        if int(body.duration) not in media_gen.VIDEO_DURATIONS:
+            raise HTTPException(status_code=400, detail="unsupported duration")
+        if len(body.reference_images) > media_gen.MAX_VIDEO_REFS:
+            raise HTTPException(status_code=400, detail="too many reference images")
+        idempotency_key = request.headers.get("idempotency-key", "").strip()
+        if idempotency_key:
+            existing = _media_service().store.find_idempotent(
+                "video", idempotency_key, auth.key_id
+            )
+            if existing is not None:
+                return _video_payload(request, existing)
+        image_ids = [
+            _save_image_reference(item) for item in body.reference_images
+        ]
+        video_id = (
+            _save_video_reference(body.reference_video)
+            if body.reference_video
+            else ""
+        )
+        try:
+            job = _media_service().start_video(
+                prompt,
+                resolution,
+                ratio,
+                int(body.duration),
+                watermark=body.watermark,
+                image_ids=image_ids,
+                video_id=video_id,
+                api_key_id=auth.key_id,
+                idempotency_key=idempotency_key,
+            )
+        except RuntimeError as exc:
+            code = 503 if "没有可用账号" in str(exc) else 400
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        api_keys.record_usage(auth.key_id)
+        return _video_payload(request, job)
+
+    @router.get("/v1/videos/generations/{job_id}")
+    async def video_generation_status(job_id: str, request: Request) -> Any:
+        auth = authorize(request)
+        _require_media_scope(auth)
+        return _video_payload(request, _owned_job(job_id, auth))
+
+    @router.post("/v1/videos/generations/{job_id}/cancel")
+    async def video_generation_cancel(job_id: str, request: Request) -> Any:
+        auth = authorize(request)
+        _require_media_scope(auth)
+        _owned_job(job_id, auth)
+        job = _media_service().cancel(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="media job not found")
+        return _video_payload(request, job)
+
+    @router.post("/v1/videos/generations/{job_id}/retry", status_code=202)
+    async def video_generation_retry(job_id: str, request: Request) -> Any:
+        auth = authorize(request)
+        _require_media_scope(auth)
+        _owned_job(job_id, auth)
+        try:
+            created = _media_service().retry(job_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        api_keys.record_usage(auth.key_id)
+        return _video_payload(request, created)
+
+    @router.get("/v1/media/{job_id}")
+    def public_media(job_id: str, request: Request, token: str = "") -> Any:
+        job = _public_media_job(job_id, request, token)
+        path = _media_service().media_path(job["id"])
+        if path is None:
+            raise HTTPException(status_code=404, detail="generated media not found")
+        return FileResponse(
+            path,
+            media_type=_media_type(path),
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
+    @router.get("/v1/media/{job_id}/poster")
+    def public_media_poster(job_id: str, request: Request, token: str = "") -> Any:
+        job = _public_media_job(job_id, request, token)
+        path = _media_service().media_path(job["id"], poster=True)
+        if path is None:
+            raise HTTPException(status_code=404, detail="poster not found")
+        return FileResponse(
+            path,
+            media_type=_media_type(path),
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
 
     return router

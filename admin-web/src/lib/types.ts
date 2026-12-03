@@ -378,7 +378,7 @@ export type MediaJob = {
   kind: "image" | "video";
   prompt: string;
   params: Record<string, string | number | boolean>;
-  status: "queued" | "running" | "succeeded" | "failed";
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   progress: string;
   error: string;
   model: string;

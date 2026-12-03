@@ -143,6 +143,7 @@ def test_video_generation_api_records_observed_credit(config) -> None:
             watermark=False,
             image_refs=None,
             video_ref=None,
+            api_key_id="",
         ):
             folder = media.root / "videos"
             folder.mkdir(parents=True, exist_ok=True)
@@ -461,6 +462,169 @@ def test_video_reference_watermark_request(config, monkeypatch) -> None:
         assert not list(media.uploads.glob(video["id"] + "*"))
 
 
+def test_public_image_generation_and_media_ownership(config) -> None:
+    balances = [100.0, 90.0]
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"total_balance": balances.pop(0)}},
+            )
+        if path == "/api/ide/v1/tool_text_to_image":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={"message": "success", "uri": "tos-cn-test/public/image"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            return httpx.Response(
+                200,
+                json={
+                    "url_map": {
+                        "tos-cn-test/public/image": "https://cdn.example/public.jpg"
+                    }
+                },
+            )
+        if request.url.host == "cdn.example":
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        _add_account(app)
+        key1, token1 = app.state.api_keys.create(name="media-1")
+        _, token2 = app.state.api_keys.create(name="media-2")
+        headers1 = {
+            "Authorization": f"Bearer {token1}",
+            "Idempotency-Key": "public-image-1",
+        }
+        headers2 = {"Authorization": f"Bearer {token2}"}
+
+        response = client.post(
+            "/v1/images/generations",
+            json={"prompt": "a cat", "size": "2048x2048", "watermark": True},
+            headers=headers1,
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert bodies == [
+            {
+                "prompt": "a cat",
+                "image_size": "2048x2048",
+                "watermark": True,
+            }
+        ]
+        media_url = payload["data"][0]["url"]
+        job_id = media_url.split("?", 1)[0].rsplit("/", 1)[-1]
+        assert app.state.media.store.get(job_id)["api_key_id"] == key1.id
+        assert len(bodies) == 1
+
+        repeated = client.post(
+            "/v1/images/generations",
+            json={"prompt": "a cat", "size": "2048x2048", "watermark": True},
+            headers=headers1,
+        )
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["data"][0]["url"].split("?", 1)[0].endswith(
+            f"/v1/media/{job_id}"
+        )
+        assert len(bodies) == 1
+
+        media_path = media_url.replace("http://testserver", "")
+        media = client.get(media_path)
+        assert media.status_code == 200
+        assert media.content == _jpeg()
+        assert client.get(f"/v1/media/{job_id}", headers=headers2).status_code == 404
+
+
+def test_public_video_generation_status(config) -> None:
+    balances = [100.0, 28.37]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"total_balance": balances.pop(0)}},
+            )
+        if path == "/api/ide/v1/tool_text_to_video_stream":
+            return httpx.Response(
+                200,
+                text=(
+                    'event: result\n'
+                    'data: {"uri":"tos-video","last_frame_url":"tos-frame"}\n\n'
+                    'event: done\n'
+                    'data: {"finish_reason":"stop"}\n\n'
+                ),
+                headers={"content-type": "text/event-stream"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            return httpx.Response(
+                200,
+                json={
+                    "url_map": {
+                        "tos-video": "https://cdn.example/video.mp4",
+                        "tos-frame": "https://cdn.example/frame.jpg",
+                    }
+                },
+            )
+        if request.url.host == "cdn.example":
+            if request.url.path.endswith(".mp4"):
+                return httpx.Response(
+                    200, content=_mp4(), headers={"content-type": "video/mp4"}
+                )
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        _add_account(app)
+        _, token = app.state.api_keys.create(name="media-video")
+        headers = {"Authorization": f"Bearer {token}"}
+
+        created = client.post(
+            "/v1/videos/generations",
+            json={
+                "prompt": "a cat walking",
+                "resolution": "480p",
+                "ratio": "adaptive",
+                "duration": 5,
+            },
+            headers=headers,
+        )
+        assert created.status_code == 202, created.text
+        job_id = created.json()["id"]
+        assert created.json()["status"] in {"queued", "running", "succeeded"}
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            status = client.get(
+                f"/v1/videos/generations/{job_id}", headers=headers
+            )
+            assert status.status_code == 200, status.text
+            if status.json()["status"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+        payload = status.json()
+        assert payload["status"] == "succeeded", payload
+        assert f"/v1/media/{job_id}?token=" in payload["url"]
+        assert "poster_url" in payload
+
+        media_path = payload["url"].replace("http://testserver", "")
+        media = client.get(media_path)
+        assert media.status_code == 200
+        assert media.headers["content-type"].startswith("video/")
+
+
 def test_standard_image_rejects_watermark_and_references(config) -> None:
     app = create_app(config, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
     client = TestClient(app)
@@ -484,6 +648,89 @@ def test_standard_image_rejects_watermark_and_references(config) -> None:
 def test_mp4_duration_parser() -> None:
     assert _mp4_duration_ms(_mp4(5088)) == 5088
     assert _mp4_duration_ms(_mp4()) == 0
+
+
+def test_admin_cancel_and_retry_media(config) -> None:
+    app = create_app(config, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        job = app.state.media.store.create(
+            kind="image",
+            prompt="a cat",
+            params={"size": "1024x1024"},
+            account_id="",
+        )
+        cancelled = client.post(
+            f"/admin/api/features/image-generation/{job['id']}/cancel",
+            headers=headers,
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["job"]["status"] == "cancelled"
+
+        retried = client.post(
+            f"/admin/api/features/image-generation/{job['id']}/retry",
+            headers=headers,
+        )
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["job"]["id"] != job["id"]
+
+
+def test_media_cleanup_expired(config) -> None:
+    app = create_app(config, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    client = TestClient(app)
+    with client:
+        job = app.state.media.store.create(
+            kind="image",
+            prompt="old image",
+            params={"size": "1024x1024"},
+            account_id="",
+        )
+        with app.state.db.tx() as conn:
+            conn.execute(
+                "UPDATE media_jobs SET created_at = ?, status = 'failed' WHERE id = ?",
+                (now_ts() - 3 * 86400, job["id"]),
+            )
+        assert app.state.media.cleanup_expired(1) == 1
+        assert app.state.media.store.get(job["id"]) is None
+
+
+def test_media_history_pagination_search_and_stats(config) -> None:
+    app = create_app(config, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        store = app.state.media.store
+        for prompt in ("a cat", "a dog", "a cat on a sofa"):
+            store.create(
+                kind="image",
+                prompt=prompt,
+                params={"size": "1024x1024"},
+                account_id="",
+            )
+
+        page1 = client.get(
+            "/admin/api/features/image-generation?page=1&page_size=2",
+            headers=headers,
+        ).json()
+        assert page1["total"] == 3
+        assert page1["count"] == 2
+        page2 = client.get(
+            "/admin/api/features/image-generation?page=2&page_size=2",
+            headers=headers,
+        ).json()
+        assert page2["total"] == 3
+        assert page2["count"] == 1
+        searched = client.get(
+            "/admin/api/features/image-generation?q=cat",
+            headers=headers,
+        ).json()
+        assert searched["total"] == 2
+
+        stats = client.get("/admin/api/features/media/stats", headers=headers).json()
+        assert stats["image"]["count"] == 3
+        assert stats["video"]["count"] == 0
 
 
 def test_video_duration_and_resolution_options() -> None:

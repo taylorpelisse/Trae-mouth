@@ -267,6 +267,30 @@ base_url = "http://127.0.0.1:18792/v1"
 wire_api = "responses"
 ```
 
+### 图片与视频生成
+
+图片同步生成：
+
+```bash
+curl http://127.0.0.1:18792/v1/images/generations \
+  -H "Authorization: Bearer <你的 Key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"seedream-5","prompt":"一只橘猫，扁平插画","size":"2048x2048"}'
+```
+
+视频异步生成：
+
+```bash
+curl http://127.0.0.1:18792/v1/videos/generations \
+  -H "Authorization: Bearer <你的 Key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"doubao-seedance-2-0-mini","prompt":"小猫在草地上散步","resolution":"480p","duration":5}'
+```
+
+创建后返回 `id` 和 `status_url`，轮询状态接口；成功结果里带 `url` 和 `poster_url`。图片支持 `watermark`、`reference_images`，视频支持 `reference_images`、`reference_video`；参考素材用 `data:image/...;base64` 或 `data:video/mp4;base64` 传入。结果 URL 带 1 小时签名，过期后重新查询任务即可。
+
+创建请求可带 `Idempotency-Key` 避免重试时重复生成。视频任务可用 `POST /v1/videos/generations/{id}/cancel` 取消，失败或取消后可用 `POST /v1/videos/generations/{id}/retry` 重试；带参考素材的任务需要重新提交。生成结果默认永久保留，设置 `TRAE_MOUTH_MEDIA_RETENTION_DAYS`（天）后由后台定期清理。
+
 ---
 
 ## 配置
@@ -304,9 +328,10 @@ wire_api = "responses"
 ```bash
 python tools/backup.py --root . --data ./data --out ./backups --keep 7
 python tools/backup.py --root . --with-code   # 连同源码与前端构建
+python tools/backup.py --root . --without-media  # 只备份数据和密钥
 ```
 
-SQLite 在线备份导出一致快照，连同 `master.key`、管理员密码文件与 `.env` 打成 zip，带 `manifest.sha256` 校验。恢复：停止服务，解压覆盖 `data/` 与 `.env`，重新启动。
+SQLite 在线备份导出一致快照，连同 `master.key`、管理员密码文件、`.env` 和 `data/media` 生成结果打成 zip，带 `manifest.sha256` 校验。恢复：停止服务，解压覆盖 `data/` 与 `.env`，重新启动。
 
 </details>
 

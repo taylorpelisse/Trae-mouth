@@ -11,6 +11,7 @@ POSIX 上输出目录设为 0700、压缩包设为 0600。
     python tools/backup.py --data ./data --out ./backups --keep 7
     python tools/backup.py --root /path/to/trae-mouth
     python tools/backup.py --with-code          # 连源码与前端构建一起备份
+    python tools/backup.py --without-media      # 不打包生成结果
 
 退出码：0 成功；1 参数或读写错误；2 data 目录里没有数据库。
 """
@@ -92,6 +93,19 @@ def collect_code(root: Path) -> list[tuple[Path, str]]:
     return items
 
 
+def collect_media(data: Path) -> list[tuple[Path, str]]:
+    """把 data/media 下的图片、视频和封面一起打包。"""
+
+    root = data / "media"
+    if not root.is_dir():
+        return []
+    return [
+        (current, f"media/{current.relative_to(root).as_posix()}")
+        for current in sorted(root.rglob("*"))
+        if current.is_file()
+    ]
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -156,6 +170,11 @@ def main() -> int:
         action="store_true",
         help="同时备份源码与前端构建（容器内程序本体）",
     )
+    parser.add_argument(
+        "--without-media",
+        action="store_true",
+        help="不打包 data/media 下的生成结果",
+    )
     args = parser.parse_args()
 
     root = Path(args.root).expanduser().resolve()
@@ -175,6 +194,8 @@ def main() -> int:
     try:
         snapshot_db(source, temp_db)
         extras = collect_extras(root, data)
+        if not args.without_media:
+            extras += collect_media(data)
         if args.with_code:
             extras += collect_code(root)
         write_archive(archive, temp_db, extras)

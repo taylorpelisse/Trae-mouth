@@ -180,6 +180,8 @@ class Config:
     model_health_time: str = "09:00"
     # 历史图片引用有效期；超过后视为新会话，避免旧图被新对话继承
     image_history_ttl: int = 12 * 3600
+    # 生成结果保留天数；0 表示永久保留，除非手动删除
+    media_retention_days: int = 0
 
     trae_auth_host: str = "https://api.trae.cn"
     trae_client_id: str = "ono9krqynydwx5"
@@ -307,6 +309,9 @@ class Config:
             cookie_secure=_env_tristate("TRAE_MOUTH_COOKIE_SECURE", "auto"),
             image_history_ttl=_env_int(
                 "TRAE_MOUTH_IMAGE_HISTORY_TTL", 12 * 3600
+            ),
+            media_retention_days=max(
+                0, _env_int("TRAE_MOUTH_MEDIA_RETENTION_DAYS", 0)
             ),
             allow_local_import=_env_bool("TRAE_MOUTH_ALLOW_LOCAL_IMPORT", True),
             trust_proxy=_env_bool("TRAE_MOUTH_TRUST_PROXY", False),

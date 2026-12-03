@@ -76,7 +76,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -553,6 +553,17 @@ async def _maintenance_loop(service: Any) -> None:
             logger.exception("account maintenance failed")
 
 
+async def _media_cleanup_loop(media: Any, config: Config) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(
+                media.cleanup_expired, config.media_retention_days
+            )
+        except Exception:
+            logger.exception("media cleanup failed")
+        await asyncio.sleep(6 * 3600)
+
+
 def create_app(
     config: Optional[Config] = None,
     *,
@@ -655,6 +666,9 @@ def create_app(
         update_task = asyncio.create_task(_scheduled_update_check())
         auto_checkin_task = asyncio.create_task(_auto_checkin_loop(checkin))
         maintenance_task = asyncio.create_task(_maintenance_loop(maintenance))
+        media_cleanup_task = asyncio.create_task(
+            _media_cleanup_loop(media, config)
+        )
         try:
             yield
         finally:
@@ -671,6 +685,11 @@ def create_app(
             maintenance_task.cancel()
             try:
                 await maintenance_task
+            except asyncio.CancelledError:
+                pass
+            media_cleanup_task.cancel()
+            try:
+                await media_cleanup_task
             except asyncio.CancelledError:
                 pass
             refresher.stop()
@@ -1886,6 +1905,7 @@ exit /b %RC%
             model_catalog_for=_model_catalog_for,
             account_router=account_router,
             async_client=http_client,
+            media=media,
             version=VERSION,
             started_at=app.state.started_at,
         )

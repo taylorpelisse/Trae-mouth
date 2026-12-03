@@ -41,6 +41,7 @@ STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
 STATUS_SUCCEEDED = "succeeded"
 STATUS_FAILED = "failed"
+STATUS_CANCELLED = "cancelled"
 
 BILL_BILL = "bill"
 BILL_OBSERVED = "observed"
@@ -206,13 +207,23 @@ class MediaStore:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    def create(self, *, kind: str, prompt: str, params: dict[str, Any], account_id: str) -> dict[str, Any]:
+    def create(
+        self,
+        *,
+        kind: str,
+        prompt: str,
+        params: dict[str, Any],
+        account_id: str,
+        api_key_id: str = "",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
         job_id = uuid.uuid4().hex
         now = now_ts()
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO media_jobs(id, kind, prompt, params, status, "
-                "account_id, created_at) VALUES(?,?,?,?,?,?,?)",
+                "account_id, api_key_id, idempotency_key, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     job_id,
                     kind,
@@ -220,6 +231,8 @@ class MediaStore:
                     json.dumps(params, ensure_ascii=False),
                     STATUS_QUEUED,
                     account_id,
+                    api_key_id,
+                    idempotency_key,
                     now,
                 ),
             )
@@ -232,14 +245,95 @@ class MediaStore:
             ).fetchone()
         return self._row(row) if row else None
 
-    def list(self, kind: str, limit: int = 200) -> list[dict[str, Any]]:
+    def owned(self, job_id: str, api_key_id: str) -> Optional[dict[str, Any]]:
+        job = self.get(job_id)
+        if job is None:
+            return None
+        if str(job.get("api_key_id") or "") != str(api_key_id or ""):
+            return None
+        return job
+
+    def find_idempotent(
+        self, kind: str, idempotency_key: str, api_key_id: str
+    ) -> Optional[dict[str, Any]]:
+        if not idempotency_key:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM media_jobs WHERE kind = ? AND idempotency_key = ? "
+                "AND api_key_id = ? ORDER BY created_at DESC LIMIT 1",
+                (kind, idempotency_key, api_key_id),
+            ).fetchone()
+        return self._row(row) if row else None
+
+    def list(
+        self,
+        kind: str,
+        limit: int = 200,
+        offset: int = 0,
+        query: str = "",
+        status: str = "",
+    ) -> list[dict[str, Any]]:
+        where = ["kind = ?"]
+        params: list[Any] = [kind]
+        if query.strip():
+            where.append("prompt LIKE ?")
+            params.append(f"%{query.strip()}%")
+        if status.strip():
+            where.append("status = ?")
+            params.append(status.strip())
+        params.extend([max(1, min(500, int(limit))), max(0, int(offset))])
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM media_jobs WHERE kind = ? "
-                "ORDER BY created_at DESC LIMIT ?",
-                (kind, max(1, min(500, int(limit)))),
+                "SELECT * FROM media_jobs WHERE " + " AND ".join(where) + " "
+                "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                params,
             ).fetchall()
         return [self._row(row) for row in rows]
+
+    def count(self, kind: str, query: str = "", status: str = "") -> int:
+        where = ["kind = ?"]
+        params: list[Any] = [kind]
+        if query.strip():
+            where.append("prompt LIKE ?")
+            params.append(f"%{query.strip()}%")
+        if status.strip():
+            where.append("status = ?")
+            params.append(status.strip())
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM media_jobs WHERE "
+                + " AND ".join(where),
+                params,
+            ).fetchone()
+        return int(row["n"] or 0) if row else 0
+
+    def stats(self) -> dict[str, dict[str, int]]:
+        result: dict[str, dict[str, int]] = {}
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT kind, status, file_path, poster_path FROM media_jobs"
+            ).fetchall()
+        for row in rows:
+            kind = str(row["kind"] or "")
+            item = result.setdefault(
+                kind,
+                {"count": 0, "succeeded": 0, "failed": 0, "bytes": 0},
+            )
+            item["count"] += 1
+            if row["status"] == STATUS_SUCCEEDED:
+                item["succeeded"] += 1
+            elif row["status"] == STATUS_FAILED:
+                item["failed"] += 1
+            for key in ("file_path", "poster_path"):
+                raw = str(row[key] or "")
+                if not raw:
+                    continue
+                try:
+                    item["bytes"] += Path(raw).stat().st_size
+                except OSError:
+                    pass
+        return result
 
     def update(self, job_id: str, **fields: Any) -> None:
         clean = {key: value for key, value in fields.items() if key in self.FIELDS}
@@ -321,6 +415,7 @@ class MediaService:
             logger.debug("failed to mark stale media jobs", exc_info=True)
         self._busy: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
+        self._job_tasks: dict[str, asyncio.Task] = {}
 
     # ---------- 参考文件 ----------
 
@@ -384,6 +479,8 @@ class MediaService:
         *,
         watermark: bool = False,
         reference_ids: Optional[list[str]] = None,
+        api_key_id: str = "",
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         refs = self._resolve_uploads(reference_ids or [], "image")
         try:
@@ -402,9 +499,14 @@ class MediaService:
                     "ref_count": len(refs),
                 },
                 account_id=account.id,
+                api_key_id=api_key_id,
+                idempotency_key=idempotency_key,
             )
             self._spawn(
-                self._run_image(job["id"], account, prompt, size, watermark, refs)
+                job["id"],
+                self._run_image(
+                    job["id"], account, prompt, size, watermark, refs, api_key_id
+                ),
             )
             return job
         except BaseException:
@@ -422,6 +524,8 @@ class MediaService:
         watermark: bool = False,
         image_ids: Optional[list[str]] = None,
         video_id: str = "",
+        api_key_id: str = "",
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         images = self._resolve_uploads(image_ids or [], "image")
         videos = self._resolve_uploads([video_id] if video_id else [], "video")
@@ -445,8 +549,11 @@ class MediaService:
                     "video_ref": bool(video_ref),
                 },
                 account_id=account.id,
+                api_key_id=api_key_id,
+                idempotency_key=idempotency_key,
             )
             self._spawn(
+                job["id"],
                 self._run_video(
                     job["id"],
                     account,
@@ -457,13 +564,74 @@ class MediaService:
                     watermark,
                     images,
                     video_ref,
-                )
+                    api_key_id,
+                ),
             )
             return job
         except BaseException:
             self._busy.discard(account.id)
             self._drop_uploads(images + videos)
             raise
+
+    def cancel(self, job_id: str) -> Optional[dict[str, Any]]:
+        job = self.store.get(job_id)
+        if job is None:
+            return None
+        if job["status"] not in {STATUS_QUEUED, STATUS_RUNNING}:
+            return job
+        task = self._job_tasks.get(job_id)
+        if task is not None and task.done():
+            return self.store.get(job_id)
+        self.store.update(
+            job_id,
+            status=STATUS_CANCELLED,
+            error="已取消",
+            billing_type=BILL_UNKNOWN,
+            finished_at=now_ts(),
+            progress="",
+        )
+        if task is not None:
+            task.cancel()
+        self._busy.discard(str(job.get("account_id") or ""))
+        endpoint = IMAGE_ENDPOINT if job["kind"] == "image" else VIDEO_ENDPOINT
+        model = IMAGE_MODEL if job["kind"] == "image" else VIDEO_MODEL
+        self.api_keys.add_event(
+            request_id=job_id,
+            api_key_id=str(job.get("api_key_id") or ""),
+            account_id=str(job.get("account_id") or ""),
+            model=model,
+            endpoint=endpoint,
+            status=499,
+            error="cancelled",
+            billing_ok=False,
+            billing_type=BILL_UNKNOWN,
+        )
+        return self.store.get(job_id)
+
+    def retry(self, job_id: str) -> dict[str, Any]:
+        job = self.store.get(job_id)
+        if job is None:
+            raise RuntimeError("任务不存在")
+        if job["status"] not in {STATUS_FAILED, STATUS_CANCELLED}:
+            raise RuntimeError("只有失败或已取消的任务可以重试")
+        params = job.get("params") or {}
+        if int(params.get("ref_count") or 0) or params.get("video_ref"):
+            raise RuntimeError("带参考素材的任务不能一键重试")
+        if job["kind"] == "image":
+            return self.start_image(
+                job["prompt"],
+                str(params.get("size") or IMAGE_STANDARD_SIZE),
+                watermark=bool(params.get("watermark")),
+                api_key_id=str(job.get("api_key_id") or ""),
+            )
+        return self.start_video(
+            job["prompt"],
+            str(params.get("resolution") or "720p"),
+            str(params.get("ratio") or "adaptive"),
+            int(params.get("duration") or 5),
+            watermark=bool(params.get("watermark")),
+            api_key_id=str(job.get("api_key_id") or ""),
+        )
 
     def public(self, job: dict[str, Any]) -> dict[str, Any]:
         item = dict(job)
@@ -478,6 +646,7 @@ class MediaService:
         item.pop("file_path", None)
         item.pop("poster_path", None)
         item.pop("upstream_uri", None)
+        item.pop("api_key_id", None)
         started = int(job.get("created_at") or 0)
         finished = int(job.get("finished_at") or 0)
         item["latency_ms"] = (
@@ -513,6 +682,29 @@ class MediaService:
                 logger.warning("failed to remove media file %s", raw)
         return True
 
+    def cleanup_expired(self, days: int) -> int:
+        if days <= 0:
+            return 0
+        cutoff = now_ts() - days * 86400
+        with self.store.db.read() as conn:
+            rows = conn.execute(
+                "SELECT id FROM media_jobs WHERE created_at < ? "
+                "AND status IN (?, ?, ?)",
+                (
+                    cutoff,
+                    STATUS_SUCCEEDED,
+                    STATUS_FAILED,
+                    STATUS_CANCELLED,
+                ),
+            ).fetchall()
+        removed = 0
+        for row in rows:
+            if self.delete(str(row["id"])):
+                removed += 1
+        if removed:
+            logger.info("cleaned %d expired media jobs", removed)
+        return removed
+
     # ---------- 账号与请求 ----------
 
     def _pick_account(self) -> Any:
@@ -528,10 +720,17 @@ class MediaService:
         records.sort(key=lambda item: item.last_used_at or 0)
         return records[0]
 
-    def _spawn(self, coro: Any) -> None:
+    def _spawn(self, job_id: str, coro: Any) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._job_tasks[job_id] = task
+
+        def done(_: asyncio.Task) -> None:
+            self._tasks.discard(task)
+            if self._job_tasks.get(job_id) is task:
+                self._job_tasks.pop(job_id, None)
+
+        task.add_done_callback(done)
 
     def _headers(self, account: Any, accept: str) -> tuple[dict[str, str], Any, str]:
         secrets = self.accounts.get_secrets(account.id)
@@ -571,6 +770,7 @@ class MediaService:
         size: str,
         watermark: bool,
         refs: list[Path],
+        api_key_id: str,
     ) -> None:
         started = time.time()
         self.store.update(job_id, status=STATUS_RUNNING, model=IMAGE_MODEL)
@@ -755,6 +955,7 @@ class MediaService:
             )
             self.api_keys.add_event(
                 request_id=job_id,
+                api_key_id=api_key_id,
                 account_id=account.id,
                 model=IMAGE_MODEL,
                 endpoint=IMAGE_ENDPOINT,
@@ -782,6 +983,7 @@ class MediaService:
         watermark: bool,
         image_refs: list[Path],
         video_ref: Optional[Path],
+        api_key_id: str,
     ) -> None:
         started = time.time()
         self.store.update(job_id, status=STATUS_RUNNING, model=VIDEO_MODEL)
@@ -978,6 +1180,7 @@ class MediaService:
             )
             self.api_keys.add_event(
                 request_id=job_id,
+                api_key_id=api_key_id,
                 account_id=account.id,
                 model=VIDEO_MODEL,
                 endpoint=VIDEO_ENDPOINT,

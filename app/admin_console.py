@@ -1247,12 +1247,44 @@ def create_admin_console_router(
         admin.audit(user_id, "feature_media_upload", f"{kind} {info['id']}")
         return {"ok": True, **info}
 
+    @router.get("/features/media/stats")
+    def media_stats(_: str = Depends(current_admin)) -> dict[str, Any]:
+        stats = media.store.stats()
+        return {
+            "ok": True,
+            "image": stats.get(
+                "image", {"count": 0, "succeeded": 0, "failed": 0, "bytes": 0}
+            ),
+            "video": stats.get(
+                "video", {"count": 0, "succeeded": 0, "failed": 0, "bytes": 0}
+            ),
+        }
+
     @router.get("/features/image-generation")
     def image_generation_history(
+        page: int = 1,
+        page_size: int = 24,
+        q: str = "",
+        status: str = "",
         _: str = Depends(current_admin),
     ) -> dict[str, Any]:
-        items = [media.public(item) for item in media.store.list("image")]
-        return {"ok": True, "items": items, "count": len(items)}
+        size = max(1, min(100, page_size))
+        current = max(1, page)
+        items = [
+            media.public(item)
+            for item in media.store.list(
+                "image", limit=size, offset=(current - 1) * size, query=q, status=status
+            )
+        ]
+        total = media.store.count("image", query=q, status=status)
+        return {
+            "ok": True,
+            "items": items,
+            "count": len(items),
+            "total": total,
+            "page": current,
+            "page_size": size,
+        }
 
     @router.post("/features/image-generation")
     async def image_generation_start(
@@ -1286,10 +1318,29 @@ def create_admin_console_router(
 
     @router.get("/features/video-generation")
     def video_generation_history(
+        page: int = 1,
+        page_size: int = 24,
+        q: str = "",
+        status: str = "",
         _: str = Depends(current_admin),
     ) -> dict[str, Any]:
-        items = [media.public(item) for item in media.store.list("video")]
-        return {"ok": True, "items": items, "count": len(items)}
+        size = max(1, min(100, page_size))
+        current = max(1, page)
+        items = [
+            media.public(item)
+            for item in media.store.list(
+                "video", limit=size, offset=(current - 1) * size, query=q, status=status
+            )
+        ]
+        total = media.store.count("video", query=q, status=status)
+        return {
+            "ok": True,
+            "items": items,
+            "count": len(items),
+            "total": total,
+            "page": current,
+            "page_size": size,
+        }
 
     @router.post("/features/video-generation")
     async def video_generation_start(
@@ -1361,6 +1412,49 @@ def create_admin_console_router(
         media.delete(job_id)
         admin.audit(user_id, f"feature_{kind}_delete", job_id)
         return {"ok": True}
+
+    def _cancel_media(kind: str, job_id: str, user_id: str) -> dict[str, Any]:
+        job = media.store.get(job_id)
+        if not job or job.get("kind") != kind:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        job = media.cancel(job_id)
+        admin.audit(user_id, f"feature_{kind}_cancel", job_id)
+        return {"ok": True, "job": media.public(job) if job else None}
+
+    def _retry_media(kind: str, job_id: str, user_id: str) -> dict[str, Any]:
+        job = media.store.get(job_id)
+        if not job or job.get("kind") != kind:
+            raise HTTPException(status_code=404, detail="记录不存在")
+        try:
+            created = media.retry(job_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, f"feature_{kind}_retry", created["id"])
+        return {"ok": True, "job": media.public(created)}
+
+    @router.post("/features/image-generation/{job_id}/cancel")
+    async def image_generation_cancel(
+        job_id: str, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return _cancel_media("image", job_id, user_id)
+
+    @router.post("/features/video-generation/{job_id}/cancel")
+    async def video_generation_cancel(
+        job_id: str, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return _cancel_media("video", job_id, user_id)
+
+    @router.post("/features/image-generation/{job_id}/retry")
+    async def image_generation_retry(
+        job_id: str, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return _retry_media("image", job_id, user_id)
+
+    @router.post("/features/video-generation/{job_id}/retry")
+    async def video_generation_retry(
+        job_id: str, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return _retry_media("video", job_id, user_id)
 
     @router.delete("/features/image-generation/{job_id}")
     def image_generation_delete(

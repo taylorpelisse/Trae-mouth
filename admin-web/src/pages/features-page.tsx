@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Plus,
+  RefreshCw,
   Save,
   Trash2,
   Users,
@@ -338,6 +339,7 @@ function billingVariant(
 function jobStatusLabel(status: MediaJob["status"]): string {
   if (status === "succeeded") return "已完成";
   if (status === "failed") return "失败";
+  if (status === "cancelled") return "已取消";
   if (status === "running") return "生成中";
   return "排队中";
 }
@@ -346,7 +348,7 @@ function jobStatusVariant(
   status: MediaJob["status"],
 ): "success" | "danger" | "warning" {
   if (status === "succeeded") return "success";
-  if (status === "failed") return "danger";
+  if (status === "failed" || status === "cancelled") return "danger";
   return "warning";
 }
 
@@ -392,19 +394,50 @@ function FileChips({
   );
 }
 
+function formatBytes(value: number): string {
+  if (!value) return "0 B";
+  if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
+  if (value < 1024 * 1024 * 1024) {
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function ImageGenerationPanel() {
   const queryClient = useQueryClient();
   const [prompt, setPrompt] = useState("");
   const [size, setSize] = useState("1024x1024");
   const [watermark, setWatermark] = useState(false);
   const [refs, setRefs] = useState<File[]>([]);
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
   const refInput = useRef<HTMLInputElement>(null);
 
   const historyQuery = useQuery({
-    queryKey: ["admin", "feature", "image-generation"],
+    queryKey: ["admin", "feature", "image-generation", page, search],
     queryFn: () =>
-      apiGet<{ ok: boolean; items: MediaJob[] }>("/features/image-generation"),
+      apiGet<{
+        ok: boolean;
+        items: MediaJob[];
+        total: number;
+        page: number;
+        page_size: number;
+      }>(
+        `/features/image-generation?page=${page}&page_size=12&q=${encodeURIComponent(
+          search,
+        )}`,
+      ),
     refetchInterval: 2500,
+  });
+  const statsQuery = useQuery({
+    queryKey: ["admin", "feature", "media-stats"],
+    queryFn: () =>
+      apiGet<{
+        ok: boolean;
+        image: { count: number; bytes: number };
+        video: { count: number; bytes: number };
+      }>("/features/media/stats"),
+    refetchInterval: 30000,
   });
   const items = historyQuery.data?.items ?? [];
   const running = items.some(
@@ -445,6 +478,28 @@ function ImageGenerationPanel() {
     },
     onError: (error: Error) => toast.error(error.message),
   });
+  const cancelMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiPost(`/features/image-generation/${id}/cancel`),
+    onSuccess: () => {
+      toast.success("已取消");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "image-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const retryMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiPost(`/features/image-generation/${id}/retry`),
+    onSuccess: () => {
+      toast.success("已重新提交");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "image-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
 
   return (
     <section className="overflow-hidden rounded-card border border-border bg-card">
@@ -460,6 +515,12 @@ function ImageGenerationPanel() {
         <p className="mt-1 text-xs text-muted">
           1024×1024 走标准接口，实测未扣积分；2K/4K 走高清接口，支持参考图和水印，按实际尺寸生成并扣积分。
         </p>
+        {statsQuery.data ? (
+          <p className="mt-1 text-xs text-muted">
+            历史 {statsQuery.data.image.count} 条 · 占用{" "}
+            {formatBytes(statsQuery.data.image.bytes)}
+          </p>
+        ) : null}
       </div>
 
       <div className="grid gap-3 border-b border-border px-[18px] py-4">
@@ -556,10 +617,21 @@ function ImageGenerationPanel() {
         loading={historyQuery.isLoading}
         emptyText="暂无图片生成记录"
         emptyIcon={<ImageIcon className="h-5 w-5" />}
+        total={historyQuery.data?.total ?? 0}
+        page={historyQuery.data?.page ?? page}
+        pageSize={historyQuery.data?.page_size ?? 12}
+        search={search}
+        onSearch={(value) => {
+          setSearch(value);
+          setPage(1);
+        }}
+        onPage={setPage}
         onDelete={(id) => {
           if (!window.confirm("删除后图片文件和记录都会移除，确定？")) return;
           deleteMutation.mutate(id);
         }}
+        onCancel={(id) => cancelMutation.mutate(id)}
+        onRetry={(id) => retryMutation.mutate(id)}
       />
     </section>
   );
@@ -574,14 +646,36 @@ function VideoGenerationPanel() {
   const [watermark, setWatermark] = useState(false);
   const [imageRefs, setImageRefs] = useState<File[]>([]);
   const [videoRef, setVideoRef] = useState<File | null>(null);
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState("");
   const imageInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
 
   const historyQuery = useQuery({
-    queryKey: ["admin", "feature", "video-generation"],
+    queryKey: ["admin", "feature", "video-generation", page, search],
     queryFn: () =>
-      apiGet<{ ok: boolean; items: MediaJob[] }>("/features/video-generation"),
+      apiGet<{
+        ok: boolean;
+        items: MediaJob[];
+        total: number;
+        page: number;
+        page_size: number;
+      }>(
+        `/features/video-generation?page=${page}&page_size=12&q=${encodeURIComponent(
+          search,
+        )}`,
+      ),
     refetchInterval: 2500,
+  });
+  const statsQuery = useQuery({
+    queryKey: ["admin", "feature", "media-stats"],
+    queryFn: () =>
+      apiGet<{
+        ok: boolean;
+        image: { count: number; bytes: number };
+        video: { count: number; bytes: number };
+      }>("/features/media/stats"),
+    refetchInterval: 30000,
   });
   const items = historyQuery.data?.items ?? [];
   const running = items.some(
@@ -629,6 +723,28 @@ function VideoGenerationPanel() {
     },
     onError: (error: Error) => toast.error(error.message),
   });
+  const cancelMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiPost(`/features/video-generation/${id}/cancel`),
+    onSuccess: () => {
+      toast.success("已取消");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "video-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+  const retryMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiPost(`/features/video-generation/${id}/retry`),
+    onSuccess: () => {
+      toast.success("已重新提交");
+      queryClient.invalidateQueries({
+        queryKey: ["admin", "feature", "video-generation"],
+      });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
 
   return (
     <section className="overflow-hidden rounded-card border border-border bg-card">
@@ -644,6 +760,12 @@ function VideoGenerationPanel() {
         <p className="mt-1 text-xs text-muted">
           实测 5 秒 720p 约 161 积分，日志里记为「观测扣费」；支持参考图、参考视频和水印，15/20 秒尚未验证。
         </p>
+        {statsQuery.data ? (
+          <p className="mt-1 text-xs text-muted">
+            历史 {statsQuery.data.video.count} 条 · 占用{" "}
+            {formatBytes(statsQuery.data.video.bytes)}
+          </p>
+        ) : null}
       </div>
 
       <div className="grid gap-3 border-b border-border px-[18px] py-4">
@@ -778,10 +900,21 @@ function VideoGenerationPanel() {
         loading={historyQuery.isLoading}
         emptyText="暂无视频生成记录"
         emptyIcon={<Film className="h-5 w-5" />}
+        total={historyQuery.data?.total ?? 0}
+        page={historyQuery.data?.page ?? page}
+        pageSize={historyQuery.data?.page_size ?? 12}
+        search={search}
+        onSearch={(value) => {
+          setSearch(value);
+          setPage(1);
+        }}
+        onPage={setPage}
         onDelete={(id) => {
           if (!window.confirm("删除后视频文件和记录都会移除，确定？")) return;
           deleteMutation.mutate(id);
         }}
+        onCancel={(id) => cancelMutation.mutate(id)}
+        onRetry={(id) => retryMutation.mutate(id)}
       />
     </section>
   );
@@ -792,23 +925,40 @@ function MediaHistory({
   loading,
   emptyText,
   emptyIcon,
+  total,
+  page,
+  pageSize,
+  search,
+  onSearch,
+  onPage,
   onDelete,
+  onCancel,
+  onRetry,
 }: {
   jobs: MediaJob[];
   loading: boolean;
   emptyText: string;
   emptyIcon: ReactNode;
+  total: number;
+  page: number;
+  pageSize: number;
+  search: string;
+  onSearch: (value: string) => void;
+  onPage: (page: number) => void;
   onDelete: (id: string) => void;
+  onCancel: (id: string) => void;
+  onRetry: (id: string) => void;
 }) {
+  const totalPages = Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+  let content: ReactNode;
   if (loading && jobs.length === 0) {
-    return (
+    content = (
       <div className="p-[18px]">
         <TableSkeleton columns={3} rows={3} />
       </div>
     );
-  }
-  if (jobs.length === 0) {
-    return (
+  } else if (jobs.length === 0) {
+    content = (
       <div className="p-[18px]">
         <EmptyState
           icon={emptyIcon}
@@ -817,121 +967,186 @@ function MediaHistory({
         />
       </div>
     );
-  }
-  return (
-    <div className="grid grid-cols-1 gap-4 p-[18px] md:grid-cols-2 xl:grid-cols-3">
-      {jobs.map((job) => {
-        const extras = [
-          job.params.watermark ? "水印" : "",
-          job.params.ref_count ? `参考图 ${job.params.ref_count}` : "",
-          job.params.video_ref ? "参考视频" : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        const detail =
-          job.kind === "image"
-            ? [String(job.params.size || ""), extras].filter(Boolean).join(" · ")
-            : [
-                String(job.params.resolution || ""),
-                String(job.params.ratio || ""),
-                `${job.params.duration || ""}s`,
-                extras,
-              ]
-                .filter(Boolean)
-                .join(" · ");
-        return (
-          <article
-            key={job.id}
-            className="overflow-hidden rounded-card border border-border bg-card"
-          >
-            {job.kind === "image" ? (
-              job.file_url ? (
-                <img
-                  src={job.file_url}
-                  alt={job.prompt}
-                  className="h-44 w-full object-cover"
-                  loading="lazy"
-                />
+  } else {
+    content = (
+      <div className="grid grid-cols-1 gap-4 p-[18px] md:grid-cols-2 xl:grid-cols-3">
+        {jobs.map((job) => {
+          const extras = [
+            job.params.watermark ? "水印" : "",
+            job.params.ref_count ? `参考图 ${job.params.ref_count}` : "",
+            job.params.video_ref ? "参考视频" : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          const detail =
+            job.kind === "image"
+              ? [String(job.params.size || ""), extras]
+                  .filter(Boolean)
+                  .join(" · ")
+              : [
+                  String(job.params.resolution || ""),
+                  String(job.params.ratio || ""),
+                  `${job.params.duration || ""}s`,
+                  extras,
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+          const inactive =
+            job.status === "failed" || job.status === "cancelled";
+          return (
+            <article
+              key={job.id}
+              className="overflow-hidden rounded-card border border-border bg-card"
+            >
+              {job.kind === "image" ? (
+                job.file_url ? (
+                  <img
+                    src={job.file_url}
+                    alt={job.prompt}
+                    className="h-44 w-full object-cover"
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="flex h-44 items-center justify-center bg-canvas text-xs text-muted">
+                    {job.status === "cancelled"
+                      ? "已取消"
+                      : job.status === "failed"
+                        ? "生成失败"
+                        : "生成中…"}
+                  </div>
+                )
+              ) : job.file_url ? (
+                <video
+                  controls
+                  preload="metadata"
+                  poster={job.poster_url || undefined}
+                  className="h-44 w-full bg-black object-contain"
+                >
+                  <source src={job.file_url} type="video/mp4" />
+                </video>
               ) : (
                 <div className="flex h-44 items-center justify-center bg-canvas text-xs text-muted">
-                  {job.status === "failed" ? "生成失败" : "生成中…"}
+                  {job.status === "cancelled"
+                    ? "已取消"
+                    : job.status === "failed"
+                      ? "生成失败"
+                      : "生成中…"}
                 </div>
-              )
-            ) : job.file_url ? (
-              <video
-                controls
-                preload="metadata"
-                poster={job.poster_url || undefined}
-                className="h-44 w-full bg-black object-contain"
-              >
-                <source src={job.file_url} type="video/mp4" />
-              </video>
-            ) : (
-              <div className="flex h-44 items-center justify-center bg-canvas text-xs text-muted">
-                {job.status === "failed" ? "生成失败" : "生成中…"}
-              </div>
-            )}
-            <div className="space-y-2 p-3">
-              <p className="truncate text-13 text-ink" title={job.prompt}>
-                {job.prompt}
-              </p>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Badge variant={jobStatusVariant(job.status)}>
-                  {jobStatusLabel(job.status)}
-                </Badge>
-                {job.status === "succeeded" ? (
-                  <Badge variant={billingVariant(job.billing_type)}>
-                    {billingLabel(job.billing_type)}
+              )}
+              <div className="space-y-2 p-3">
+                <p className="truncate text-13 text-ink" title={job.prompt}>
+                  {job.prompt}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant={jobStatusVariant(job.status)}>
+                    {jobStatusLabel(job.status)}
                   </Badge>
+                  {job.status === "succeeded" ? (
+                    <Badge variant={billingVariant(job.billing_type)}>
+                      {billingLabel(job.billing_type)}
+                    </Badge>
+                  ) : null}
+                  <span className="text-xs text-muted">{detail}</span>
+                </div>
+                <div className="flex items-center justify-between text-xs text-muted">
+                  <span>{formatRelative(job.created_at)}</span>
+                  <span>
+                    {job.status === "succeeded"
+                      ? job.credits > 0
+                        ? `${formatNumber(job.credits)} 积分`
+                        : "0 积分"
+                      : job.progress || "—"}
+                  </span>
+                </div>
+                {job.status === "succeeded" ? (
+                  <p className="text-xs text-muted">
+                    耗时 {formatDuration(job.latency_ms)}
+                  </p>
                 ) : null}
-                <span className="text-xs text-muted">{detail}</span>
+                {job.error ? (
+                  <p className="break-all rounded-field bg-danger/10 px-2 py-1 text-xs text-danger">
+                    {job.error}
+                  </p>
+                ) : null}
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-2">
+                    {job.file_url ? (
+                      <Button asChild variant="outline" size="sm">
+                        <a href={job.file_url} download>
+                          <Download className="h-3.5 w-3.5" />
+                          下载
+                        </a>
+                      </Button>
+                    ) : null}
+                    {inactive ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onRetry(job.id)}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        重试
+                      </Button>
+                    ) : null}
+                  </div>
+                  {job.status === "queued" || job.status === "running" ? (
+                    <IconAction
+                      label="取消任务"
+                      onClick={() => onCancel(job.id)}
+                    >
+                      <X className="h-4 w-4" />
+                    </IconAction>
+                  ) : (
+                    <IconAction
+                      label="删除该记录"
+                      onClick={() => onDelete(job.id)}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </IconAction>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center justify-between text-xs text-muted">
-                <span>{formatRelative(job.created_at)}</span>
-                <span>
-                  {job.status === "succeeded"
-                    ? job.credits > 0
-                      ? `${formatNumber(job.credits)} 积分`
-                      : "0 积分"
-                    : job.progress || "—"}
-                </span>
-              </div>
-              {job.status === "succeeded" ? (
-                <p className="text-xs text-muted">
-                  耗时 {formatDuration(job.latency_ms)}
-                </p>
-              ) : null}
-              {job.error ? (
-                <p className="break-all rounded-field bg-danger/10 px-2 py-1 text-xs text-danger">
-                  {job.error}
-                </p>
-              ) : null}
-              <div className="flex items-center justify-between pt-1">
-                {job.file_url ? (
-                  <Button asChild variant="outline" size="sm">
-                    <a href={job.file_url} download>
-                      <Download className="h-3.5 w-3.5" />
-                      下载
-                    </a>
-                  </Button>
-                ) : (
-                  <span />
-                )}
-                {job.status === "queued" || job.status === "running" ? (
-                  <span className="text-xs text-muted">生成完成后可删除</span>
-                ) : (
-                  <IconAction
-                    label="删除该记录"
-                    onClick={() => onDelete(job.id)}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </IconAction>
-                )}
-              </div>
-            </div>
-          </article>
-        );
-      })}
+            </article>
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-[18px] py-3">
+        <Input
+          value={search}
+          onChange={(event) => onSearch(event.target.value)}
+          placeholder="搜索提示词"
+          className="h-8 w-56"
+          aria-label="搜索生成记录"
+        />
+        <div className="flex items-center gap-2 text-xs text-muted">
+          <span>共 {total} 条</span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page <= 1}
+            onClick={() => onPage(page - 1)}
+          >
+            上一页
+          </Button>
+          <span>
+            {page}/{totalPages}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page >= totalPages}
+            onClick={() => onPage(page + 1)}
+          >
+            下一页
+          </Button>
+        </div>
+      </div>
+      {content}
     </div>
   );
 }

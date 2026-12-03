@@ -325,6 +325,8 @@ CREATE TABLE IF NOT EXISTS media_jobs (
     poster_path TEXT NOT NULL DEFAULT '',
     upstream_uri TEXT NOT NULL DEFAULT '',
     account_id TEXT NOT NULL DEFAULT '',
+    api_key_id TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     credits REAL NOT NULL DEFAULT 0,
     billing_type TEXT NOT NULL DEFAULT '',
@@ -334,6 +336,8 @@ CREATE TABLE IF NOT EXISTS media_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_media_kind_created
     ON media_jobs(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_idempotency
+    ON media_jobs(api_key_id, idempotency_key);
 """
 
 DEVICE_COLUMNS = {
@@ -374,6 +378,13 @@ API_KEY_COLUMNS = {
     # 填了之后该 Key 只在这些账号里挑号，绑定的账号全不可用时直接 503，
     # 不回落其他账号，否则绑定等于没绑。
     "allowed_accounts": "TEXT NOT NULL DEFAULT ''",
+}
+
+MEDIA_COLUMNS = {
+    # 公开生成接口创建的任务归属；空表示后台/本机创建
+    "api_key_id": "TEXT NOT NULL DEFAULT ''",
+    # 公开接口的 Idempotency-Key；空表示不做幂等
+    "idempotency_key": "TEXT NOT NULL DEFAULT ''",
 }
 
 USAGE_COLUMNS = {
@@ -449,6 +460,7 @@ class Database:
                 ("accounts", ACCOUNT_COLUMNS),
                 ("api_keys", API_KEY_COLUMNS),
                 ("usage_events", USAGE_COLUMNS),
+                ("media_jobs", MEDIA_COLUMNS),
                 ("response_history", {"api_key_id": "TEXT NOT NULL DEFAULT ''"}),
             ):
                 present = {
