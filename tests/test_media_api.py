@@ -677,6 +677,37 @@ def test_admin_cancel_and_retry_media(config) -> None:
         assert retried.json()["job"]["id"] != job["id"]
 
 
+def test_migrate_old_media_jobs_adds_columns(tmp_path) -> None:
+    from app.db import Database
+
+    db = Database(tmp_path / "old.db")
+    conn = db.connect()
+    conn.execute(
+        "CREATE TABLE media_jobs ("
+        "id TEXT PRIMARY KEY, kind TEXT NOT NULL, prompt TEXT NOT NULL, "
+        "params TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'queued', "
+        "progress TEXT NOT NULL DEFAULT '', file_path TEXT NOT NULL DEFAULT '', "
+        "poster_path TEXT NOT NULL DEFAULT '', upstream_uri TEXT NOT NULL DEFAULT '', "
+        "account_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', "
+        "credits REAL NOT NULL DEFAULT 0, billing_type TEXT NOT NULL DEFAULT '', "
+        "error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, "
+        "finished_at INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    db.migrate()
+    with db.read() as conn:
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(media_jobs)")
+        }
+        indexes = {
+            row["name"] for row in conn.execute("PRAGMA index_list(media_jobs)")
+        }
+    assert {"api_key_id", "idempotency_key"} <= columns
+    assert "idx_media_idempotency" in indexes
+
+
 def test_media_cleanup_expired(config) -> None:
     app = create_app(config, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
     client = TestClient(app)

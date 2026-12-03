@@ -336,8 +336,6 @@ CREATE TABLE IF NOT EXISTS media_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_media_kind_created
     ON media_jobs(kind, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_media_idempotency
-    ON media_jobs(api_key_id, idempotency_key);
 """
 
 DEVICE_COLUMNS = {
@@ -474,6 +472,11 @@ class Database:
                         conn.execute(
                             f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
                         )
+            # 索引依赖上面补的列，必须等 ALTER 之后再建
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_media_idempotency "
+                "ON media_jobs(api_key_id, idempotency_key)"
+            )
             # 旧日志没有扣费类型：已经回查到账单的标 bill，其余标 unknown。
             # 新写入的聊天事件默认 unknown，attach_billing 成功后再改成 bill。
             conn.execute(
