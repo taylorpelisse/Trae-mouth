@@ -11,6 +11,7 @@ import {
   formatTokenCount,
 } from "../lib/format";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import {
   Dialog,
   DialogDescription,
@@ -83,6 +84,7 @@ export function LogsPage() {
   const [offset, setOffset] = useState(0);
   const [pageSize, setPageSize] = useState(50);
   const [pendingClear, setPendingClear] = useState(false);
+  const [clearOpen, setClearOpen] = useState(false);
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [selectedLog, setSelectedLog] = useState<AdminLog | null>(null);
 
@@ -131,13 +133,13 @@ export function LogsPage() {
   }
 
   async function clearLogs() {
-    if (!window.confirm("清空全部请求日志？该操作不可撤销。")) return;
     setPendingClear(true);
     try {
       await apiDelete("/logs");
       toast.success("日志已清空");
       queryClient.invalidateQueries({ queryKey: ["admin", "logs"] });
       queryClient.invalidateQueries({ queryKey: ["admin", "metrics"] });
+      setClearOpen(false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "清空失败");
     } finally {
@@ -162,7 +164,11 @@ export function LogsPage() {
               />
               刷新日志
             </Button>
-            <Button variant="outline" disabled={pendingClear} onClick={clearLogs}>
+            <Button
+              variant="outline"
+              disabled={pendingClear}
+              onClick={() => setClearOpen(true)}
+            >
               <Trash2 className="h-4 w-4" />
               {pendingClear ? "清空中…" : "清空日志"}
             </Button>
@@ -418,6 +424,18 @@ export function LogsPage() {
           ) : null}
         </SheetContent>
       </Dialog>
+      <ConfirmDialog
+        open={clearOpen}
+        onOpenChange={setClearOpen}
+        title="清空全部日志"
+        description="清空全部请求日志？该操作不可撤销。"
+        confirmLabel="清空"
+        danger
+        pending={pendingClear}
+        onConfirm={() => {
+          void clearLogs();
+        }}
+      />
     </>
   );
 }

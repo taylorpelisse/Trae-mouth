@@ -28,6 +28,7 @@ import type {
 import { formatDuration, formatNumber, formatRelative } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import {
   Dialog,
   DialogContent,
@@ -411,6 +412,7 @@ function ImageGenerationPanel() {
   const [refs, setRefs] = useState<File[]>([]);
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
+  const [deleteImageId, setDeleteImageId] = useState<string | null>(null);
   const refInput = useRef<HTMLInputElement>(null);
 
   const historyQuery = useQuery({
@@ -627,11 +629,27 @@ function ImageGenerationPanel() {
         }}
         onPage={setPage}
         onDelete={(id) => {
-          if (!window.confirm("删除后图片文件和记录都会移除，确定？")) return;
-          deleteMutation.mutate(id);
+          setDeleteImageId(id);
         }}
         onCancel={(id) => cancelMutation.mutate(id)}
         onRetry={(id) => retryMutation.mutate(id)}
+      />
+      <ConfirmDialog
+        open={deleteImageId !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteImageId(null);
+        }}
+        title="删除图片记录"
+        description="删除后图片文件和记录都会移除，确定？"
+        confirmLabel="删除"
+        danger
+        pending={deleteMutation.isPending}
+        onConfirm={() => {
+          if (!deleteImageId) return;
+          deleteMutation.mutate(deleteImageId, {
+            onSettled: () => setDeleteImageId(null),
+          });
+        }}
       />
     </section>
   );
@@ -648,6 +666,7 @@ function VideoGenerationPanel() {
   const [videoRef, setVideoRef] = useState<File | null>(null);
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
+  const [deleteVideoId, setDeleteVideoId] = useState<string | null>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
 
@@ -910,11 +929,27 @@ function VideoGenerationPanel() {
         }}
         onPage={setPage}
         onDelete={(id) => {
-          if (!window.confirm("删除后视频文件和记录都会移除，确定？")) return;
-          deleteMutation.mutate(id);
+          setDeleteVideoId(id);
         }}
         onCancel={(id) => cancelMutation.mutate(id)}
         onRetry={(id) => retryMutation.mutate(id)}
+      />
+      <ConfirmDialog
+        open={deleteVideoId !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteVideoId(null);
+        }}
+        title="删除视频记录"
+        description="删除后视频文件和记录都会移除，确定？"
+        confirmLabel="删除"
+        danger
+        pending={deleteMutation.isPending}
+        onConfirm={() => {
+          if (!deleteVideoId) return;
+          deleteMutation.mutate(deleteVideoId, {
+            onSettled: () => setDeleteVideoId(null),
+          });
+        }}
       />
     </section>
   );

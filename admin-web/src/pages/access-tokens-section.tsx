@@ -6,6 +6,7 @@ import { apiDelete, apiGet, apiPatch, apiPost } from "../lib/api";
 import { formatTime } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import { SectionCard } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -48,6 +49,7 @@ export function AccessTokensSection() {
   const [scope, setScope] = useState("readonly");
   const [expiry, setExpiry] = useState("0");
   const [created, setCreated] = useState<string>("");
+  const [deleteTarget, setDeleteTarget] = useState<AccessToken | null>(null);
 
   const query = useQuery({
     queryKey: ["admin", "access-tokens"],
@@ -89,7 +91,8 @@ export function AccessTokensSection() {
   });
 
   return (
-    <SectionCard
+    <>
+      <SectionCard
       title="访问令牌"
       description="给脚本、CI 或外部面板调用管理接口；明文只在创建时显示一次，令牌管理只允许浏览器会话操作"
     >
@@ -231,10 +234,7 @@ export function AccessTokensSection() {
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={() => {
-                            if (!window.confirm("删除后令牌立即失效，确定？")) return;
-                            deleteMutation.mutate(item.id);
-                          }}
+                          onClick={() => setDeleteTarget(item)}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
@@ -248,5 +248,23 @@ export function AccessTokensSection() {
         )}
       </div>
     </SectionCard>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="删除访问令牌"
+        description={`删除「${deleteTarget?.name || ""}」后令牌立即失效，确定？`}
+        confirmLabel="删除"
+        danger
+        pending={deleteMutation.isPending}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          deleteMutation.mutate(deleteTarget.id, {
+            onSettled: () => setDeleteTarget(null),
+          });
+        }}
+      />
+    </>
   );
 }

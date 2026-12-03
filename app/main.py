@@ -77,7 +77,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
