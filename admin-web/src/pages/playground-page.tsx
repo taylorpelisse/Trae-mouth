@@ -1,12 +1,19 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Gauge, LoaderCircle, Play, Square, Trash2, Wrench } from "lucide-react";
+import {
+  ListChecks,
+  LoaderCircle,
+  Play,
+  Square,
+} from "lucide-react";
 import { toast } from "sonner";
 import { apiGet, API_BASE } from "../lib/api";
-import type { Account, AdminModel, PlaygroundResult } from "../lib/types";
+import type { Account, AdminModel } from "../lib/types";
+import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { SectionCard } from "../components/ui/card";
 import { PageHeader } from "../components/ui/feedback";
+import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import {
   Select,
@@ -15,29 +22,177 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../components/ui/select";
-import { Switch } from "../components/ui/switch";
-import { Textarea } from "../components/ui/input";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "../components/ui/table";
 
 type AccountList = { ok: boolean; accounts: Account[] };
 type ModelList = { models: AdminModel[] };
+type TestKey = "chat" | "tool" | "one_m";
+type JobStatus = "pending" | "running" | "pass" | "fail";
+type TestJob = {
+  id: string;
+  account: Account;
+  test: TestKey;
+  status: JobStatus;
+  latency_ms: number;
+  content: string;
+  tool_calls: unknown[];
+  error: string;
+};
+
+const TESTS: Array<{ key: TestKey; label: string; hint: string }> = [
+  { key: "chat", label: "基础对话", hint: "固定短消息，检查是否有正常文本回复" },
+  { key: "tool", label: "工具调用", hint: "注入无参测试工具，检查是否产生 tool_call" },
+  { key: "one_m", label: "1M 上下文", hint: "检查账号是否支持 1M 配置" },
+];
+
+const TEST_PROMPTS: Record<TestKey, string> = {
+  chat: "请只回复 OK。",
+  tool: "请调用 get_current_time 工具，然后根据工具结果告诉我当前时间。",
+  one_m: "请只回复 OK。",
+};
 
 function csrfToken(): string {
   const match = document.cookie.match(/(?:^|; )tm_csrf=([^;]+)/);
   return match ? decodeURIComponent(match[1]) : "";
 }
 
+function accountName(account: Account): string {
+  return account.label || account.username || account.id;
+}
+
+function StatusBadge({ status }: { status: JobStatus }) {
+  if (status === "pass") return <Badge variant="success">通过</Badge>;
+  if (status === "fail") return <Badge variant="danger">失败</Badge>;
+  if (status === "running") {
+    return (
+      <Badge variant="warning">
+        <LoaderCircle className="mr-1 h-3 w-3 animate-spin" />
+        测试中
+      </Badge>
+    );
+  }
+  return <Badge variant="muted">待测试</Badge>;
+}
+
+async function runOne(
+  account: Account,
+  test: TestKey,
+  model: string,
+  channel: string,
+  signal: AbortSignal,
+): Promise<{
+  content: string;
+  tool_calls: unknown[];
+  latency_ms: number;
+  first_ms: number;
+}> {
+  const started = performance.now();
+  let firstMs = 0;
+  const response = await fetch(`${API_BASE}/playground/chat`, {
+    method: "POST",
+    credentials: "same-origin",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      "X-CSRF-Token": csrfToken(),
+    },
+    body: JSON.stringify({
+      model,
+      message: TEST_PROMPTS[test],
+      account_id: account.id,
+      one_m: test === "one_m",
+      channel: channel === "auto" ? "" : channel,
+      reasoning_effort: "",
+      stream: true,
+      probe: test === "tool",
+    }),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new Error(
+      data?.detail ||
+        data?.error?.message ||
+        `请求失败（HTTP ${response.status}）`,
+    );
+  }
+  if (!response.body) throw new Error("响应无数据流");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  const calls: Record<number, { name?: string; arguments?: string }> = {};
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      let event: unknown;
+      try {
+        event = JSON.parse(payload);
+      } catch {
+        continue;
+      }
+      if (!event || typeof event !== "object") continue;
+      const data = event as Record<string, unknown>;
+      if (data.type === "text" && typeof data.text === "string") {
+        if (!firstMs) firstMs = Math.round(performance.now() - started);
+        content += data.text;
+      } else if (data.type === "tool_call") {
+        if (!firstMs) firstMs = Math.round(performance.now() - started);
+        const index = Number(data.index ?? 0);
+        const current = calls[index] ?? {};
+        if (typeof data.name === "string") current.name = data.name;
+        if (typeof data.arguments === "string") {
+          current.arguments = data.arguments;
+        }
+        calls[index] = current;
+      } else if (data.type === "error") {
+        throw new Error(String(data.message || "上游返回错误"));
+      } else if (data.type === "result" && data.result) {
+        const result = data.result as Record<string, unknown>;
+        if (!content && typeof result.content === "string") {
+          content = result.content;
+        }
+      }
+    }
+  }
+  return {
+    content,
+    tool_calls: Object.values(calls),
+    latency_ms: Math.round(performance.now() - started),
+    first_ms: firstMs,
+  };
+}
+
 export function PlaygroundPage() {
-  const [accountId, setAccountId] = useState("auto");
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("__default__");
-  const [oneM, setOneM] = useState(true);
   const [channel, setChannel] = useState("auto");
-  const [streaming, setStreaming] = useState(true);
-  const [message, setMessage] = useState("");
-  const [pending, setPending] = useState(false);
-  const [text, setText] = useState("");
-  const [result, setResult] = useState<PlaygroundResult | null>(null);
+  const [tests, setTests] = useState<Record<TestKey, boolean>>({
+    chat: true,
+    tool: true,
+    one_m: true,
+  });
+  const [accountSearch, setAccountSearch] = useState("");
+  const [jobs, setJobs] = useState<TestJob[]>([]);
+  const [running, setRunning] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const initialized = useRef(false);
 
   const accountsQuery = useQuery({
     queryKey: ["admin", "accounts"],
@@ -48,344 +203,374 @@ export function PlaygroundPage() {
     queryKey: ["admin", "models"],
     queryFn: () => apiGet<ModelList>("/models"),
   });
+  const accounts = accountsQuery.data?.accounts ?? [];
+  const models = modelsQuery.data?.models ?? [];
 
-  const selectedModel = useMemo(
-    () => modelsQuery.data?.models.find((item) => item.id === model),
-    [modelsQuery.data?.models, model],
+  useEffect(() => {
+    if (initialized.current || accounts.length === 0) return;
+    initialized.current = true;
+    setSelectedIds(accounts.map((account) => account.id));
+  }, [accounts]);
+
+  useEffect(() => {
+    if (!model && models.length > 0) setModel(models[0].id);
+  }, [model, models]);
+
+  const visibleAccounts = useMemo(() => {
+    const query = accountSearch.trim().toLowerCase();
+    if (!query) return accounts;
+    return accounts.filter((account) =>
+      `${accountName(account)} ${account.id} ${account.status}`
+        .toLowerCase()
+        .includes(query),
+    );
+  }, [accounts, accountSearch]);
+
+  const selectedAccounts = useMemo(
+    () => accounts.filter((account) => selectedIds.includes(account.id)),
+    [accounts, selectedIds],
   );
-  const levels = selectedModel?.reasoning_levels ?? [];
+  const selectedTests = TESTS.filter((item) => tests[item.key]).map(
+    (item) => item.key,
+  );
+  const summary = useMemo(() => {
+    const passed = jobs.filter((job) => job.status === "pass").length;
+    const failed = jobs.filter((job) => job.status === "fail").length;
+    return { total: jobs.length, passed, failed };
+  }, [jobs]);
 
-  async function send(mode: "chat" | "tool" | "one_m" = "chat") {
+  function toggleAccount(id: string) {
+    setSelectedIds((current) =>
+      current.includes(id)
+        ? current.filter((item) => item !== id)
+        : [...current, id],
+    );
+  }
+
+  function toggleAll() {
+    setSelectedIds((current) =>
+      current.length === accounts.length
+        ? []
+        : accounts.map((account) => account.id),
+    );
+  }
+
+  async function start() {
     if (!model) {
       toast.error("请选择模型");
       return;
     }
-    const probe = mode === "tool";
-    const promptText = probe
-      ? "请调用 get_current_time 工具，然后根据工具结果告诉我当前时间。"
-      : mode === "one_m"
-        ? "请只回复 OK。"
-        : message.trim();
-    if (!promptText) {
-      toast.error("请输入消息");
+    if (!selectedAccounts.length) {
+      toast.error("请至少选择一个账号");
       return;
     }
+    if (!selectedTests.length) {
+      toast.error("请至少选择一个测试项");
+      return;
+    }
+    const initial: TestJob[] = [];
+    for (const account of selectedAccounts) {
+      for (const test of selectedTests) {
+        initial.push({
+          id: `${account.id}:${test}`,
+          account,
+          test,
+          status: "pending",
+          latency_ms: 0,
+          content: "",
+          tool_calls: [],
+          error: "",
+        });
+      }
+    }
+    setJobs(initial);
+    setRunning(true);
     const controller = new AbortController();
     abortRef.current = controller;
-    setPending(true);
-    setText("");
-    setResult(null);
-    try {
-      const response = await fetch(`${API_BASE}/playground/chat`, {
-        method: "POST",
-        credentials: "same-origin",
-        signal: controller.signal,
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-          "X-CSRF-Token": csrfToken(),
-        },
-        body: JSON.stringify({
-          model,
-          message: promptText,
-          account_id: accountId === "auto" ? "" : accountId,
-          one_m: mode === "one_m" ? true : oneM,
-          channel: channel === "auto" ? "" : channel,
-          reasoning_effort: effort === "__default__" ? "" : effort,
-          stream: streaming,
-          probe,
-        }),
-      });
-      if (!response.ok) {
-        const data = await response.json().catch(() => null);
-        throw new Error(data?.detail || data?.error?.message || `请求失败（HTTP ${response.status}）`);
-      }
-      if (!streaming) {
-        const data = (await response.json()) as PlaygroundResult;
-        setResult(data);
-        setText(data.content || "");
-        return;
-      }
-      if (!response.body) throw new Error("响应无数据流");
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let accumulated = "";
-      const calls: Record<number, { name?: string; arguments?: string }> = {};
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === "[DONE]") continue;
-          let event: unknown;
-          try {
-            event = JSON.parse(payload);
-          } catch {
-            continue;
-          }
-          if (!event || typeof event !== "object") continue;
-          const data = event as Record<string, unknown>;
-          if (data.type === "text" && typeof data.text === "string") {
-            accumulated += data.text;
-            setText(accumulated);
-          } else if (data.type === "tool_call") {
-            const index = Number(data.index ?? 0);
-            const current = calls[index] ?? {};
-            if (typeof data.name === "string") current.name = data.name;
-            if (typeof data.arguments === "string") current.arguments = data.arguments;
-            calls[index] = current;
-          } else if (data.type === "error") {
-            throw new Error(String(data.message || "上游返回错误"));
-          } else if (data.type === "result" && data.result) {
-            setResult(data.result as PlaygroundResult);
-          } else if (data.type === "usage") {
-            setResult((current) => ({
-              content: current?.content ?? accumulated,
-              reasoning: current?.reasoning ?? "",
-              tool_calls: current?.tool_calls ?? [],
-              usage: data as Record<string, unknown>,
-            }));
-          } else if (data.type === "done" && data.result) {
-            setResult(data.result as PlaygroundResult);
-          }
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < initial.length) {
+        const index = cursor++;
+        const job = initial[index];
+        if (controller.signal.aborted) return;
+        setJobs((current) =>
+          current.map((item) =>
+            item.id === job.id ? { ...item, status: "running" } : item,
+          ),
+        );
+        try {
+          const result = await runOne(
+            job.account,
+            job.test,
+            model,
+            channel,
+            controller.signal,
+          );
+          const passed =
+            job.test === "tool"
+              ? result.tool_calls.length > 0
+              : result.content.trim().length > 0;
+          const error = passed
+            ? ""
+            : job.test === "tool"
+              ? "未触发 tool_call"
+              : "没有返回文本内容";
+          setJobs((current) =>
+            current.map((item) =>
+              item.id === job.id
+                ? {
+                    ...item,
+                    status: passed ? "pass" : "fail",
+                    latency_ms: result.latency_ms,
+                    content: result.content,
+                    tool_calls: result.tool_calls,
+                    error,
+                  }
+                : item,
+            ),
+          );
+        } catch (error) {
+          const message =
+            error instanceof Error && error.name === "AbortError"
+              ? "已停止"
+              : error instanceof Error
+                ? error.message
+                : "请求失败";
+          setJobs((current) =>
+            current.map((item) =>
+              item.id === job.id
+                ? { ...item, status: "fail", error: message }
+                : item,
+            ),
+          );
         }
       }
-      if (Object.keys(calls).length) {
-        setResult((current) => ({
-          content: accumulated,
-          reasoning: current?.reasoning ?? "",
-          tool_calls: Object.values(calls),
-          usage: current?.usage ?? null,
-        }));
-      }
-    } catch (error) {
-      if ((error as Error).name !== "AbortError") {
-        toast.error(error instanceof Error ? error.message : "请求失败");
-      }
+    };
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(3, initial.length) }, () => worker()),
+      );
     } finally {
-      setPending(false);
+      setRunning(false);
       abortRef.current = null;
     }
   }
 
   function stop() {
     abortRef.current?.abort();
-    setPending(false);
+    setJobs((current) =>
+      current.map((item) =>
+        item.status === "pending" || item.status === "running"
+          ? { ...item, status: "fail", error: "已停止" }
+          : item,
+      ),
+    );
   }
 
   return (
     <>
       <PageHeader
         title="测试台"
-        description="通过管理登录态验证聊天链路，无需业务 API Key"
+        description="批量验证账号的对话、工具和 1M 可用性；固定测试内容，不接收自由输入"
         actions={
-          pending ? (
+          running ? (
             <Button variant="outline" onClick={stop}>
               <Square className="h-4 w-4" />
               停止
             </Button>
-          ) : undefined
+          ) : (
+            <Button onClick={start} disabled={!model || !selectedAccounts.length}>
+              <Play className="h-4 w-4" />
+              开始测试
+            </Button>
+          )
         }
       />
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <SectionCard title="请求" description="可选账号、1M 与思考等级">
+      <div className="grid gap-4 lg:grid-cols-[420px_minmax(0,1fr)]">
+        <SectionCard title="测试范围" description="选择账号、模型和测试项">
           <div className="flex flex-col gap-4">
-            <div className="flex flex-col gap-1.5">
-              <Label>账号</Label>
-              <Select value={accountId} onValueChange={setAccountId}>
-                <SelectTrigger>
-                  <SelectValue placeholder="自动选择" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="auto">自动选择</SelectItem>
-                  {(accountsQuery.data?.accounts ?? []).map((account) => (
-                    <SelectItem key={account.id} value={account.id}>
-                      {account.label || account.username || account.id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1.5">
+                <Label>模型</Label>
+                <Select value={model} onValueChange={setModel}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="选择模型" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {models.map((item) => (
+                      <SelectItem key={item.id} value={item.id}>
+                        {item.id}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label>端点</Label>
+                <Select value={channel} onValueChange={setChannel}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">自动（默认 IDE）</SelectItem>
+                    <SelectItem value="ide">IDE</SelectItem>
+                    <SelectItem value="solo">Solo</SelectItem>
+                    <SelectItem value="work">Work</SelectItem>
+                    <SelectItem value="remote">Remote</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
-            <div className="flex flex-col gap-1.5">
-              <Label>端点</Label>
-              <Select value={channel} onValueChange={setChannel}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="auto">自动（默认 IDE）</SelectItem>
-                  <SelectItem value="ide">IDE</SelectItem>
-                  <SelectItem value="solo">Solo</SelectItem>
-                  <SelectItem value="work">Work</SelectItem>
-                  <SelectItem value="remote">Remote</SelectItem>
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted">
-                指定后只在该端点找模型，找不到直接报错，不会跨端点回落。
-              </p>
+
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <Label>测试项</Label>
+                <span className="text-xs text-muted">
+                  已选 {selectedTests.length} 项
+                </span>
+              </div>
+              {TESTS.map((item) => (
+                <label
+                  key={item.key}
+                  className="flex cursor-pointer items-start gap-2 rounded-tile border border-border bg-canvas px-3 py-2"
+                >
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 accent-[var(--accent)]"
+                    checked={tests[item.key]}
+                    onChange={(event) =>
+                      setTests((current) => ({
+                        ...current,
+                        [item.key]: event.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    <span className="block text-13 text-ink">{item.label}</span>
+                    <span className="block text-xs text-muted">{item.hint}</span>
+                  </span>
+                </label>
+              ))}
             </div>
-            <div className="flex flex-col gap-1.5">
-              <Label>模型</Label>
-              <Select
-                value={model}
-                onValueChange={(value) => {
-                  setModel(value);
-                  setEffort("__default__");
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder={modelsQuery.isLoading ? "加载模型…" : "选择模型"} />
-                </SelectTrigger>
-                <SelectContent>
-                  {(modelsQuery.data?.models ?? []).map((item) => (
-                    <SelectItem key={item.id} value={item.id}>
-                      {item.id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label>思考等级</Label>
-              <Select value={effort} onValueChange={setEffort} disabled={levels.length === 0}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__default__">默认</SelectItem>
-                  {levels.map((level) => (
-                    <SelectItem key={level} value={level}>
-                      {level}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <ToggleLine
-              label="1M 上下文"
-              hint="关闭后使用非 1M 配置"
-              checked={oneM}
-              onChange={setOneM}
-            />
-            <ToggleLine
-              label="流式输出"
-              hint="关闭后等待完整响应"
-              checked={streaming}
-              onChange={setStreaming}
-            />
-            <div className="flex flex-col gap-1.5">
-              <Label>消息</Label>
-              <Textarea
-                rows={5}
-                value={message}
-                onChange={(event) => setMessage(event.target.value)}
-                placeholder="输入测试消息…"
+
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <Label>账号</Label>
+                <div className="flex items-center gap-2 text-xs text-muted">
+                  <span>
+                    已选 {selectedIds.length}/{accounts.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="underline-offset-2 hover:underline"
+                    onClick={toggleAll}
+                  >
+                    {selectedIds.length === accounts.length ? "清空" : "全选"}
+                  </button>
+                </div>
+              </div>
+              <Input
+                value={accountSearch}
+                onChange={(event) => setAccountSearch(event.target.value)}
+                placeholder="搜索账号名称或 UID"
+                aria-label="搜索账号"
               />
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button onClick={() => send()} disabled={pending}>
-                {pending ? (
-                  <>
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                    发送中…
-                  </>
-                ) : (
-                  <>
-                    <Play className="h-4 w-4" />
-                    发送
-                  </>
-                )}
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => send("tool")}
-                disabled={pending}
-                title="声明一个无参测试工具，验证整条工具链是否可用"
-              >
-                <Wrench className="h-4 w-4" />
-                工具探针
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => send("one_m")}
-                disabled={pending}
-                title="强制使用 1M 配置发送一条最小消息，验证 1M 变体可用"
-              >
-                <Gauge className="h-4 w-4" />
-                1M 探针
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setText("");
-                  setResult(null);
-                }}
-              >
-                <Trash2 className="h-4 w-4" />
-                清空输出
-              </Button>
+              <div className="max-h-72 overflow-y-auto rounded-tile border border-border">
+                {visibleAccounts.map((account) => (
+                  <label
+                    key={account.id}
+                    className="flex cursor-pointer items-center gap-2 border-b border-border px-3 py-2 last:border-b-0 hover:bg-canvas"
+                  >
+                    <input
+                      type="checkbox"
+                      className="accent-[var(--accent)]"
+                      checked={selectedIds.includes(account.id)}
+                      onChange={() => toggleAccount(account.id)}
+                    />
+                    <span className="min-w-0 flex-1 truncate text-13 text-ink">
+                      {accountName(account)}
+                    </span>
+                    <Badge
+                      variant={account.status === "active" ? "success" : "muted"}
+                    >
+                      {account.status}
+                    </Badge>
+                  </label>
+                ))}
+                {visibleAccounts.length === 0 ? (
+                  <p className="p-3 text-xs text-muted">没有匹配的账号</p>
+                ) : null}
+              </div>
             </div>
           </div>
         </SectionCard>
 
-        <SectionCard title="响应" description="正文与 tool_calls；推理内容已过滤">
-          {pending && streaming ? (
-            <pre className="min-h-[320px] whitespace-pre-wrap break-words rounded-tile bg-canvas p-4 text-13">
-              {text || "…"}
-            </pre>
-          ) : result || text ? (
-            <div className="flex flex-col gap-4">
-              <div>
-                <p className="mb-1.5 text-xs font-medium text-muted">正文</p>
-                <pre className="min-h-[120px] whitespace-pre-wrap break-words rounded-tile bg-canvas p-4 text-13">
-                  {result?.content || text || "（空）"}
-                </pre>
-              </div>
-              {result?.tool_calls?.length ? (
-                <div>
-                  <p className="mb-1.5 text-xs font-medium text-muted">tool_calls</p>
-                  <pre className="max-h-[320px] overflow-auto rounded-tile bg-canvas p-4 font-mono text-xs">
-                    {JSON.stringify(result.tool_calls, null, 2)}
-                  </pre>
-                </div>
-              ) : null}
+        <SectionCard
+          title="测试结果"
+          description={
+            jobs.length
+              ? `共 ${summary.total} 项 · 通过 ${summary.passed} · 失败 ${summary.failed}`
+              : "选择账号和测试项后点击开始测试"
+          }
+        >
+          {jobs.length === 0 ? (
+            <div className="flex min-h-[320px] flex-col items-center justify-center gap-2 rounded-tile border border-dashed border-border text-13 text-muted">
+              <ListChecks className="h-6 w-6" />
+              暂无测试结果
             </div>
           ) : (
-            <div className="flex min-h-[320px] items-center justify-center rounded-tile border border-dashed border-border text-13 text-muted">
-              发送一条消息查看响应
+            <div className="overflow-x-auto rounded-tile border border-border">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>账号</TableHead>
+                    <TableHead>测试项</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>耗时</TableHead>
+                    <TableHead>结果</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {jobs.map((job) => (
+                    <TableRow key={job.id}>
+                      <TableCell className="max-w-40 truncate">
+                        {accountName(job.account)}
+                      </TableCell>
+                      <TableCell>
+                        {TESTS.find((item) => item.key === job.test)?.label}
+                      </TableCell>
+                      <TableCell>
+                        <StatusBadge status={job.status} />
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-muted">
+                        {job.latency_ms ? `${job.latency_ms} ms` : "—"}
+                      </TableCell>
+                      <TableCell className="max-w-[360px]">
+                        {job.error ? (
+                          <span className="break-all text-xs text-danger">
+                            {job.error}
+                          </span>
+                        ) : job.test === "tool" && job.tool_calls.length ? (
+                          <span className="text-xs text-muted">
+                            {job.tool_calls.length} 个 tool_call
+                          </span>
+                        ) : job.content ? (
+                          <span className="line-clamp-2 break-all text-xs text-muted">
+                            {job.content}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-muted">—</span>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             </div>
           )}
         </SectionCard>
       </div>
     </>
-  );
-}
-
-function ToggleLine({
-  label,
-  hint,
-  checked,
-  onChange,
-}: {
-  label: string;
-  hint: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <div className="flex items-center justify-between gap-3 rounded-tile border border-border bg-canvas px-3 py-2.5">
-      <div>
-        <p className="text-13 text-ink">{label}</p>
-        <p className="mt-0.5 text-xs text-muted">{hint}</p>
-      </div>
-      <Switch checked={checked} onCheckedChange={onChange} />
-    </div>
   );
 }
