@@ -291,6 +291,12 @@ curl http://127.0.0.1:18792/v1/videos/generations \
 
 创建请求可带 `Idempotency-Key` 避免重试时重复生成。视频任务可用 `POST /v1/videos/generations/{id}/cancel` 取消，失败或取消后可用 `POST /v1/videos/generations/{id}/retry` 重试；带参考素材的任务需要重新提交。生成结果默认永久保留，设置 `TRAE_MOUTH_MEDIA_RETENTION_DAYS`（天）后由后台定期清理。
 
+### 管理面访问令牌
+
+后台「设置 → 访问令牌」可以创建 `tma_` 管理令牌，供脚本、CI 或外部面板调用管理接口。令牌分只读和管理员两种权限，明文只在创建时显示一次。
+
+外部面板用管理员令牌访问 `/api/keys`，可以创建、查询、改期和删除个人 `tm_` Key；令牌管理、管理员密码、账号导入、下游 Key 管理、设置、清日志和在线更新仍只接受浏览器会话。
+
 ---
 
 ## 配置
@@ -385,6 +391,10 @@ cd admin-web && npm ci && npm run build    # 前端；修改后必须重新构�
 ```
 
 Python / FastAPI / SQLite WAL；React / Vite / TypeScript / Tailwind。前端构建产物随仓库提交，无外部 CDN 依赖。
+
+## 致谢
+
+管理面访问令牌的权限模型参考了 WorkBuddy Manager 的设计。
 
 ## 许可证
 

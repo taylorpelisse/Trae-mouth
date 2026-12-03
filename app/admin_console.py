@@ -134,9 +134,11 @@ def create_admin_console_router(
     def current_admin(request: Request) -> str:
         token = request.cookies.get(SESSION_COOKIE, "")
         user_id = admin.get_session(token)
-        if not user_id:
-            raise HTTPException(status_code=401, detail="login required")
-        return user_id
+        if user_id:
+            return user_id
+        if getattr(request.state, "admin_token_id", None) is not None:
+            return f"token:{getattr(request.state, 'admin_token_name', '')}"
+        raise HTTPException(status_code=401, detail="login required")
 
     def settings_payload() -> dict[str, Any]:
         raw = {

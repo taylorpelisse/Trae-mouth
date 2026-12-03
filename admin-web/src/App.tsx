@@ -10,6 +10,7 @@ import { ModelsPage } from "./pages/models-page";
 import { KeysPage } from "./pages/keys-page";
 import { LogsPage } from "./pages/logs-page";
 import { SettingsPage } from "./pages/settings-page";
+import { AccessTokensPage } from "./pages/access-tokens-page";
 import { FeaturesPage } from "./pages/features-page";
 import { PlaygroundPage } from "./pages/playground-page";
 
@@ -72,6 +73,7 @@ export function App() {
         <Route path="/keys" element={<KeysPage />} />
         <Route path="/logs" element={<LogsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="/access-tokens" element={<AccessTokensPage />} />
         <Route path="/features" element={<FeaturesPage />} />
         <Route path="/playground" element={<PlaygroundPage />} />
       </Route>

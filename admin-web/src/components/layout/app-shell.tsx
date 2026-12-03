@@ -12,6 +12,7 @@ import {
   ScrollText,
   Search,
   Settings,
+  ShieldCheck,
   Users,
   Wand2,
 } from "lucide-react";
@@ -32,6 +33,7 @@ const NAV_ITEMS = [
   { path: "/keys", label: "密钥", icon: KeyRound },
   { path: "/logs", label: "日志", icon: ScrollText },
   { path: "/settings", label: "设置", icon: Settings },
+  { path: "/access-tokens", label: "访问令牌", icon: ShieldCheck },
   { path: "/features", label: "功能", icon: Wand2 },
   { path: "/playground", label: "测试台", icon: FlaskConical },
 ] as const;
@@ -266,6 +268,7 @@ function SearchDialog({
   const settings = [
     { label: "设置 / 行为开关", path: "/settings", keywords: "设置 行为开关 全局 ide 原生工具" },
     { label: "设置 / 并发与限流", path: "/settings", keywords: "并发 冷却 限流" },
+    { label: "访问令牌", path: "/access-tokens", keywords: "访问令牌 token tma 脚本 ci 面板" },
     { label: "功能 / 模型映射", path: "/features", keywords: "功能 模型映射 别名 alias" },
     { label: "测试台", path: "/playground", keywords: "测试 调试 playground" },
   ];

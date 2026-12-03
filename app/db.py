@@ -336,6 +336,27 @@ CREATE TABLE IF NOT EXISTS media_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_media_kind_created
     ON media_jobs(kind, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '',
+    last_used_at INTEGER,
+    last_used_ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_admin_tokens_prefix
+    ON admin_tokens(prefix);
+
+CREATE TABLE IF NOT EXISTS api_key_panel_ids (
+    panel_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key_id TEXT NOT NULL UNIQUE
+);
 """
 
 DEVICE_COLUMNS = {

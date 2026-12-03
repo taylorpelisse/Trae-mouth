@@ -58,6 +58,7 @@ from .admin_console import create_admin_console_router
 from .api.openai_routes import create_openai_router
 from .api import responses_routes
 from .api_keys import ApiKeyStore
+from .admin_tokens import AdminTokenStore, TOKEN_PREFIX, scope_to_role
 from .config import Config
 from .db import Database
 from . import import_handoff
@@ -76,7 +77,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -144,6 +145,32 @@ class ApiKeyCreateBody(BaseModel):
     quota_tokens: int = Field(default=0, ge=0)
     quota_requests: int = Field(default=0, ge=0)
     expires_at: Optional[int] = None
+
+
+class AccessTokenCreateBody(BaseModel):
+    name: str = ""
+    scope: str = "readonly"
+    expires_at: Optional[int] = None
+
+
+class AccessTokenPatchBody(BaseModel):
+    name: Optional[str] = None
+    scope: Optional[str] = None
+    enabled: Optional[bool] = None
+    expires_at: Optional[int] = None
+
+
+class CompatKeyCreateBody(BaseModel):
+    name: str = ""
+    expires_at: Optional[int] = None
+    max_ips: int = 0
+    quota_credit: int = 0
+
+
+class CompatKeyPatchBody(BaseModel):
+    name: Optional[str] = None
+    expires_at: Optional[int] = None
+    enabled: Optional[bool] = None
 
 
 class ModelHealthToggleBody(BaseModel):
@@ -604,6 +631,7 @@ def create_app(
     secrets = SecretBox(config.master_key)
     accounts = AccountStore(db, secrets, default_concurrency=config.default_concurrency)
     api_keys = ApiKeyStore(db)
+    admin_tokens = AdminTokenStore(db)
     media = MediaService(
         config=config,
         db=db,
@@ -710,6 +738,7 @@ def create_app(
     app.state.accounts = accounts
     app.state.admin = admin
     app.state.api_keys = api_keys
+    app.state.admin_tokens = admin_tokens
     app.state.media = media
     app.state.limiter = limiter
     app.state.refresher = refresher
@@ -731,10 +760,74 @@ def create_app(
     )
     app.state.account_router = account_router
 
+    def _admin_request_ip(request: Request) -> str:
+        host = request.client.host if request.client else ""
+        if config.trust_proxy:
+            forwarded = request.headers.get("x-forwarded-for", "")
+            if forwarded:
+                host = forwarded.split(",")[0].strip()
+        return host
+
+    def _admin_session_only(path: str, method: str) -> bool:
+        if path.startswith(
+            (
+                "/admin/api/access-tokens",
+                "/admin/api/keys",
+                "/admin/api/update",
+                "/admin/api/accounts/import",
+                "/admin/api/accounts/manual",
+            )
+        ):
+            return True
+        if path == "/admin/api/logs/clear":
+            return True
+        if path == "/admin/api/password":
+            return True
+        if path == "/admin/api/settings" and method not in {"GET", "HEAD"}:
+            return True
+        if path.startswith("/admin/api/admin"):
+            return True
+        if path.startswith("/admin/api/accounts/") and method == "DELETE":
+            return True
+        return False
+
     # -- middleware -----------------------------------------------------
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
         path = request.url.path
+        if path.startswith("/admin/api/"):
+            session_token = request.cookies.get(SESSION_COOKIE, "")
+            if not (session_token and admin.get_session(session_token)):
+                header = request.headers.get("authorization", "")
+                bearer = (
+                    header[7:].strip()
+                    if header.lower().startswith("bearer ")
+                    else ""
+                )
+                if bearer.startswith(TOKEN_PREFIX):
+                    record = admin_tokens.resolve(bearer)
+                    if record is None or not admin_tokens.usable(record):
+                        return JSONResponse(
+                            {"detail": "login required"}, status_code=401
+                        )
+                    request.state.admin_token_id = record["id"]
+                    request.state.admin_token_name = record["name"]
+                    request.state.admin_token_scope = record["scope"]
+                    admin_tokens.touch(record["id"], _admin_request_ip(request))
+                    if record["scope"] != "admin" and request.method not in {
+                        "GET",
+                        "HEAD",
+                        "OPTIONS",
+                    }:
+                        return JSONResponse(
+                            {"detail": "readonly token cannot write"},
+                            status_code=403,
+                        )
+                    if _admin_session_only(path, request.method):
+                        return JSONResponse(
+                            {"detail": "this endpoint requires an admin session"},
+                            status_code=403,
+                        )
         limit = int(getattr(config, "max_request_bytes", 0) or 0)
         if limit > 0 and request.method in {"POST", "PUT", "PATCH"}:
             raw_length = request.headers.get("content-length", "")
@@ -753,6 +846,7 @@ def create_app(
             path.startswith("/admin/api/")
             and request.method in {"POST", "PATCH", "DELETE"}
             and path not in {"/admin/api/login", "/admin/api/setup"}
+            and getattr(request.state, "admin_token_id", None) is None
         ):
             cookie = request.cookies.get(CSRF_COOKIE, "")
             header = request.headers.get("x-csrf-token", "")
@@ -776,9 +870,22 @@ def create_app(
     def current_admin(request: Request) -> str:
         token = request.cookies.get(SESSION_COOKIE, "")
         user_id = admin.get_session(token)
-        if not user_id:
-            raise HTTPException(status_code=401, detail="login required")
-        return user_id
+        if user_id:
+            return user_id
+        if getattr(request.state, "admin_token_id", None) is not None:
+            return f"token:{getattr(request.state, 'admin_token_name', '')}"
+        raise HTTPException(status_code=401, detail="login required")
+
+    def require_admin_api_token(request: Request) -> dict[str, Any]:
+        header = request.headers.get("authorization", "")
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        record = admin_tokens.resolve(token)
+        if record is None or not admin_tokens.usable(record):
+            raise HTTPException(status_code=401, detail="invalid admin token")
+        if record["scope"] != "admin":
+            raise HTTPException(status_code=403, detail="admin scope required")
+        admin_tokens.touch(record["id"], _admin_request_ip(request))
+        return record
 
     # -- pages ----------------------------------------------------------
     @app.exception_handler(RequestValidationError)
@@ -1694,6 +1801,159 @@ def create_app(
             raise HTTPException(status_code=404, detail="api key not found")
         api_keys.delete(key_id)
         admin.audit(user_id, "key_delete", key_id)
+        return {"ok": True}
+
+    # -- admin access tokens / panel compatibility -----------------------
+    @app.get("/admin/api/access-tokens")
+    def list_access_tokens(_: str = Depends(current_admin)) -> dict[str, Any]:
+        return {"ok": True, "items": admin_tokens.list()}
+
+    @app.post("/admin/api/access-tokens")
+    def create_access_token(
+        body: AccessTokenCreateBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="令牌名称不能为空")
+        record = admin_tokens.create(
+            name=name,
+            scope=body.scope,
+            expires_at=body.expires_at,
+            created_by=user_id,
+        )
+        admin.audit(user_id, "access_token_create", record["name"])
+        return {"ok": True, **record}
+
+    @app.patch("/admin/api/access-tokens/{token_id}")
+    def update_access_token(
+        token_id: int,
+        body: AccessTokenPatchBody,
+        user_id: str = Depends(current_admin),
+    ) -> dict[str, Any]:
+        fields = body.model_dump(exclude_unset=True)
+        if "name" in fields and not str(fields["name"] or "").strip():
+            raise HTTPException(status_code=400, detail="令牌名称不能为空")
+        record = admin_tokens.update(token_id, fields)
+        if record is None:
+            raise HTTPException(status_code=404, detail="令牌不存在")
+        admin.audit(user_id, "access_token_update", str(token_id))
+        return {"ok": True, **record}
+
+    @app.delete("/admin/api/access-tokens/{token_id}")
+    def delete_access_token(
+        token_id: int, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        if not admin_tokens.delete(token_id):
+            raise HTTPException(status_code=404, detail="令牌不存在")
+        admin.audit(user_id, "access_token_delete", str(token_id))
+        return {"ok": True}
+
+    def _panel_id_for(key_id: str) -> int:
+        with db.tx() as conn:
+            row = conn.execute(
+                "SELECT panel_id FROM api_key_panel_ids WHERE key_id = ?",
+                (key_id,),
+            ).fetchone()
+            if row is not None:
+                return int(row["panel_id"])
+            cursor = conn.execute(
+                "INSERT INTO api_key_panel_ids(key_id) VALUES(?)", (key_id,)
+            )
+            return int(cursor.lastrowid)
+
+    def _key_id_for_panel(panel_id: int) -> str:
+        with db.read() as conn:
+            row = conn.execute(
+                "SELECT key_id FROM api_key_panel_ids WHERE panel_id = ?",
+                (int(panel_id),),
+            ).fetchone()
+        return str(row["key_id"]) if row else ""
+
+    def _drop_panel_id(panel_id: int) -> None:
+        with db.tx() as conn:
+            conn.execute(
+                "DELETE FROM api_key_panel_ids WHERE panel_id = ?",
+                (int(panel_id),),
+            )
+
+    @app.get("/api/keys")
+    def compat_list_keys(
+        _: dict[str, Any] = Depends(require_admin_api_token),
+    ) -> list[dict[str, Any]]:
+        with db.read() as conn:
+            rows = conn.execute(
+                "SELECT id, name, prefix, disabled, expires_at, created_at, "
+                "last_used_at FROM api_keys ORDER BY rowid"
+            ).fetchall()
+        return [
+            {
+                "id": _panel_id_for(str(row["id"])),
+                "name": str(row["name"]),
+                "prefix": str(row["prefix"]),
+                "enabled": not bool(row["disabled"]),
+                "expires_at": int(row["expires_at"]) if row["expires_at"] else None,
+                "created_at": int(row["created_at"]),
+                "last_used_at": int(row["last_used_at"])
+                if row["last_used_at"]
+                else None,
+            }
+            for row in rows
+        ]
+
+    @app.post("/api/keys")
+    def compat_create_key(
+        body: CompatKeyCreateBody,
+        token: dict[str, Any] = Depends(require_admin_api_token),
+    ) -> dict[str, Any]:
+        name = body.name.strip()[:64]
+        if not name:
+            raise HTTPException(status_code=400, detail="密钥名称不能为空")
+        record, plaintext = api_keys.create(
+            name=name,
+            note="created by panel token",
+            expires_at=body.expires_at,
+        )
+        admin.audit(f"token:{token['name']}", "key_create", f"{record.id} {record.name}")
+        return {
+            "id": _panel_id_for(record.id),
+            "name": record.name,
+            "key": plaintext,
+            "prefix": record.prefix,
+            "expires_at": record.expires_at,
+        }
+
+    @app.patch("/api/keys/{key_id}")
+    def compat_update_key(
+        key_id: int,
+        body: CompatKeyPatchBody,
+        token: dict[str, Any] = Depends(require_admin_api_token),
+    ) -> dict[str, Any]:
+        internal_id = _key_id_for_panel(key_id)
+        if not internal_id:
+            raise HTTPException(status_code=404, detail="密钥不存在")
+        fields = body.model_dump(exclude_unset=True)
+        if "enabled" in fields:
+            fields["disabled"] = not bool(fields.pop("enabled"))
+        updated = api_keys.update(internal_id, fields)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="密钥不存在")
+        admin.audit(f"token:{token['name']}", "key_update", str(key_id))
+        return {"id": int(key_id), "name": updated.name, "expires_at": updated.expires_at}
+
+    @app.delete("/api/keys/{key_id}")
+    def compat_delete_key(
+        key_id: int,
+        token: dict[str, Any] = Depends(require_admin_api_token),
+    ) -> dict[str, Any]:
+        internal_id = _key_id_for_panel(key_id)
+        if not internal_id:
+            raise HTTPException(status_code=404, detail="密钥不存在")
+        if api_keys.get(internal_id) is None:
+            _drop_panel_id(key_id)
+            raise HTTPException(status_code=404, detail="密钥不存在")
+        api_keys.delete(internal_id)
+        _drop_panel_id(key_id)
+        admin.audit(f"token:{token['name']}", "key_delete", str(key_id))
         return {"ok": True}
 
     # -- usage -----------------------------------------------------------
