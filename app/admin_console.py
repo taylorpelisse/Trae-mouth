@@ -39,6 +39,8 @@ class ModelAliasesBody(BaseModel):
 class ImageGenerationBody(BaseModel):
     prompt: str = ""
     size: str = "1024x1024"
+    watermark: bool = False
+    reference_ids: list[str] = Field(default_factory=list)
 
 
 class VideoGenerationBody(BaseModel):
@@ -46,6 +48,9 @@ class VideoGenerationBody(BaseModel):
     resolution: str = "720p"
     ratio: str = "adaptive"
     duration: int = 5
+    watermark: bool = False
+    reference_image_ids: list[str] = Field(default_factory=list)
+    reference_video_id: str = ""
 
 
 class PlaygroundBody(BaseModel):
@@ -1229,6 +1234,19 @@ def create_admin_console_router(
         admin.audit(user_id, "feature_model_aliases", f"{len(items)} aliases")
         return {"ok": True, "items": items, "count": len(items)}
 
+    @router.post("/features/media/upload")
+    async def media_upload(
+        request: Request,
+        kind: str = "image",
+        user_id: str = Depends(current_admin),
+    ) -> dict[str, Any]:
+        try:
+            info = media.save_upload(kind, await request.body())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, "feature_media_upload", f"{kind} {info['id']}")
+        return {"ok": True, **info}
+
     @router.get("/features/image-generation")
     def image_generation_history(
         _: str = Depends(current_admin),
@@ -1246,8 +1264,21 @@ def create_admin_console_router(
         size = body.size.strip()
         if size not in media_gen.IMAGE_SIZES:
             raise HTTPException(status_code=400, detail="不支持的图片尺寸")
+        if len(body.reference_ids) > media_gen.MAX_IMAGE_REFS:
+            raise HTTPException(status_code=400, detail="最多上传 2 张参考图")
+        if size == media_gen.IMAGE_STANDARD_SIZE and (
+            body.watermark or body.reference_ids
+        ):
+            raise HTTPException(
+                status_code=400, detail="标准 1024×1024 不支持参考图或水印，请选择高清尺寸"
+            )
         try:
-            job = media.start_image(prompt, size)
+            job = media.start_image(
+                prompt,
+                size,
+                watermark=body.watermark,
+                reference_ids=body.reference_ids,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         admin.audit(user_id, "feature_image_generate", job["id"])
@@ -1275,8 +1306,18 @@ def create_admin_console_router(
             raise HTTPException(status_code=400, detail="不支持的视频比例")
         if int(body.duration) not in media_gen.VIDEO_DURATIONS:
             raise HTTPException(status_code=400, detail="不支持的视频时长")
+        if len(body.reference_image_ids) > media_gen.MAX_VIDEO_REFS:
+            raise HTTPException(status_code=400, detail="最多上传 2 张参考图")
         try:
-            job = media.start_video(prompt, resolution, ratio, int(body.duration))
+            job = media.start_video(
+                prompt,
+                resolution,
+                ratio,
+                int(body.duration),
+                watermark=body.watermark,
+                image_ids=body.reference_image_ids,
+                video_id=body.reference_video_id,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         admin.audit(user_id, "feature_video_generate", job["id"])

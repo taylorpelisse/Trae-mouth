@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import time
 
 import httpx
@@ -10,8 +11,14 @@ from fastapi.testclient import TestClient
 
 from app.accounts import importer
 from app.main import create_app
-from app.media_gen import VIDEO_DURATIONS, VIDEO_RESOLUTIONS, image_sign
+from app.media_gen import (
+    VIDEO_DURATIONS,
+    VIDEO_RESOLUTIONS,
+    _mp4_duration_ms,
+    image_sign,
+)
 from app.security import now_ts
+from app.upstream import ide_upload
 from tests.conftest import auth_payload
 from tests.test_api import setup_admin
 
@@ -20,8 +27,14 @@ def _jpeg() -> bytes:
     return b"\xff\xd8\xff\xe0" + b"0" * 200
 
 
-def _mp4() -> bytes:
-    return b"\x00\x00\x00\x20ftypisom" + b"0" * 200
+def _mp4(duration_ms: int = 0) -> bytes:
+    ftyp = b"\x00\x00\x00\x0cftypisom"
+    if not duration_ms:
+        return ftyp + b"0" * 200
+    body = b"\x00" * 12 + struct.pack(">I", 1000) + struct.pack(">I", duration_ms)
+    body += b"\x00" * 80
+    mvhd = struct.pack(">I", len(body) + 8) + b"mvhd" + body
+    return ftyp + struct.pack(">I", len(mvhd) + 8) + b"moov" + mvhd
 
 
 def _add_account(app) -> None:
@@ -120,7 +133,17 @@ def test_video_generation_api_records_observed_credit(config) -> None:
         _add_account(app)
         media = app.state.media
 
-        async def fake_video(job_id, account, prompt, resolution, ratio, duration):
+        async def fake_video(
+            job_id,
+            account,
+            prompt,
+            resolution,
+            ratio,
+            duration,
+            watermark=False,
+            image_refs=None,
+            video_ref=None,
+        ):
             folder = media.root / "videos"
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{job_id}.mp4"
@@ -237,11 +260,230 @@ def test_high_res_image_uses_tool_endpoint_and_observed_billing(config) -> None:
         assert job["billing_type"] == "observed"
         assert job["credits"] == 20.02
         assert job["params"]["size"] == "4096x4096"
-        assert bodies == [{"prompt": "a cat", "image_size": "4096x4096"}]
+        assert bodies == [
+            {"prompt": "a cat", "image_size": "4096x4096", "watermark": False}
+        ]
 
         media = client.get(f"/admin/api/features/media/{job_id}", headers=headers)
         assert media.status_code == 200
         assert media.content == _jpeg()
+
+
+def test_image_reference_watermark_and_upload(config, monkeypatch) -> None:
+    balances = [100.0, 89.98]
+    bodies: list[dict] = []
+
+    async def fake_upload(*args, **kwargs):
+        return "ref-image"
+
+    monkeypatch.setattr(ide_upload, "upload_image", fake_upload)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"total_balance": balances.pop(0)}},
+            )
+        if path == "/api/ide/v1/tool_text_to_image":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={"message": "success", "uri": "tos-cn-test/gen_image/ref"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            return httpx.Response(
+                200,
+                json={
+                    "url_map": {
+                        "tos-cn-test/gen_image/ref": "https://cdn.example/ref.jpg"
+                    }
+                },
+            )
+        if request.url.host == "cdn.example":
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        media = app.state.media
+
+        uploaded = client.post(
+            "/admin/api/features/media/upload?kind=image",
+            content=_jpeg(),
+            headers={**headers, "Content-Type": "image/jpeg"},
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        reference_id = uploaded.json()["id"]
+        assert list(media.uploads.glob(reference_id + "*"))
+
+        created = client.post(
+            "/admin/api/features/image-generation",
+            json={
+                "prompt": "a cat",
+                "size": "2048x2048",
+                "watermark": True,
+                "reference_ids": [reference_id],
+            },
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job_id = created.json()["job"]["id"]
+
+        job = _wait_job(client, headers, "image", job_id)
+        assert job["status"] == "succeeded", job
+        assert job["params"]["watermark"] is True
+        assert job["params"]["ref_count"] == 1
+        assert job["billing_type"] == "observed"
+        assert job["credits"] == 10.02
+        assert bodies == [
+            {
+                "prompt": "a cat",
+                "image_size": "2048x2048",
+                "watermark": True,
+                "image_urls": ["ref-image"],
+            }
+        ]
+        assert not list(media.uploads.glob(reference_id + "*"))
+
+
+def test_video_reference_watermark_request(config, monkeypatch) -> None:
+    balances = [100.0, 28.37]
+    bodies: list[dict] = []
+
+    async def fake_upload_image(*args, **kwargs):
+        return "ref-image"
+
+    async def fake_upload_video(*args, **kwargs):
+        return "ref-video"
+
+    monkeypatch.setattr(ide_upload, "upload_image", fake_upload_image)
+    monkeypatch.setattr(ide_upload, "upload_video", fake_upload_video)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"total_balance": balances.pop(0)}},
+            )
+        if path == "/api/ide/v1/tool_text_to_video_stream":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                text=(
+                    'event: result\n'
+                    'data: {"uri":"tos-video","last_frame_url":"tos-frame"}\n\n'
+                    'event: done\n'
+                    'data: {"finish_reason":"stop"}\n\n'
+                ),
+                headers={"content-type": "text/event-stream"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            return httpx.Response(
+                200,
+                json={
+                    "url_map": {
+                        "tos-video": "https://cdn.example/video.mp4",
+                        "tos-frame": "https://cdn.example/frame.jpg",
+                    }
+                },
+            )
+        if request.url.host == "cdn.example":
+            if request.url.path.endswith(".mp4"):
+                return httpx.Response(
+                    200, content=_mp4(), headers={"content-type": "video/mp4"}
+                )
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        media = app.state.media
+
+        image = client.post(
+            "/admin/api/features/media/upload?kind=image",
+            content=_jpeg(),
+            headers={**headers, "Content-Type": "image/jpeg"},
+        ).json()
+        video = client.post(
+            "/admin/api/features/media/upload?kind=video",
+            content=_mp4(5088),
+            headers={**headers, "Content-Type": "video/mp4"},
+        ).json()
+
+        created = client.post(
+            "/admin/api/features/video-generation",
+            json={
+                "prompt": "a cat walking",
+                "resolution": "480p",
+                "ratio": "adaptive",
+                "duration": 5,
+                "watermark": True,
+                "reference_image_ids": [image["id"]],
+                "reference_video_id": video["id"],
+            },
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job_id = created.json()["job"]["id"]
+
+        job = _wait_job(client, headers, "video", job_id)
+        assert job["status"] == "succeeded", job
+        assert job["params"]["watermark"] is True
+        assert job["params"]["ref_count"] == 1
+        assert job["params"]["video_ref"] is True
+        assert job["billing_type"] == "observed"
+        assert job["credits"] == 71.63
+        assert bodies == [
+            {
+                "prompt": "a cat walking",
+                "resolution": "480p",
+                "ratio": "adaptive",
+                "duration": 5,
+                "watermark": True,
+                "image_urls": ["ref-image"],
+                "video_urls": ["ref-video"],
+                "total_input_video_duration_ms": 5088,
+            }
+        ]
+        assert not list(media.uploads.glob(image["id"] + "*"))
+        assert not list(media.uploads.glob(video["id"] + "*"))
+
+
+def test_standard_image_rejects_watermark_and_references(config) -> None:
+    app = create_app(config, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        for body in (
+            {"prompt": "a cat", "size": "1024x1024", "watermark": True},
+            {
+                "prompt": "a cat",
+                "size": "1024x1024",
+                "reference_ids": ["0" * 32],
+            },
+        ):
+            response = client.post(
+                "/admin/api/features/image-generation", json=body, headers=headers
+            )
+            assert response.status_code == 400
+            assert "不支持参考图或水印" in response.json()["detail"]
+
+
+def test_mp4_duration_parser() -> None:
+    assert _mp4_duration_ms(_mp4(5088)) == 5088
+    assert _mp4_duration_ms(_mp4()) == 0
 
 
 def test_video_duration_and_resolution_options() -> None:

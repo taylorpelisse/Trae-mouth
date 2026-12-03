@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -25,7 +26,7 @@ from .api_keys import ApiKeyStore
 from .config import Config
 from .db import Database
 from .security import now_ts
-from .upstream import activity
+from .upstream import activity, ide_upload
 from .upstream.catalog import ide_headers
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,12 @@ IMAGE_SIZES = (
 VIDEO_RESOLUTIONS = ("480p", "720p")
 VIDEO_RATIOS = ("adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
 VIDEO_DURATIONS = (5, 10, 15, 20)
+MAX_IMAGE_REFS = 2
+MAX_VIDEO_REFS = 2
+UPLOAD_LIMITS = {
+    "image": 15 * 1024 * 1024,
+    "video": 100 * 1024 * 1024,
+}
 
 
 def image_sign(prompt: str, size: str) -> str:
@@ -85,6 +92,90 @@ def _find_uri(node: Any) -> str:
             if found:
                 return found
     return ""
+
+
+def _image_mime(body: bytes) -> str:
+    if body[:4] == b"\x89PNG":
+        return "image/png"
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+        return "image/webp"
+    if body[:6] in {b"GIF87a", b"GIF89a"}:
+        return "image/gif"
+    return "image/jpeg"
+
+
+def _upload_meta(kind: str, raw: bytes) -> tuple[str, str]:
+    if kind == "image":
+        if not (
+            raw[:4] == b"\x89PNG"
+            or raw[:2] == b"\xff\xd8"
+            or (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+            or raw[:6] in {b"GIF87a", b"GIF89a"}
+        ):
+            raise ValueError("参考图只支持 PNG/JPEG/WebP/GIF")
+        mime = _image_mime(raw)
+        suffix = {
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(mime, ".jpg")
+        return mime, suffix
+    if kind == "video":
+        if len(raw) >= 12 and raw[4:8] == b"ftyp":
+            return "video/mp4", ".mp4"
+        raise ValueError("参考视频只支持 MP4")
+    raise ValueError("不支持的参考文件类型")
+
+
+def _mp4_duration_ms(raw: bytes) -> int:
+    """读取 MP4 ``moov/mvhd`` 的时长，返回毫秒；解析失败返回 0。"""
+
+    def atoms(start: int, end: int):
+        pos = start
+        while pos + 8 <= end:
+            size = int.from_bytes(raw[pos:pos + 4], "big")
+            kind = raw[pos + 4:pos + 8]
+            header = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = int.from_bytes(raw[pos + 8:pos + 16], "big")
+                header = 16
+            elif size == 0:
+                size = end - pos
+            if size < header or pos + size > end:
+                break
+            yield kind, pos + header, pos + size
+            pos += size
+
+    def find(start: int, end: int, wanted: bytes) -> Optional[tuple[int, int]]:
+        for kind, body_start, body_end in atoms(start, end):
+            if kind == wanted:
+                return body_start, body_end
+            if kind in {b"moov", b"trak", b"mdia"}:
+                found = find(body_start, body_end, wanted)
+                if found:
+                    return found
+        return None
+
+    box = find(0, len(raw), b"mvhd")
+    if box is None:
+        return 0
+    start, end = box
+    version = raw[start] if start < end else 0
+    if version == 1:
+        if start + 32 > end:
+            return 0
+        timescale = int.from_bytes(raw[start + 20:start + 24], "big")
+        duration = int.from_bytes(raw[start + 24:start + 32], "big")
+    else:
+        if start + 20 > end:
+            return 0
+        timescale = int.from_bytes(raw[start + 12:start + 16], "big")
+        duration = int.from_bytes(raw[start + 16:start + 20], "big")
+    if timescale <= 0 or duration <= 0:
+        return 0
+    return int(duration * 1000 / timescale)
 
 
 def _balance(payload: Any) -> Optional[float]:
@@ -218,6 +309,12 @@ class MediaService:
         self.transport = transport
         self.store = MediaStore(db)
         self.root = Path(config.data_dir) / "media"
+        self.uploads = self.root / "uploads"
+        try:
+            self.uploads.mkdir(parents=True, exist_ok=True)
+            self._cleanup_uploads()
+        except OSError:
+            logger.debug("failed to prepare media upload directory", exc_info=True)
         try:
             self.store.fail_stale()
         except Exception:  # noqa: BLE001
@@ -225,28 +322,115 @@ class MediaService:
         self._busy: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
 
+    # ---------- 参考文件 ----------
+
+    def _cleanup_uploads(self, max_age: int = 6 * 3600) -> None:
+        cutoff = time.time() - max_age
+        for path in self.uploads.glob("*"):
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("failed to remove stale upload %s", path, exc_info=True)
+
+    def save_upload(self, kind: str, raw: bytes) -> dict[str, Any]:
+        limit = UPLOAD_LIMITS.get(kind)
+        if limit is None:
+            raise ValueError("不支持的参考文件类型")
+        if not raw:
+            raise ValueError("参考文件为空")
+        if len(raw) > limit:
+            raise ValueError(f"参考文件不能超过 {limit // (1024 * 1024)} MB")
+        _, suffix = _upload_meta(kind, raw)
+        upload_id = uuid.uuid4().hex
+        self.uploads.mkdir(parents=True, exist_ok=True)
+        (self.uploads / f"{upload_id}{suffix}").write_bytes(raw)
+        return {"id": upload_id, "kind": kind, "size": len(raw)}
+
+    def _upload_path(self, upload_id: str) -> Optional[Path]:
+        if len(upload_id) != 32 or any(c not in "0123456789abcdef" for c in upload_id):
+            return None
+        for suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov"):
+            path = self.uploads / f"{upload_id}{suffix}"
+            if path.exists():
+                return path
+        return None
+
+    def _resolve_uploads(self, upload_ids: list[str], kind: str) -> list[Path]:
+        limit = MAX_IMAGE_REFS if kind == "image" else MAX_VIDEO_REFS
+        if len(upload_ids) > limit:
+            raise RuntimeError(f"最多上传 {limit} 个参考文件")
+        paths = []
+        for upload_id in upload_ids:
+            path = self._upload_path(upload_id)
+            if path is None:
+                raise RuntimeError("参考文件已失效，请重新上传")
+            paths.append(path)
+        return paths
+
+    def _drop_uploads(self, paths: list[Path]) -> None:
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("failed to remove upload %s", path, exc_info=True)
+
     # ---------- 对外 ----------
 
-    def start_image(self, prompt: str, size: str) -> dict[str, Any]:
-        account = self._pick_account()
+    def start_image(
+        self,
+        prompt: str,
+        size: str,
+        *,
+        watermark: bool = False,
+        reference_ids: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        refs = self._resolve_uploads(reference_ids or [], "image")
+        try:
+            account = self._pick_account()
+        except BaseException:
+            self._drop_uploads(refs)
+            raise
         self._busy.add(account.id)
         try:
             job = self.store.create(
                 kind="image",
                 prompt=prompt,
-                params={"size": size},
+                params={
+                    "size": size,
+                    "watermark": bool(watermark),
+                    "ref_count": len(refs),
+                },
                 account_id=account.id,
             )
-            self._spawn(self._run_image(job["id"], account, prompt, size))
+            self._spawn(
+                self._run_image(job["id"], account, prompt, size, watermark, refs)
+            )
             return job
         except BaseException:
             self._busy.discard(account.id)
+            self._drop_uploads(refs)
             raise
 
     def start_video(
-        self, prompt: str, resolution: str, ratio: str, duration: int
+        self,
+        prompt: str,
+        resolution: str,
+        ratio: str,
+        duration: int,
+        *,
+        watermark: bool = False,
+        image_ids: Optional[list[str]] = None,
+        video_id: str = "",
     ) -> dict[str, Any]:
-        account = self._pick_account()
+        images = self._resolve_uploads(image_ids or [], "image")
+        videos = self._resolve_uploads([video_id] if video_id else [], "video")
+        video_ref = videos[0] if videos else None
+        try:
+            account = self._pick_account()
+        except BaseException:
+            self._drop_uploads(images + videos)
+            raise
         self._busy.add(account.id)
         try:
             job = self.store.create(
@@ -256,17 +440,29 @@ class MediaService:
                     "resolution": resolution,
                     "ratio": ratio,
                     "duration": duration,
+                    "watermark": bool(watermark),
+                    "ref_count": len(images),
+                    "video_ref": bool(video_ref),
                 },
                 account_id=account.id,
             )
             self._spawn(
                 self._run_video(
-                    job["id"], account, prompt, resolution, ratio, duration
+                    job["id"],
+                    account,
+                    prompt,
+                    resolution,
+                    ratio,
+                    duration,
+                    watermark,
+                    images,
+                    video_ref,
                 )
             )
             return job
         except BaseException:
             self._busy.discard(account.id)
+            self._drop_uploads(images + videos)
             raise
 
     def public(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -368,7 +564,13 @@ class MediaService:
             return None
 
     async def _run_image(
-        self, job_id: str, account: Any, prompt: str, size: str
+        self,
+        job_id: str,
+        account: Any,
+        prompt: str,
+        size: str,
+        watermark: bool,
+        refs: list[Path],
     ) -> None:
         started = time.time()
         self.store.update(job_id, status=STATUS_RUNNING, model=IMAGE_MODEL)
@@ -376,9 +578,28 @@ class MediaService:
         before_balance: Optional[float] = None
         upstream_uri = ""
         try:
+            if size == IMAGE_STANDARD_SIZE and (watermark or refs):
+                raise RuntimeError("标准尺寸不支持参考图或水印")
             headers, device, token = self._headers(
                 account, "image/avif,image/webp,image/png,image/*,*/*;q=0.8"
             )
+            resource_ids: list[str] = []
+            for path in refs:
+                raw = path.read_bytes()
+                mime, _ = _upload_meta("image", raw)
+                data_url = "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
+                resource_id = await ide_upload.upload_image(
+                    self.config,
+                    token,
+                    account.user_id,
+                    device,
+                    data_url,
+                    account_id=account.id,
+                    transport=self.transport,
+                )
+                if not resource_id:
+                    raise RuntimeError("参考图上传失败")
+                resource_ids.append(resource_id)
             if high_res:
                 before_balance = await self._credit_snapshot(
                     token, device, "before image"
@@ -395,9 +616,16 @@ class MediaService:
                     if high_res:
                         json_headers = dict(headers)
                         json_headers["Content-Type"] = "application/json"
+                        payload = {
+                            "prompt": prompt,
+                            "image_size": size,
+                            "watermark": bool(watermark),
+                        }
+                        if resource_ids:
+                            payload["image_urls"] = resource_ids
                         resp = await client.post(
                             f"{base}/api/ide/v1/tool_text_to_image",
-                            json={"prompt": prompt, "image_size": size},
+                            json=payload,
                             headers=json_headers,
                         )
                         if resp.status_code in (404, 405, 410, 501):
@@ -541,6 +769,7 @@ class MediaService:
             self._fail(job_id, account, IMAGE_MODEL, IMAGE_ENDPOINT, started, exc)
         finally:
             self._busy.discard(account.id)
+            self._drop_uploads(refs)
 
     async def _run_video(
         self,
@@ -550,6 +779,9 @@ class MediaService:
         resolution: str,
         ratio: str,
         duration: int,
+        watermark: bool,
+        image_refs: list[Path],
+        video_ref: Optional[Path],
     ) -> None:
         started = time.time()
         self.store.update(job_id, status=STATUS_RUNNING, model=VIDEO_MODEL)
@@ -564,9 +796,59 @@ class MediaService:
                 )
             except Exception:  # noqa: BLE001
                 logger.debug("credit snapshot before video failed", exc_info=True)
+            image_ids: list[str] = []
+            for path in image_refs:
+                raw = path.read_bytes()
+                mime, _ = _upload_meta("image", raw)
+                data_url = (
+                    "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
+                )
+                resource_id = await ide_upload.upload_image(
+                    self.config,
+                    token,
+                    account.user_id,
+                    device,
+                    data_url,
+                    account_id=account.id,
+                    transport=self.transport,
+                )
+                if not resource_id:
+                    raise RuntimeError("参考图上传失败")
+                image_ids.append(resource_id)
+            video_id = ""
+            video_duration_ms = 0
+            if video_ref is not None:
+                raw = video_ref.read_bytes()
+                mime, _ = _upload_meta("video", raw)
+                video_id = await ide_upload.upload_video(
+                    self.config,
+                    token,
+                    account.user_id,
+                    device,
+                    raw,
+                    mime=mime,
+                    account_id=account.id,
+                    transport=self.transport,
+                )
+                if not video_id:
+                    raise RuntimeError("参考视频上传失败")
+                video_duration_ms = _mp4_duration_ms(raw)
             result: Optional[dict[str, Any]] = None
             last_error = ""
             base_used = ""
+            body: dict[str, Any] = {
+                "prompt": prompt,
+                "resolution": resolution,
+                "ratio": ratio,
+                "duration": duration,
+                "watermark": bool(watermark),
+            }
+            if image_ids:
+                body["image_urls"] = image_ids
+            if video_id:
+                body["video_urls"] = [video_id]
+                if video_duration_ms > 0:
+                    body["total_input_video_duration_ms"] = video_duration_ms
             async with httpx.AsyncClient(
                 transport=self.transport,
                 timeout=httpx.Timeout(30, read=300),
@@ -576,12 +858,7 @@ class MediaService:
                     async with client.stream(
                         "POST",
                         f"{base}/api/ide/v1/tool_text_to_video_stream",
-                        json={
-                            "prompt": prompt,
-                            "resolution": resolution,
-                            "ratio": ratio,
-                            "duration": duration,
-                        },
+                        json=body,
                         headers=headers,
                     ) as resp:
                         if resp.status_code in (404, 405, 410, 501):
@@ -715,6 +992,7 @@ class MediaService:
             self._fail(job_id, account, VIDEO_MODEL, VIDEO_ENDPOINT, started, exc)
         finally:
             self._busy.discard(account.id)
+            self._drop_uploads(image_refs + ([video_ref] if video_ref else []))
 
     def _fail(
         self,

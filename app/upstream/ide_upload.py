@@ -287,3 +287,36 @@ async def upload_image(
         client=client,
     )
 
+
+async def upload_video(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    raw: bytes,
+    *,
+    mime: str = "video/mp4",
+    account_id: str = "",
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> str:
+    """上传一段参考视频并返回上游引用编号；失败返回空串。"""
+
+    if not raw:
+        return ""
+    suffix = ".mov" if "quicktime" in mime else ".mp4"
+    return await _upload_resource(
+        config,
+        token,
+        user_id,
+        device,
+        mime or "video/mp4",
+        raw,
+        target=f"{uuid.uuid4().hex}{suffix}",
+        biz_type="video",
+        kind="video",
+        account_id=account_id,
+        transport=transport,
+        client=client,
+    )
+

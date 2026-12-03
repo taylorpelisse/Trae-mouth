@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRightLeft,
@@ -12,9 +12,10 @@ import {
   Trash2,
   Users,
   Wand2,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { apiDelete, apiGet, apiPatch, apiPost } from "../lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "../lib/api";
 import type {
   Account,
   AdminModel,
@@ -38,6 +39,7 @@ import { EmptyState, PageHeader } from "../components/ui/feedback";
 import { IconAction } from "../components/ui/icon-action";
 import { SegmentedControl } from "../components/ui/segmented";
 import { Input, Textarea } from "../components/ui/input";
+import { Label } from "../components/ui/label";
 import {
   Select,
   SelectContent,
@@ -348,10 +350,55 @@ function jobStatusVariant(
   return "warning";
 }
 
+async function uploadFeatureMedia(file: File, kind: "image" | "video") {
+  const result = await apiUpload<{ ok: boolean; id: string }>(
+    `/features/media/upload?kind=${kind}`,
+    file,
+    {
+      contentType:
+        file.type || (kind === "image" ? "image/jpeg" : "video/mp4"),
+    },
+  );
+  return result.id;
+}
+
+function FileChips({
+  files,
+  onRemove,
+}: {
+  files: File[];
+  onRemove: (index: number) => void;
+}) {
+  if (!files.length) return null;
+  return (
+    <div className="flex flex-wrap gap-2">
+      {files.map((file, index) => (
+        <span
+          key={`${file.name}-${index}`}
+          className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-canvas px-2.5 py-1 text-xs text-muted"
+        >
+          <span className="max-w-48 truncate">{file.name}</span>
+          <button
+            type="button"
+            className="rounded-full p-0.5 hover:bg-border"
+            aria-label={`移除 ${file.name}`}
+            onClick={() => onRemove(index)}
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function ImageGenerationPanel() {
   const queryClient = useQueryClient();
   const [prompt, setPrompt] = useState("");
   const [size, setSize] = useState("1024x1024");
+  const [watermark, setWatermark] = useState(false);
+  const [refs, setRefs] = useState<File[]>([]);
+  const refInput = useRef<HTMLInputElement>(null);
 
   const historyQuery = useQuery({
     queryKey: ["admin", "feature", "image-generation"],
@@ -365,13 +412,23 @@ function ImageGenerationPanel() {
   );
 
   const startMutation = useMutation({
-    mutationFn: () =>
-      apiPost<{ ok: boolean; job: MediaJob }>("/features/image-generation", {
-        prompt: prompt.trim(),
-        size,
-      }),
+    mutationFn: async () => {
+      const referenceIds = await Promise.all(
+        refs.map((file) => uploadFeatureMedia(file, "image")),
+      );
+      return apiPost<{ ok: boolean; job: MediaJob }>(
+        "/features/image-generation",
+        {
+          prompt: prompt.trim(),
+          size,
+          watermark,
+          reference_ids: referenceIds,
+        },
+      );
+    },
     onSuccess: () => {
       toast.success("已开始生成图片");
+      setRefs([]);
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "image-generation"],
       });
@@ -401,7 +458,7 @@ function ImageGenerationPanel() {
           下，只有手动删除才会清理。
         </p>
         <p className="mt-1 text-xs text-muted">
-          1024×1024 走标准接口，实测未扣积分；2K/4K 走高清接口，按实际尺寸生成并扣积分。
+          1024×1024 走标准接口，实测未扣积分；2K/4K 走高清接口，支持参考图和水印，按实际尺寸生成并扣积分。
         </p>
       </div>
 
@@ -411,6 +468,12 @@ function ImageGenerationPanel() {
           onChange={(event) => setPrompt(event.target.value)}
           placeholder="描述要生成的图片，例如：一只戴帽子的橘猫，扁平插画风格"
           aria-label="图片提示词"
+        />
+        <FileChips
+          files={refs}
+          onRemove={(index) =>
+            setRefs((current) => current.filter((_, i) => i !== index))
+          }
         />
         <div className="flex flex-wrap items-center gap-2">
           <Select value={size} onValueChange={setSize}>
@@ -425,12 +488,54 @@ function ImageGenerationPanel() {
                 ["3840x2160", "3840×2160（4K）"],
                 ["4096x4096", "4096×4096（最高画质）"],
               ].map(([value, label]) => (
-                <SelectItem key={value} value={value}>
+                <SelectItem
+                  key={value}
+                  value={value}
+                  disabled={
+                    value === "1024x1024" && (refs.length > 0 || watermark)
+                  }
+                >
                   {label}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
+          <input
+            ref={refInput}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            className="hidden"
+            onChange={(event) => {
+              const selected = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              if (!selected.length) return;
+              if (refs.length + selected.length > 2) {
+                toast.error("最多上传 2 张参考图");
+              }
+              setRefs((current) => [...current, ...selected].slice(0, 2));
+              if (size === "1024x1024") setSize("2048x2048");
+            }}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => refInput.current?.click()}
+          >
+            <Plus className="h-4 w-4" />
+            参考图
+          </Button>
+          <label className="inline-flex items-center gap-2 text-13 text-muted">
+            <Switch
+              checked={watermark}
+              aria-label="图片水印"
+              onCheckedChange={(checked) => {
+                setWatermark(checked);
+                if (checked && size === "1024x1024") setSize("2048x2048");
+              }}
+            />
+            水印
+          </label>
           <Button
             onClick={() => startMutation.mutate()}
             disabled={!prompt.trim() || startMutation.isPending}
@@ -466,6 +571,11 @@ function VideoGenerationPanel() {
   const [resolution, setResolution] = useState("720p");
   const [ratio, setRatio] = useState("adaptive");
   const [duration, setDuration] = useState("5");
+  const [watermark, setWatermark] = useState(false);
+  const [imageRefs, setImageRefs] = useState<File[]>([]);
+  const [videoRef, setVideoRef] = useState<File | null>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const videoInput = useRef<HTMLInputElement>(null);
 
   const historyQuery = useQuery({
     queryKey: ["admin", "feature", "video-generation"],
@@ -479,15 +589,30 @@ function VideoGenerationPanel() {
   );
 
   const startMutation = useMutation({
-    mutationFn: () =>
-      apiPost<{ ok: boolean; job: MediaJob }>("/features/video-generation", {
-        prompt: prompt.trim(),
-        resolution,
-        ratio,
-        duration: Number(duration),
-      }),
+    mutationFn: async () => {
+      const referenceImageIds = await Promise.all(
+        imageRefs.map((file) => uploadFeatureMedia(file, "image")),
+      );
+      const referenceVideoId = videoRef
+        ? await uploadFeatureMedia(videoRef, "video")
+        : "";
+      return apiPost<{ ok: boolean; job: MediaJob }>(
+        "/features/video-generation",
+        {
+          prompt: prompt.trim(),
+          resolution,
+          ratio,
+          duration: Number(duration),
+          watermark,
+          reference_image_ids: referenceImageIds,
+          reference_video_id: referenceVideoId,
+        },
+      );
+    },
     onSuccess: () => {
       toast.success("已开始生成视频");
+      setImageRefs([]);
+      setVideoRef(null);
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "video-generation"],
       });
@@ -517,7 +642,7 @@ function VideoGenerationPanel() {
           data/media 下，只有手动删除才会清理。
         </p>
         <p className="mt-1 text-xs text-muted">
-          实测 5 秒 720p 约 161 积分，日志里记为「观测扣费」；15/20 秒为预留选项，尚未验证。
+          实测 5 秒 720p 约 161 积分，日志里记为「观测扣费」；支持参考图、参考视频和水印，15/20 秒尚未验证。
         </p>
       </div>
 
@@ -527,6 +652,16 @@ function VideoGenerationPanel() {
           onChange={(event) => setPrompt(event.target.value)}
           placeholder="描述要生成的视频，例如：一只小猫在草地上散步，阳光明媚"
           aria-label="视频提示词"
+        />
+        <FileChips
+          files={imageRefs}
+          onRemove={(index) =>
+            setImageRefs((current) => current.filter((_, i) => i !== index))
+          }
+        />
+        <FileChips
+          files={videoRef ? [videoRef] : []}
+          onRemove={() => setVideoRef(null)}
         />
         <div className="flex flex-wrap items-center gap-2">
           <Select value={resolution} onValueChange={setResolution}>
@@ -572,6 +707,57 @@ function VideoGenerationPanel() {
               ))}
             </SelectContent>
           </Select>
+          <input
+            ref={imageInput}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            className="hidden"
+            onChange={(event) => {
+              const selected = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              if (!selected.length) return;
+              if (imageRefs.length + selected.length > 2) {
+                toast.error("最多上传 2 张参考图");
+              }
+              setImageRefs((current) => [...current, ...selected].slice(0, 2));
+            }}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => imageInput.current?.click()}
+          >
+            <Plus className="h-4 w-4" />
+            参考图
+          </Button>
+          <input
+            ref={videoInput}
+            type="file"
+            accept="video/mp4"
+            className="hidden"
+            onChange={(event) => {
+              const file = event.target.files?.[0] ?? null;
+              event.target.value = "";
+              setVideoRef(file);
+            }}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => videoInput.current?.click()}
+          >
+            <Plus className="h-4 w-4" />
+            参考视频
+          </Button>
+          <label className="inline-flex items-center gap-2 text-13 text-muted">
+            <Switch
+              checked={watermark}
+              aria-label="视频水印"
+              onCheckedChange={setWatermark}
+            />
+            水印
+          </label>
           <Button
             onClick={() => startMutation.mutate()}
             disabled={!prompt.trim() || startMutation.isPending}
@@ -635,12 +821,24 @@ function MediaHistory({
   return (
     <div className="grid grid-cols-1 gap-4 p-[18px] md:grid-cols-2 xl:grid-cols-3">
       {jobs.map((job) => {
+        const extras = [
+          job.params.watermark ? "水印" : "",
+          job.params.ref_count ? `参考图 ${job.params.ref_count}` : "",
+          job.params.video_ref ? "参考视频" : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
         const detail =
           job.kind === "image"
-            ? String(job.params.size || "")
-            : `${job.params.resolution || ""} · ${job.params.ratio || ""} · ${
-                job.params.duration || ""
-              }s`;
+            ? [String(job.params.size || ""), extras].filter(Boolean).join(" · ")
+            : [
+                String(job.params.resolution || ""),
+                String(job.params.ratio || ""),
+                `${job.params.duration || ""}s`,
+                extras,
+              ]
+                .filter(Boolean)
+                .join(" · ");
         return (
           <article
             key={job.id}
