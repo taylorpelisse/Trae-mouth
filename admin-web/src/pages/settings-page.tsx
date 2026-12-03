@@ -22,6 +22,7 @@ import { Label } from "../components/ui/label";
 import { SegmentedControl } from "../components/ui/segmented";
 import { Skeleton } from "../components/ui/skeleton";
 import { Switch } from "../components/ui/switch";
+import { AccessTokensSection } from "./access-tokens-section";
 
 type SettingsResponse = AdminSettings & {
   settings?: Record<string, unknown>;
@@ -32,6 +33,7 @@ const SETTINGS_TABS = [
   { value: "general", label: "通用" },
   { value: "account", label: "账号" },
   { value: "system", label: "系统" },
+  { value: "tokens", label: "访问令牌" },
 ] as const;
 
 type SettingsTab = (typeof SETTINGS_TABS)[number]["value"];
@@ -433,6 +435,7 @@ export function SettingsPage() {
         </div>
       ) : (
         <div className="space-y-4">
+          {tab === "tokens" ? <AccessTokensSection /> : null}
           {tab === "account" ? (
           <>
           <SectionCard
