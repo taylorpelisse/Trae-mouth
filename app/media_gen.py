@@ -46,10 +46,17 @@ BILL_OBSERVED = "observed"
 BILL_UNMETERED = "unmetered"
 BILL_UNKNOWN = "unknown"
 
-IMAGE_SIZES = ("512x512", "1024x1024", "1792x1024", "1024x1792")
-VIDEO_RESOLUTIONS = ("480p", "720p", "1080p", "4k")
+IMAGE_STANDARD_SIZE = "1024x1024"
+IMAGE_SIZES = (
+    IMAGE_STANDARD_SIZE,
+    "2048x2048",
+    "2560x1440",
+    "3840x2160",
+    "4096x4096",
+)
+VIDEO_RESOLUTIONS = ("480p", "720p")
 VIDEO_RATIOS = ("adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
-VIDEO_DURATIONS = (5, 10)
+VIDEO_DURATIONS = (5, 10, 15, 20)
 
 
 def image_sign(prompt: str, size: str) -> str:
@@ -64,6 +71,22 @@ def _image_ext(body: bytes) -> str:
     return ".jpg"
 
 
+def _find_uri(node: Any) -> str:
+    if isinstance(node, dict):
+        if isinstance(node.get("uri"), str):
+            return node["uri"]
+        for value in node.values():
+            found = _find_uri(value)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_uri(value)
+            if found:
+                return found
+    return ""
+
+
 def _balance(payload: Any) -> Optional[float]:
     if not isinstance(payload, dict):
         return None
@@ -71,6 +94,10 @@ def _balance(payload: Any) -> Optional[float]:
     if not isinstance(data, dict):
         return None
     value = data.get("total_balance")
+    if value is None:
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            value = nested.get("total_balance")
     try:
         return float(value)
     except (TypeError, ValueError):
@@ -327,15 +354,35 @@ class MediaService:
                 values.append(base)
         return values
 
+    async def _credit_snapshot(
+        self, token: str, device: Any, label: str
+    ) -> Optional[float]:
+        try:
+            return _balance(
+                await activity.credit_usage(
+                    self.config, token, device, transport=self.transport
+                )
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("credit snapshot %s failed", label, exc_info=True)
+            return None
+
     async def _run_image(
         self, job_id: str, account: Any, prompt: str, size: str
     ) -> None:
         started = time.time()
         self.store.update(job_id, status=STATUS_RUNNING, model=IMAGE_MODEL)
+        high_res = size != IMAGE_STANDARD_SIZE
+        before_balance: Optional[float] = None
+        upstream_uri = ""
         try:
-            headers, _, _ = self._headers(account, "image/avif,image/webp,image/png,image/*,*/*;q=0.8")
-            headers.pop("Content-Type", None)
-            headers["x-ide-sign"] = image_sign(prompt, size)
+            headers, device, token = self._headers(
+                account, "image/avif,image/webp,image/png,image/*,*/*;q=0.8"
+            )
+            if high_res:
+                before_balance = await self._credit_snapshot(
+                    token, device, "before image"
+                )
             body = b""
             content_type = ""
             last_error = ""
@@ -345,21 +392,101 @@ class MediaService:
                 follow_redirects=True,
             ) as client:
                 for base in self._hosts():
-                    resp = await client.get(
-                        f"{base}/api/ide/v1/text_to_image",
-                        params={"prompt": prompt, "image_size": size},
-                        headers=headers,
-                    )
-                    if resp.status_code in (404, 405, 410, 501):
-                        last_error = f"HTTP {resp.status_code}"
-                        continue
-                    if resp.status_code != 200:
-                        raise RuntimeError(
-                            f"图片生成失败：HTTP {resp.status_code} "
-                            f"{resp.text[:200]}"
+                    if high_res:
+                        json_headers = dict(headers)
+                        json_headers["Content-Type"] = "application/json"
+                        resp = await client.post(
+                            f"{base}/api/ide/v1/tool_text_to_image",
+                            json={"prompt": prompt, "image_size": size},
+                            headers=json_headers,
                         )
-                    body = resp.content
-                    content_type = resp.headers.get("content-type") or ""
+                        if resp.status_code in (404, 405, 410, 501):
+                            last_error = f"HTTP {resp.status_code}"
+                            continue
+                        if resp.status_code != 200:
+                            raise RuntimeError(
+                                f"图片生成失败：HTTP {resp.status_code} "
+                                f"{resp.text[:200]}"
+                            )
+                        try:
+                            payload = resp.json()
+                        except ValueError as exc:
+                            raise RuntimeError(
+                                f"图片生成失败：{resp.text[:200]}"
+                            ) from exc
+                        code = (
+                            payload.get("code")
+                            if isinstance(payload, dict)
+                            else None
+                        )
+                        if code not in (None, 0):
+                            message = (
+                                payload.get("message")
+                                if isinstance(payload, dict)
+                                else ""
+                            )
+                            raise RuntimeError(
+                                f"图片生成失败：{message or code}"
+                            )
+                        upstream_uri = _find_uri(payload)
+                        if not upstream_uri:
+                            raise RuntimeError("图片生成失败：没有返回图片地址")
+                        resource = await client.post(
+                            f"{base}/api/ide/v1/get_resource_url",
+                            json={"uri_list": [upstream_uri]},
+                            headers=json_headers,
+                        )
+                        if resource.status_code != 200:
+                            raise RuntimeError(
+                                f"获取图片地址失败：HTTP {resource.status_code} "
+                                f"{resource.text[:200]}"
+                            )
+                        try:
+                            resource_data = resource.json()
+                        except ValueError as exc:
+                            raise RuntimeError("获取图片地址失败：返回不是 JSON") from exc
+                        url_map = (
+                            resource_data.get("url_map")
+                            if isinstance(resource_data, dict)
+                            else {}
+                        ) or {}
+                        if not url_map and isinstance(resource_data, dict):
+                            nested = resource_data.get("data")
+                            if isinstance(nested, dict):
+                                url_map = nested.get("url_map") or {}
+                        image_url = (
+                            url_map.get(upstream_uri)
+                            if isinstance(url_map, dict)
+                            else ""
+                        )
+                        if not image_url:
+                            raise RuntimeError("图片地址为空")
+                        download = await client.get(image_url)
+                        if download.status_code != 200 or not download.content:
+                            raise RuntimeError(
+                                f"图片下载失败：HTTP {download.status_code}"
+                            )
+                        body = download.content
+                        content_type = download.headers.get("content-type") or ""
+                    else:
+                        get_headers = dict(headers)
+                        get_headers.pop("Content-Type", None)
+                        get_headers["x-ide-sign"] = image_sign(prompt, size)
+                        resp = await client.get(
+                            f"{base}/api/ide/v1/text_to_image",
+                            params={"prompt": prompt, "image_size": size},
+                            headers=get_headers,
+                        )
+                        if resp.status_code in (404, 405, 410, 501):
+                            last_error = f"HTTP {resp.status_code}"
+                            continue
+                        if resp.status_code != 200:
+                            raise RuntimeError(
+                                f"图片生成失败：HTTP {resp.status_code} "
+                                f"{resp.text[:200]}"
+                            )
+                        body = resp.content
+                        content_type = resp.headers.get("content-type") or ""
                     break
             if not body:
                 raise RuntimeError(f"图片生成失败：{last_error or '空响应'}")
@@ -374,13 +501,27 @@ class MediaService:
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{job_id}{_image_ext(body)}"
             path.write_bytes(body)
+
+            credits = 0.0
+            billing = BILL_UNMETERED
+            billing_ok = False
+            if high_res:
+                after_balance = await self._credit_snapshot(
+                    token, device, "after image"
+                )
+                if before_balance is not None and after_balance is not None:
+                    credits = round(max(0.0, before_balance - after_balance), 4)
+                billing = BILL_OBSERVED if credits > 0 else BILL_UNKNOWN
+                billing_ok = credits > 0
+
             finished = time.time()
             self.store.update(
                 job_id,
                 status=STATUS_SUCCEEDED,
                 file_path=str(path),
-                credits=0.0,
-                billing_type=BILL_UNMETERED,
+                upstream_uri=upstream_uri,
+                credits=credits,
+                billing_type=billing,
                 finished_at=now_ts(),
                 progress="",
             )
@@ -391,9 +532,9 @@ class MediaService:
                 endpoint=IMAGE_ENDPOINT,
                 status=200,
                 latency_ms=int((finished - started) * 1000),
-                credits=0.0,
-                billing_ok=False,
-                billing_type=BILL_UNMETERED,
+                credits=credits,
+                billing_ok=billing_ok,
+                billing_type=billing,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("image generation failed: %s", exc)

@@ -401,7 +401,7 @@ function ImageGenerationPanel() {
           下，只有手动删除才会清理。
         </p>
         <p className="mt-1 text-xs text-muted">
-          当前实测未扣积分；日志里记为「未计费（观测）」。
+          1024×1024 走标准接口，实测未扣积分；2K/4K 走高清接口，按实际尺寸生成并扣积分。
         </p>
       </div>
 
@@ -414,13 +414,19 @@ function ImageGenerationPanel() {
         />
         <div className="flex flex-wrap items-center gap-2">
           <Select value={size} onValueChange={setSize}>
-            <SelectTrigger className="w-40" aria-label="图片尺寸">
+            <SelectTrigger className="w-52" aria-label="图片尺寸">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {["1024x1024", "512x512", "1792x1024", "1024x1792"].map((value) => (
+              {[
+                ["1024x1024", "1024×1024（标准）"],
+                ["2048x2048", "2048×2048（2K）"],
+                ["2560x1440", "2560×1440（2K 宽屏）"],
+                ["3840x2160", "3840×2160（4K）"],
+                ["4096x4096", "4096×4096（最高画质）"],
+              ].map(([value, label]) => (
                 <SelectItem key={value} value={value}>
-                  {value}
+                  {label}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -511,7 +517,7 @@ function VideoGenerationPanel() {
           data/media 下，只有手动删除才会清理。
         </p>
         <p className="mt-1 text-xs text-muted">
-          实测 5 秒 720p 约 161 积分，日志里记为「观测扣费」。
+          实测 5 秒 720p 约 161 积分，日志里记为「观测扣费」；15/20 秒为预留选项，尚未验证。
         </p>
       </div>
 
@@ -528,7 +534,7 @@ function VideoGenerationPanel() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {["720p", "480p", "1080p", "4k"].map((value) => (
+              {["720p", "480p"].map((value) => (
                 <SelectItem key={value} value={value}>
                   {value}
                 </SelectItem>
@@ -550,13 +556,18 @@ function VideoGenerationPanel() {
             </SelectContent>
           </Select>
           <Select value={duration} onValueChange={setDuration}>
-            <SelectTrigger className="w-28" aria-label="视频时长">
+            <SelectTrigger className="w-36" aria-label="视频时长">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {["5", "10"].map((value) => (
+              {[
+                ["5", "5 秒"],
+                ["10", "10 秒"],
+                ["15", "15 秒（未验证）"],
+                ["20", "20 秒（未验证）"],
+              ].map(([value, label]) => (
                 <SelectItem key={value} value={value}>
-                  {value} 秒
+                  {label}
                 </SelectItem>
               ))}
             </SelectContent>

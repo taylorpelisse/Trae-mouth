@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.accounts import importer
 from app.main import create_app
-from app.media_gen import image_sign
+from app.media_gen import VIDEO_DURATIONS, VIDEO_RESOLUTIONS, image_sign
 from app.security import now_ts
 from tests.conftest import auth_payload
 from tests.test_api import setup_admin
@@ -183,6 +184,69 @@ def test_video_generation_api_records_observed_credit(config) -> None:
         ).json()
         assert charge_logs["total"] == 1
         assert charge_logs["items"][0]["charge_type"] == "video"
+
+
+def test_high_res_image_uses_tool_endpoint_and_observed_billing(config) -> None:
+    balances = [100.0, 79.98]
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"total_balance": balances.pop(0)}},
+            )
+        if path == "/api/ide/v1/tool_text_to_image":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={"message": "success", "uri": "tos-cn-test/gen_image/4k"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            return httpx.Response(
+                200,
+                json={
+                    "url_map": {
+                        "tos-cn-test/gen_image/4k": "https://cdn.example/4k.jpg"
+                    }
+                },
+            )
+        if request.url.host == "cdn.example":
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+
+        created = client.post(
+            "/admin/api/features/image-generation",
+            json={"prompt": "a cat", "size": "4096x4096"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job_id = created.json()["job"]["id"]
+
+        job = _wait_job(client, headers, "image", job_id)
+        assert job["status"] == "succeeded", job
+        assert job["billing_type"] == "observed"
+        assert job["credits"] == 20.02
+        assert job["params"]["size"] == "4096x4096"
+        assert bodies == [{"prompt": "a cat", "image_size": "4096x4096"}]
+
+        media = client.get(f"/admin/api/features/media/{job_id}", headers=headers)
+        assert media.status_code == 200
+        assert media.content == _jpeg()
+
+
+def test_video_duration_and_resolution_options() -> None:
+    assert VIDEO_DURATIONS == (5, 10, 15, 20)
+    assert VIDEO_RESOLUTIONS == ("480p", "720p")
 
 
 def test_image_generation_follows_redirect(config) -> None:
