@@ -49,13 +49,16 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
   const originRef = useRef(0);
   const restWidthRef = useRef(0);
   const scrollRef = useRef(0);
+  // 滚动位移与是否居中都在帧外维护，帧内不再读布局
+  const scrollDeltaRef = useRef(0);
+  const centeredRef = useRef(true);
   const minShiftRef = useRef(0);
   const shiftRef = useRef(0);
   const pinRef = useRef(0.5);
   const wasActiveRef = useRef(false);
   const dirtyRef = useRef(false);
 
-  /** 按当前弹簧状态写宽度，再按钉边比例写整条栏的位移 */
+  /** 按当前弹簧状态写宽度，再按钉边比例写整条栏的位移；帧内不读布局 */
   const render = useCallback(() => {
     const root = rootRef.current;
     const metrics = metricsRef.current;
@@ -70,14 +73,14 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
       node.style.width = `${(metrics[index].w * scale).toFixed(2)}px`;
       node.style.setProperty("--dock-s", scale.toFixed(4));
     }
-    const scroller = scrollerRef.current;
-    const scrolled = scroller ? scroller.scrollLeft - scrollRef.current : 0;
-    // 扣掉上一帧写入的位移，读到的才是「自然」位置（已含居中与新宽度）
-    const natural = root.getBoundingClientRect().left - shiftRef.current;
-    const anchor = originRef.current - scrolled;
+    const scrolled = scrollDeltaRef.current;
+    // 居中摆放时宽度涨了 total 会让左边缘左移 total/2，由 mx-auto 重新居中；
+    // 窄屏溢出（横向滚动）时左边缘不动。左右两项相减后就只剩这个漂移量。
+    // 以前每帧读 getBoundingClientRect：写完宽度再读会强制同步布局，整页重排。
+    const drift = centeredRef.current ? total / 2 : 0;
     // pin=0 钉左边缘（向右生长），pin=1 钉右边缘（向左生长），中间连续过渡
     const shift = Math.max(
-      anchor - natural - total * pinRef.current,
+      drift - total * pinRef.current,
       minShiftRef.current + scrolled,
     );
     shiftRef.current = shift;
@@ -123,6 +126,10 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
     originRef.current = rootRect.left;
     restWidthRef.current = rootRect.width;
     scrollRef.current = scroller.scrollLeft;
+    scrollDeltaRef.current = 0;
+    // 内层 px-4 共 32px：还有这么多余量说明 mx-auto 在居中，
+    // 不足则是窄屏溢出、左边缘贴着内边距不动
+    centeredRef.current = scrollerRect.width - rootRect.width >= 32;
     minShiftRef.current = -(rootRect.left - scrollerRect.left);
     aimRef.current = null;
     pinRef.current = 0.5;
@@ -147,13 +154,12 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
       if (metrics.length === 0) return;
       const dt = Math.min(0.032, Math.max(0.001, (now - lastRef.current) / 1000));
       lastRef.current = now;
-      const scroller = scrollerRef.current;
       const pointer = pointerRef.current;
       const active = pointer !== null;
       const instant = reduceMotion();
       if (active) {
-        const scrolled = scroller ? scroller.scrollLeft - scrollRef.current : 0;
-        aimRef.current = pointer - originRef.current + scrolled;
+        // 滚动量由 scroll 事件维护，帧内不再读 scrollLeft
+        aimRef.current = pointer - originRef.current + scrollDeltaRef.current;
       } else {
         aimRef.current = null;
       }
@@ -240,7 +246,10 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
   useEffect(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const onScroll = () => schedule();
+    const onScroll = () => {
+      scrollDeltaRef.current = scroller.scrollLeft - scrollRef.current;
+      schedule();
+    };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => scroller.removeEventListener("scroll", onScroll);
   }, [schedule]);

@@ -1424,6 +1424,55 @@ def test_chat_stream_invalid_arguments_keep_account_active(config) -> None:
         assert app.state.accounts.get(first_id).status == "active"
 
 
+def test_chat_stream_error_closes_with_finish_reason(config) -> None:
+    content = sse(
+        (
+            "output",
+            {
+                "response": (
+                    '<trae_mouth_tool_call>{"name":"get_weather",'
+                    '"arguments":{"city":"Bei'
+                )
+            },
+        ),
+        ("done", {"finish_reason": "stop"}),
+    )
+    app, client = make_client(config, content, [])
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather",
+            "parameters": {"type": "object"},
+        },
+    }
+    with client:
+        prepare(app, client)
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            headers=auth(config),
+            json={
+                "model": "test-model",
+                "stream": True,
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [tool],
+            },
+        ) as response:
+            assert response.status_code == 200
+            body = "".join(response.iter_text())
+    assert '"error"' in body
+    assert body.rstrip().endswith("data: [DONE]")
+    reasons = [
+        choice.get("finish_reason")
+        for line in body.splitlines()
+        if line.startswith("data: {")
+        for choice in json.loads(line[6:]).get("choices") or []
+    ]
+    # 错误之后仍有终态块：只认 finish_reason 的客户端不会停在「思考中」
+    assert "stop" in reasons
+
+
 def test_chat_request_level_upstream_error_does_not_cool_accounts(config) -> None:
     config.api_key = "test-key"
     bad = sse(

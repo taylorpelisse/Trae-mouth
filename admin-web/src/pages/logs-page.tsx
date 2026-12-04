@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Ellipsis, RefreshCw, Trash2 } from "lucide-react";
+import { Check, Ellipsis, RefreshCw, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiGet } from "../lib/api";
 import type { AdminLog, ApiKey } from "../lib/types";
+import { cn } from "../lib/cn";
 import {
   formatContext,
   formatDuration,
@@ -289,7 +290,7 @@ export function LogsPage() {
         <div className="overflow-hidden rounded-card border border-border bg-card">
           <Table className="table-fixed [&_td]:py-2">
             <colgroup>
-              {["15%", "4%", "7%", "10%", "16%", "9%", "7%", "7%", "5%", "7%", "13%", "4%"].map(
+              {["13%", "9%", "6%", "10%", "11%", "8%", "6%", "6%", "6%", "6%", "10%", "5%", "4%"].map(
                 (width, index) => (
                   <col key={index} style={{ width }} />
                 ),
@@ -309,6 +310,7 @@ export function LogsPage() {
                   "积分",
                   "缓存",
                   "输入/输出",
+                  "原生工具",
                   "更多",
                 ].map((label) => (
                   <TableHead key={label} className="text-center">
@@ -349,6 +351,36 @@ export function LogsPage() {
                     {formatTokenCount(log.completion_tokens)}
                   </TableCell>
                   <TableCell className="text-center">
+                    {(() => {
+                      // 绿勾=原生工具已使用；黄叉=声明了工具但回退到文本桥；
+                      // 灰叉=本轮没有工具调用。旧日志没有 transport，按原生算。
+                      const nativeUsed =
+                        log.tool_calls > 0 &&
+                        (!log.transport || log.transport === "native");
+                      const fellBack =
+                        !nativeUsed &&
+                        log.tools_used &&
+                        (log.transport === "raw" || log.transport === "web");
+                      if (nativeUsed) {
+                        return (
+                          <Check
+                            className="mx-auto h-4 w-4 text-success"
+                            aria-label="原生工具已使用"
+                          />
+                        );
+                      }
+                      return (
+                        <X
+                          className={cn(
+                            "mx-auto h-3.5 w-3.5",
+                            fellBack ? "text-warning" : "text-muted/50",
+                          )}
+                          aria-label={fellBack ? "回退文本通道" : "没有使用工具"}
+                        />
+                      );
+                    })()}
+                  </TableCell>
+                  <TableCell className="text-center">
                     <IconAction label="更多" onClick={() => setSelectedLog(log)}>
                       <Ellipsis className="h-4 w-4" />
                     </IconAction>
@@ -381,7 +413,23 @@ export function LogsPage() {
                   ["来源 IP", selectedLog.ip || "—"],
                   ["账号", selectedLog.account_label || selectedLog.account_id || "—"],
                   ["模型", selectedLog.model || "—"],
+                  [
+                    "原生工具",
+                    selectedLog.tool_calls > 0 &&
+                    (!selectedLog.transport || selectedLog.transport === "native")
+                      ? `已使用（${selectedLog.tool_calls} 次调用）`
+                      : selectedLog.transport === "raw" ||
+                          selectedLog.transport === "web"
+                        ? "回退文本通道"
+                        : selectedLog.tool_calls > 0
+                          ? `已使用（${selectedLog.tool_calls} 次调用）`
+                          : "未使用",
+                  ],
                   ["状态", String(selectedLog.status || "—")],
+                  [
+                    "工具参数截断",
+                    selectedLog.truncated ? "是（调用已丢弃）" : "否",
+                  ],
                   ["扣费类型", chargeLabel(selectedLog.charge_type)],
                   ["计费方式", billingLabel(selectedLog.billing_type)],
                   ["思考等级", selectedLog.reasoning_effort || "—"],

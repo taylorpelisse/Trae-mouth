@@ -168,6 +168,8 @@ def create_admin_console_router(
                 config.account_rotation_credit_share * 100, 1
             ),
             "native_interval": config.native_interval,
+            # 原生通道瞬时故障（连接失败、5xx、4011）的重试次数，0 表示不重试
+            "native_retries": config.native_retries,
             "first_token_timeout": config.first_token_timeout,
             "session_sticky_ttl": config.conversation_affinity_ttl,
             "token_refresh_enabled": True,
@@ -176,7 +178,7 @@ def create_admin_console_router(
             "refresh_interval": config.refresh_interval,
             "reasoning_as_content": config.reasoning_as_content,
             "strict_tool_args": config.strict_tool_args,
-            "tool_duplicate_warning": config.tool_duplicate_warning,
+            "native_early_tool_header": config.native_early_tool_header,
             "global_ide": config.global_ide,
             "prewarm_catalogs": config.prewarm_catalogs,
             "max_request_bytes": config.max_request_bytes,
@@ -675,6 +677,18 @@ def create_admin_console_router(
                         if "tool_calls" in row.keys()
                         else 0
                     ),
+                    # 实际通道：native=原生工具，raw/web=文本桥；旧日志为空
+                    "transport": (
+                        str(row["transport"] or "")
+                        if "transport" in row.keys()
+                        else ""
+                    ),
+                    # 输出额度耗尽时丢弃了残缺工具调用（行为不变，仅可观测）
+                    "truncated": (
+                        bool(row["truncated"])
+                        if "truncated" in row.keys()
+                        else False
+                    ),
                     "billing_type": (
                         row["billing_type"]
                         if "billing_type" in row.keys() and row["billing_type"]
@@ -946,12 +960,13 @@ def create_admin_console_router(
             "refresh_device_info",
             "session_credit_share",
             "native_interval",
+            "native_retries",
             "first_token_timeout",
             "model_catalog_ttl",
             "refresh_interval",
             "reasoning_as_content",
             "strict_tool_args",
-            "tool_duplicate_warning",
+            "native_early_tool_header",
             "global_ide",
             "native_tools",
             "prewarm_catalogs",
@@ -993,6 +1008,7 @@ def create_admin_console_router(
             "account_stagger_seconds",
             "account_jitter_seconds",
             "token_refresh_margin_hours",
+            "native_retries",
         }
         float_keys = {"min_account_credits", "session_credit_share", "native_interval"}
         for key, value in list(values.items()):
@@ -1074,6 +1090,10 @@ def create_admin_console_router(
                 # 原生通道单账号最小发起间隔，防上游按突发频率限流
                 config.native_interval = max(0.0, min(120.0, float(value)))
                 values[key] = config.native_interval
+            elif key == "native_retries":
+                # 原生通道瞬时故障重试次数，0 表示失败即回退文本通道
+                config.native_retries = max(0, min(10, int(value)))
+                values[key] = config.native_retries
             elif key == "first_token_timeout":
                 config.first_token_timeout = max(10, min(600, int(value)))
                 values[key] = config.first_token_timeout
@@ -1107,7 +1127,7 @@ def create_admin_console_router(
             elif key in {
                 "reasoning_as_content",
                 "strict_tool_args",
-                "tool_duplicate_warning",
+                "native_early_tool_header",
                 "prewarm_catalogs",
             }:
                 setattr(config, key, bool(value))
@@ -1183,13 +1203,14 @@ def create_admin_console_router(
             "prefer_expiring_credits",
             "refresh_device_info",
             "native_interval",
+            "native_retries",
             "account_rotation_credit_share",
             "first_token_timeout",
             "model_catalog_ttl",
             "refresh_interval",
             "reasoning_as_content",
             "strict_tool_args",
-            "tool_duplicate_warning",
+            "native_early_tool_header",
             "prewarm_catalogs",
             "max_request_bytes",
             "tool_result_max_chars",

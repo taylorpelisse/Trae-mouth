@@ -309,6 +309,8 @@ class ApiKeyStore:
         conversation_key: str = "",
         tools_used: bool = False,
         tool_calls: int = 0,
+        transport: str = "",
+        truncated: bool = False,
         billing_ok: bool = False,
         billing_type: str = "unknown",
     ) -> None:
@@ -319,9 +321,9 @@ class ApiKeyStore:
                 "endpoint, status, prompt_tokens, completion_tokens, total_tokens, "
                 "first_token_ms, latency_ms, error, source_ip, client, "
                 "reasoning_effort, context_window, cached_tokens, credits, "
-                "conversation_key, tools_used, tool_calls, billing_ok, billing_type, "
-                "created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "conversation_key, tools_used, tool_calls, transport, truncated, "
+                "billing_ok, billing_type, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     request_id,
                     api_key_id,
@@ -344,6 +346,8 @@ class ApiKeyStore:
                     str(conversation_key or "")[:200],
                     1 if tools_used else 0,
                     int(tool_calls or 0),
+                    str(transport or "")[:16],
+                    1 if truncated else 0,
                     1 if billing_ok else 0,
                     str(billing_type or "unknown")[:32],
                     now,

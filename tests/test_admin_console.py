@@ -86,6 +86,23 @@ def test_admin_console_read_endpoints(config) -> None:
         assert settings["settings"]["history_max_messages"] == (
             app.state.config.history_max_messages
         )
+        assert settings["settings"]["native_retries"] == app.state.config.native_retries
+        patched = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={"values": {"native_retries": 2}},
+        )
+        assert patched.status_code == 200
+        assert app.state.config.native_retries == 2
+        assert patched.json()["settings"]["native_retries"] == 2
+        # 0 表示不重试，必须能保存回 0
+        patched = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={"values": {"native_retries": 0}},
+        )
+        assert patched.status_code == 200
+        assert app.state.config.native_retries == 0
         patched = client.patch(
             "/admin/api/settings",
             headers=headers,

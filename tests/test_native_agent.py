@@ -105,6 +105,7 @@ def make_app(
     raw_events=None,
     seen=None,
     upload_ok=False,
+    upload_fail_times=0,
     commit_events=None,
     commit_queue=None,
     commit_status=200,
@@ -115,8 +116,18 @@ def make_app(
     config.api_key = "test-key"
     config.native_tools = True
     config.native_interval = 0
+    # 默认不重试：重试用例自己设次数，其余用例不必为空等退避
+    config.native_retries = 0
     # 账单基线查询不应打到真实上游
     config.usage_api_host = "http://127.0.0.1:9"
+    # upload_fail_times>0 时前几次上传按失败返回，用来验证上传重试
+    upload_failures_left = [upload_fail_times]
+
+    def upload_down() -> bool:
+        if upload_failures_left[0] > 0:
+            upload_failures_left[0] -= 1
+            return True
+        return not upload_ok
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -133,7 +144,8 @@ def make_app(
                 200, json={"code": None, "message": "success"}
             )
         if path.endswith("/api/ide/v1/get_resource_upload_url"):
-            if not upload_ok:
+            # 只有这一步消耗失败次数：一次上传失败 = 这一整个序列失败
+            if upload_down():
                 return httpx.Response(500, text="upload disabled")
             seen.append(("upload_url", json.loads(request.content)))
             return httpx.Response(
@@ -703,6 +715,50 @@ def test_image_request_falls_back_when_upload_fails(config) -> None:
         assert response.json()["trae"]["transport"] == "raw"
 
 
+def test_native_image_upload_retries_before_falling_back(config, monkeypatch) -> None:
+    """上传抖动按 native_retries 重试，重试成功后仍走原生通道。"""
+
+    monkeypatch.setattr(native_agent, "_retry_delay", lambda attempt: 0.0)
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        CREATE_EVENTS,
+        seen=seen,
+        upload_ok=True,
+        upload_fail_times=1,
+    )
+    config.native_retries = 1
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "这是什么颜色"},
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,QUJD",
+                            },
+                        ],
+                    }
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        kinds = [kind for kind, _ in seen]
+        # 第一次上传失败，重试成功：仍然走原生通道，不退回文本桥
+        assert kinds.count("upload_url") == 1
+        assert "create" in kinds
+        assert response.json()["trae"]["transport"] == "native"
+
+
 def test_native_stream_translates_tool_calls(config) -> None:
     app, client = make_app(config, CREATE_EVENTS)
     with client:
@@ -1097,7 +1153,7 @@ def test_native_error_code_1005_is_not_account_fault() -> None:
     assert "1005" in str(caught.value)
 
 
-def test_gate_serializes_starts(monkeypatch) -> None:
+def test_gate_only_waits_when_a_request_is_in_flight(monkeypatch) -> None:
     sleep_calls: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
@@ -1106,15 +1162,81 @@ def test_gate_serializes_starts(monkeypatch) -> None:
     monkeypatch.setattr(native_agent.asyncio, "sleep", fake_sleep)
     native_agent._gate_last.clear()
     native_agent._gate_locks.clear()
+    native_agent._gate_inflight.clear()
 
     import asyncio
 
     async def run() -> None:
-        await native_agent.gate("acct-gate", 6.0)
-        await native_agent.gate("acct-gate", 6.0)
+        # 账号空闲：第一个请求直接放行，不等待
+        assert await native_agent.gate("acct-gate", 6.0) is True
+        assert not sleep_calls
+        # 已有在途请求：第二个请求按间隔排队
+        assert await native_agent.gate("acct-gate", 6.0) is True
+        assert sleep_calls and sleep_calls[0] > 0
+        # 全部结束：计数归零，下一个请求不再等待
+        native_agent.gate_release("acct-gate")
+        native_agent.gate_release("acct-gate")
+        assert native_agent._gate_inflight == {}
+        assert await native_agent.gate("acct-gate", 6.0) is True
+        native_agent.gate_release("acct-gate")
 
     asyncio.run(run())
-    assert sleep_calls and sleep_calls[0] > 0
+    assert native_agent._gate_inflight == {}
+
+    async def zero_interval() -> None:
+        # 间隔为 0 时既不等待，也不登记在途计数
+        assert await native_agent.gate("acct-zero", 0) is False
+
+    asyncio.run(zero_interval())
+
+
+def test_native_retries_transient_5xx(config, monkeypatch) -> None:
+    """上游 5xx 属于瞬时故障：按设置重试后再回退文本通道。"""
+
+    monkeypatch.setattr(native_agent, "_retry_delay", lambda attempt: 0.0)
+    seen: list = []
+    app, client = make_app(config, native_status=500, seen=seen)
+    # 重试次数要在 make_app 之后设：它会为其余用例把默认值归零
+    config.native_retries = 3
+    with client:
+        prepare_account(app)
+        response = post_chat(client, [{"role": "user", "content": "你好"}])
+        assert response.status_code == 200, response.text
+        assert response.json()["trae"]["transport"] == "raw"
+    # 首次 + 3 次重试，每次都是完整的新请求
+    assert len(payloads(seen, "create")) == 4
+
+
+def test_native_retries_zero_falls_back_immediately(config, monkeypatch) -> None:
+    """重试次数为 0 时一次失败就回退，不再等待。"""
+
+    monkeypatch.setattr(native_agent, "_retry_delay", lambda attempt: 0.0)
+    config.native_retries = 0
+    seen: list = []
+    app, client = make_app(config, native_status=500, seen=seen)
+    with client:
+        prepare_account(app)
+        response = post_chat(client, [{"role": "user", "content": "你好"}])
+        assert response.status_code == 200, response.text
+        assert response.json()["trae"]["transport"] == "raw"
+    assert len(payloads(seen, "create")) == 1
+
+
+def test_native_route_missing_does_not_retry(config, monkeypatch) -> None:
+    """路由不兼容是确定性失败，不重试，直接回退文本通道。"""
+
+    monkeypatch.setattr(native_agent, "_retry_delay", lambda attempt: 0.0)
+    config.native_retries = 3
+    seen: list = []
+    app, client = make_app(config, native_status=404, seen=seen)
+    # 只留主地址：备用地址是同一轮里的路由回退，会让计数变成 2 次
+    config.usage_api_host = ""
+    with client:
+        prepare_account(app)
+        response = post_chat(client, [{"role": "user", "content": "你好"}])
+        assert response.status_code == 200, response.text
+        assert response.json()["trae"]["transport"] == "raw"
+    assert len(payloads(seen, "create")) == 1
 
 
 def _agent_tools(name: str = "Agent") -> list[dict]:

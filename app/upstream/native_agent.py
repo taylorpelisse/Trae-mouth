@@ -89,7 +89,15 @@ _SAFE_NAME = re.compile(r"[^0-9A-Za-z_-]")
 
 
 class NativeUnavailable(Exception):
-    """原生通道整体不可用（路由/参数不兼容），可以退回文本工具通道。"""
+    """原生通道整体不可用（路由/参数不兼容），可以退回文本工具通道。
+
+    ``deterministic`` 表示重试也是同样结果（参数不兼容、路由不支持、4001）:
+    调用方可以按账号与模型短时间记住，省掉每个请求都先失败一次的代价。
+    """
+
+    def __init__(self, message: str = "", *, deterministic: bool = False) -> None:
+        super().__init__(message)
+        self.deterministic = deterministic
 
 
 @dataclass
@@ -725,6 +733,22 @@ def _is_rate_limited(event: Mapping[str, Any]) -> bool:
     return str(data.get("code") or "") == "4011"
 
 
+def retry_count(config: Any) -> int:
+    """原生通道瞬时失败的重试次数；0 表示一次失败就回退。"""
+
+    try:
+        value = int(getattr(config, "native_retries", 3) or 0)
+    except (TypeError, ValueError):
+        value = 3
+    return max(0, min(10, value))
+
+
+def _retry_delay(attempt: int) -> float:
+    """传输层重试间隔：0.5s、1s、2s、4s，最多 4 秒。"""
+
+    return min(4.0, 0.5 * (2 ** attempt))
+
+
 async def stream_native(
     config: Any,
     token: str,
@@ -736,16 +760,25 @@ async def stream_native(
     transport: Any = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """发送原生请求并逐事件产出；4011 突发限流时等待后重试一次。"""
+    """发送原生请求并逐事件产出。
+
+    连接失败、5xx 与 4011 突发限流属于瞬时故障，按 native_retries 重试；
+    400、4001、endpoint not found 这类是参数或路由不兼容，重试也是同样
+    结果，直接抛给调用方回退文本通道。重试只发生在还没产出任何事件时，
+    因此不会重复生成。
+    """
 
     timeout = httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=30.0)
     owned = client is None
     if client is None:
         client = httpx.AsyncClient(timeout=timeout, transport=transport)
     urls = _urls(config, path)
+    # 只在新建任务时重试：续接轮（commit）重复提交可能让上游重复处理
+    # 同一批工具结果，宁可回退也不重放。0 表示一次失败就回退。
+    retries = retry_count(config) if path == CREATE_PATH else 0
     response: Optional[httpx.Response] = None
     try:
-        for attempt in range(2):
+        for attempt in range(retries + 1):
             at = int(time.time())
             pin_bytes = os.urandom(8)
             pin = pin_bytes.hex()
@@ -755,38 +788,63 @@ async def stream_native(
             encrypted = encrypt_body(plain, pin=pin_bytes, at=at)
             headers = _headers(config, token, user_id, device, pin, at)
             response = None
+            failure = ""
+            # 主地址声明不支持这个接口：属于路由不兼容，重试同样是 404
+            route_missing = False
             for index, url in enumerate(urls):
                 request = client.build_request(
                     "POST", url, headers=headers, content=encrypted.encode("ascii")
                 )
                 try:
-                    response = await client.send(request, stream=True)
+                    candidate = await client.send(request, stream=True)
                 except (httpx.HTTPError, OSError) as exc:
-                    raise NativeUnavailable(f"native request failed: {exc}") from exc
-                if response.status_code < 400:
-                    break
-                detail = (await response.aread()).decode("utf-8", "replace")[:400]
-                if (
-                    index == 0
-                    and response.status_code in {404, 405, 410, 501}
-                ):
-                    await response.aclose()
-                    response = None
+                    # 连接层失败：换下一个地址试；都失败时由外层按次数重试
+                    failure = f"native request failed: {exc}"
                     continue
-                if response.status_code in {401, 403, 429}:
+                if candidate.status_code < 400:
+                    response = candidate
+                    failure = ""
+                    break
+                status = candidate.status_code
+                detail = (await candidate.aread()).decode("utf-8", "replace")[:400]
+                await candidate.aclose()
+                if index == 0 and status in {404, 405, 410, 501}:
+                    # 主地址不支持这个接口，换备用地址再试
+                    route_missing = True
+                    failure = f"native HTTP {status}: {detail}"
+                    continue
+                if status in {401, 403, 429}:
                     raise UpstreamError(
-                        f"native HTTP {response.status_code}: {detail}",
-                        status_code=response.status_code,
+                        f"native HTTP {status}: {detail}", status_code=status
                     )
-                if response.status_code == 400:
+                if status == 400 or status in {404, 405, 410, 501}:
+                    # 参数或路由不兼容：重试也是同样结果
                     raise NativeUnavailable(
-                        f"native HTTP 400: {detail}"
+                        f"native HTTP {status}: {detail}", deterministic=True
                     )
+                if status >= 500:
+                    # 网关临时故障，按次数重试
+                    failure = f"native HTTP {status}: {detail}"
+                    break
                 raise NativeUnavailable(
-                    f"native HTTP {response.status_code}: {detail}"
+                    f"native HTTP {status}: {detail}", deterministic=True
                 )
             if response is None:
-                raise NativeUnavailable("native endpoint not found")
+                if route_missing:
+                    raise NativeUnavailable(
+                        failure or "native endpoint not found", deterministic=True
+                    )
+                if attempt >= retries:
+                    raise NativeUnavailable(failure or "native endpoint not found")
+                logger.info(
+                    "native transient failure (%s); retry %d/%d",
+                    failure or "no endpoint",
+                    attempt + 1,
+                    retries,
+                )
+                # 0.5s、1s、2s…，最多 4 秒
+                await asyncio.sleep(_retry_delay(attempt))
+                continue
 
             iterator = _iter_sse(response)
             buffered: list[dict[str, Any]] = []
@@ -800,10 +858,16 @@ async def stream_native(
                 if _is_rate_limited(event):
                     rate_limited = True
                     break
-            if rate_limited and attempt == 0:
+            # 4011 是突发限流，等 8 秒只重试一次：继续等下去只会让下游更久。
+            # 重试次数设为 0 时同样不重试。
+            if rate_limited and attempt < min(retries, 1):
                 await response.aclose()
                 response = None
-                logger.info("native burst rate limit hit; retrying in 8s")
+                logger.info(
+                    "native burst rate limit hit; retrying in 8s (%d/%d)",
+                    attempt + 1,
+                    min(retries, 1),
+                )
                 await asyncio.sleep(8)
                 continue
             for event in buffered:
@@ -1090,7 +1154,16 @@ async def adapt(
     turn: NativeTurn,
     back_map: Mapping[str, str],
     subagent: Optional[SubagentTarget] = None,
+    *,
+    early_header: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
+    """把原生事件转成翻译层认得的形状。
+
+    ``early_header`` 打开后，参数还没成为合法 JSON 对象时也先下发调用头：
+    参数生成期间客户端至少能看到「正在调用哪个工具」，不再整段空白。
+    包裹工具（``run_mcp``）的真实工具名在参数里，仍要等参数可解析。
+    """
+
     calls: dict[str, dict[str, Any]] = {}
     started: set[str] = set()
 
@@ -1149,7 +1222,9 @@ async def adapt(
             if not message:
                 message = f"native error {code}".strip()
             if code == "4001":
-                raise NativeUnavailable(f"native request rejected: {message}")
+                raise NativeUnavailable(
+                    f"native request rejected: {message}", deterministic=True
+                )
             # 1005 是模型/套餐不可用（extra 里带 plan），不是账号故障，
             # 不能因此把账号打进冷却。
             raise UpstreamError(
@@ -1205,20 +1280,24 @@ async def adapt(
                     )
             turn.pending = [dict(value) for value in calls.values()]
             # 参数是累计快照（可能是 "{}" 再覆盖成完整值），逐字增量下发会在
-            # 客户端拼出错乱 JSON，所以参数留到 flush 时整段发出。调用头只在
-            # 快照已是合法 JSON 对象时才发：参数被截断时下游会丢弃这条调用，
+            # 客户端拼出错乱 JSON，所以参数仍留到 flush 时整段发出。调用头默认
+            # 只在快照已是合法 JSON 对象时才发：参数被截断时下游会丢弃这条调用，
             # 提前发的头会让客户端拿着空参数去执行工具。内置子代理的参数是
             # 分片补丁，patch 中途不完整，同样不提前发头。没有客户端实现的
             # 内置工具也不发：这条调用可能由网关代答，不会交到客户端手里。
+            #
+            # early_header 打开后放宽为「工具名一确定就发头」：参数生成期间
+            # 客户端至少能看到正在调用哪个工具，不再整段空白。包裹工具
+            # （run_mcp 之类）的真实工具名在参数里，仍要等参数可解析。
             if (
                 call_id not in started
                 and tool_name
                 and tool_name not in MCP_RUNNER_NAMES
                 and not builtin_subagent
-                and _is_json_object(str(item.get("arguments") or ""))
                 and _is_client_tool(
                     tool_name, back_map, subagent, item.get("arguments")
                 )
+                and (_is_json_object(str(item.get("arguments") or "")) or early_header)
             ):
                 started.add(call_id)
                 client_name, _args = client_call(tool_name, "{}", back_map)
@@ -1661,18 +1740,40 @@ def has_followup_instruction(
 
 _gate_locks: dict[str, asyncio.Lock] = {}
 _gate_last: dict[str, float] = {}
+# 每个账号正在进行的原生请求数：只有已有请求在途时才需要错开起跑，
+# 账号空闲时直接放行，单请求不必为空转的保护间隔买单。
+_gate_inflight: dict[str, int] = {}
 
 
-async def gate(account_id: str, interval: float) -> None:
-    """同一账号的原生请求起点至少间隔 interval 秒，避免 4011 突发限流。"""
+async def gate(account_id: str, interval: float) -> bool:
+    """同一账号有原生请求在途时，新请求的起点至少间隔 interval 秒。
+
+    返回是否登记了在途计数；调用方在流结束后用 gate_release 还回去。
+    只有并发堆在一起时才排队：串行请求之间无论隔多久都不会被这道闸拖住。
+    """
 
     if interval <= 0 or not account_id:
-        return
+        return False
     lock = _gate_locks.setdefault(account_id, asyncio.Lock())
     async with lock:
         now = time.monotonic()
         last = _gate_last.get(account_id, 0.0)
-        wait = interval - (now - last)
-        if wait > 0:
-            await asyncio.sleep(wait)
+        if _gate_inflight.get(account_id, 0) > 0:
+            wait = interval - (now - last)
+            if wait > 0:
+                await asyncio.sleep(wait)
         _gate_last[account_id] = time.monotonic()
+        _gate_inflight[account_id] = _gate_inflight.get(account_id, 0) + 1
+        return True
+
+
+def gate_release(account_id: str) -> None:
+    """一次原生请求结束，把 gate 的在途计数还回去。"""
+
+    if not account_id:
+        return
+    count = _gate_inflight.get(account_id, 0) - 1
+    if count > 0:
+        _gate_inflight[account_id] = count
+    else:
+        _gate_inflight.pop(account_id, None)

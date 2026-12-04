@@ -134,15 +134,24 @@ class Config:
     api_key: str = ""
     reasoning_as_content: bool = True
     strict_tool_args: bool = True
-    tool_result_max_chars: int = 120000
-    history_max_chars: int = 1200000
+    # 单条工具结果与整段历史的字符上限。云端实测工具轮输入常到 30 万 token，
+    # 上限压低后每轮重复计费的输入明显减少；截断按整块进行，不会截半条。
+    tool_result_max_chars: int = 30000
+    history_max_chars: int = 400000
     history_max_messages: int = 0
-    tool_duplicate_warning: bool = True
     global_ide: bool = True
     # 原生工具通道默认开启；原生不可用时自动回退提示词桥接
     native_tools: bool = True
-    # 原生 agent 通道单账号的最小发起间隔：上游按突发频率限流（4011）
-    native_interval: float = 2.0
+    # 原生 agent 通道单账号的最小发起间隔。默认不等待：真实客户端没有这个
+    # 间隔，实测约 2900 次原生请求从未触发上游 4011 突发限流；真撞上了由
+    # native_retries 重试兜底，而不是让所有请求提前排队。需要保守时可调大。
+    native_interval: float = 0.0
+    # 原生通道瞬时失败（连接错误、5xx、4011）的重试次数；0 表示不重试。
+    # 只重试还没向下游产出任何内容的那一段，避免重复生成。
+    native_retries: int = 3
+    # 原生通道参数生成期间先下发调用头（工具名 + 空参数），避免客户端在
+    # 这段时间完全空白。默认关闭：参数被截断时客户端会拿到一次空参调用。
+    native_early_tool_header: bool = False
     native_history_chars: int = 1200000
     # 原生通道的服务端历史续聊：会话 id 固定、下一轮只发新消息 + history_id_list。
     # 默认关闭；实测通过前不要默认开启。
@@ -242,16 +251,17 @@ class Config:
             reasoning_as_content=_env_bool("TRAE_MOUTH_REASONING_AS_CONTENT", True),
             strict_tool_args=_env_bool("TRAE_MOUTH_STRICT_TOOL_ARGS", True),
             tool_result_max_chars=_env_int(
-                "TRAE_MOUTH_TOOL_RESULT_MAX_CHARS", 120000
+                "TRAE_MOUTH_TOOL_RESULT_MAX_CHARS", 30000
             ),
-            history_max_chars=_env_int("TRAE_MOUTH_HISTORY_MAX_CHARS", 1200000),
+            history_max_chars=_env_int("TRAE_MOUTH_HISTORY_MAX_CHARS", 400000),
             history_max_messages=_env_int("TRAE_MOUTH_HISTORY_MAX_MESSAGES", 0),
-            tool_duplicate_warning=_env_bool(
-                "TRAE_MOUTH_TOOL_DUPLICATE_WARNING", True
-            ),
             global_ide=_env_bool("TRAE_MOUTH_GLOBAL_IDE", True),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),
-            native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 2.0),
+            native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
+            native_retries=_env_int("TRAE_MOUTH_NATIVE_RETRIES", 3),
+            native_early_tool_header=_env_bool(
+                "TRAE_MOUTH_NATIVE_EARLY_TOOL_HEADER", False
+            ),
             native_history_chars=_env_int(
                 "TRAE_MOUTH_NATIVE_HISTORY_CHARS", 1200000
             ),

@@ -75,6 +75,14 @@ export type AdminLog = {
   completion_tokens: number;
   total_tokens: number;
   status: number;
+  /** 本轮是否声明了工具 */
+  tools_used: boolean;
+  /** 本轮实际产出的工具调用数 */
+  tool_calls: number;
+  /** native=原生工具，raw/web=文本桥；旧日志为空 */
+  transport: string;
+  /** 本轮是否因输出额度耗尽丢弃了残缺的工具调用 */
+  truncated: boolean;
   error_code: string;
   /** bill=真实账单，observed=观测扣费，unmetered=未计费，unknown=未知 */
   billing_type: string;

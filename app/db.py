@@ -421,6 +421,11 @@ USAGE_COLUMNS = {
     # 本轮请求是否带了工具定义、响应里是否真的产出了工具调用
     "tools_used": "INTEGER NOT NULL DEFAULT 0",
     "tool_calls": "INTEGER NOT NULL DEFAULT 0",
+    # 实际走的通道：native=原生工具，raw=IDE 文本桥，web=Web 通道；
+    # 空表示旧日志或非对话请求。用来区分「原生调用」与「回退文本桥」。
+    "transport": "TEXT NOT NULL DEFAULT ''",
+    # 本轮是否因输出额度耗尽丢掉了残缺的工具调用（行为不变，只做可观测）
+    "truncated": "INTEGER NOT NULL DEFAULT 0",
     # 扣费类型：bill=真实账单，observed=观测扣费，unmetered=未观测到扣费，
     # unknown=未知；聊天请求账单回查成功后由 attach_billing 标成 bill
     "billing_type": "TEXT NOT NULL DEFAULT ''",

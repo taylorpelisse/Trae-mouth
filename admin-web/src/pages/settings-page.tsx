@@ -49,7 +49,7 @@ function readSettingsTab(): SettingsTab {
 const BOOLEAN_KEYS = [
   "reasoning_as_content",
   "strict_tool_args",
-  "tool_duplicate_warning",
+  "native_early_tool_header",
   "global_ide",
   "prewarm_catalogs",
   "native_tools",
@@ -523,9 +523,15 @@ export function SettingsPage() {
               />
               <NumberField
                 label="原生通道最小间隔（秒）"
-                hint="同一账号两次原生请求的最小间隔，防止上游按突发频率限流"
+                hint="同一账号两次原生请求的最小间隔，0 表示不等待；撞到上游限流时由重试兜底"
                 value={values.native_interval}
                 onChange={(value) => setField("native_interval", value)}
+              />
+              <NumberField
+                label="原生通道重试次数"
+                hint="连接失败、5xx 与 4011 突发限流时重试几次，0 表示失败即回退文本通道"
+                value={values.native_retries}
+                onChange={(value) => setField("native_retries", value)}
               />
             </div>
           </SectionCard>
@@ -841,7 +847,7 @@ export function SettingsPage() {
 const BOOLEAN_LABELS: Record<string, string> = {
   reasoning_as_content: "推理内容回退正文",
   strict_tool_args: "严格工具参数",
-  tool_duplicate_warning: "重复工具调用提醒",
+  native_early_tool_header: "工具调用提前显示",
   global_ide: "全局 IDE",
   native_tools: "原生工具通道",
   prewarm_catalogs: "模型目录预热",
@@ -852,7 +858,7 @@ const BOOLEAN_LABELS: Record<string, string> = {
 const BOOLEAN_HINTS: Record<string, string> = {
   reasoning_as_content: "仅返回推理时回退为正文",
   strict_tool_args: "按 schema 校验和修复工具参数",
-  tool_duplicate_warning: "在上下文中提醒已完成的工具调用",
+  native_early_tool_header: "参数生成期间先显示工具名，避免这段完全空白；参数被截断时客户端可能拿到一次空参调用",
   global_ide: "开启后模型列表和请求只使用 IDE",
   native_tools: "工具走 /api/agent/v3 原生调用，失败自动退回文本通道",
   prewarm_catalogs: "启动时预加载模型目录，首次打开更快（下次启动生效）",

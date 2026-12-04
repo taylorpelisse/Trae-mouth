@@ -43,6 +43,12 @@ logger = logging.getLogger(__name__)
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
+# 确定性原生失败（参数不兼容、路由不支持、4001）按 (账号, 模型) 记住，
+# 短期直接走文本桥，省掉每个请求都先失败一次的代价。瞬时故障（5xx、
+# 连接抖动、空轮）不记，避免一次偶然失败把账号长期降级。
+NATIVE_UNSUPPORTED: dict[tuple[str, str], float] = {}
+NATIVE_UNSUPPORTED_TTL = 600
+
 
 class EmptyUpstreamError(UpstreamError):
     """Upstream finished without producing any payload."""
@@ -1093,6 +1099,15 @@ class OpenAIStreamTranslator:
         chunks.append("data: [DONE]\n\n")
         return chunks
 
+    def terminal(self, reason: str = "") -> str:
+        """错误收尾用：一个只带 finish_reason 的空 chunk。
+
+        错误事件本身没有收尾标记，只发 error + [DONE] 时部分客户端会一直
+        停在「思考中」。补这个块让它们按协议结束本轮，错误信息照旧下发。
+        """
+
+        return self._chunk({}, finish_reason=reason or self.finish_reason or "stop")
+
     def message(self) -> dict[str, Any]:
         message: dict[str, Any] = {
             "role": "assistant",
@@ -1222,6 +1237,12 @@ async def _preflight_stream(
                 or data.get("response")
             )
             if isinstance(fragment, str) and fragment:
+                return buffered, True
+            continue
+        if name == "tool_call_start":
+            # 原生通道提前下发的调用头：对下游已经是一个可见的载荷，
+            # 不能继续等整轮收尾才下响应头。
+            if data.get("tool_call"):
                 return buffered, True
             continue
         if name == "tool_call":
@@ -1450,6 +1471,8 @@ def create_openai_router(
             "cached_tokens": int(event.get("cached_tokens") or 0),
             "credits": round(float(event.get("credits") or 0), 4),
             "billing_ok": bool(event.get("billing_ok") or 0),
+            # 本轮因输出额度耗尽丢弃了残缺的工具调用（行为不变，仅可观测）
+            "truncated": bool(event.get("truncated") or 0),
             # 账单有延迟：pending 表示还在退避重查，不能当成"0 消耗"
             "billing_status": "settled" if event.get("billing_ok") else "pending",
         }
@@ -1612,6 +1635,8 @@ def create_openai_router(
         endpoint: str = "/v1/chat/completions",
         tools_used: bool = False,
         tool_calls: int = 0,
+        transport: str = "",
+        truncated: bool = False,
     ) -> None:
         payload = usage if isinstance(usage, Mapping) else {}
         prompt_tokens = int(payload.get("prompt_tokens") or 0)
@@ -1648,6 +1673,8 @@ def create_openai_router(
                 conversation_key=conversation_key,
                 tools_used=tools_used,
                 tool_calls=tool_calls,
+                transport=transport,
+                truncated=truncated,
             )
             api_keys.record_usage(
                 auth.key_id,
@@ -1759,6 +1786,23 @@ def create_openai_router(
             and payload.tool_choice != "none"
         )
 
+    def native_unsupported(account_id: str, model: str) -> bool:
+        """这个账号与模型最近是否被判过「原生确定性不可用」。"""
+
+        key = (account_id, model)
+        until = NATIVE_UNSUPPORTED.get(key)
+        if until is None:
+            return False
+        if until <= time.time():
+            NATIVE_UNSUPPORTED.pop(key, None)
+            return False
+        return True
+
+    def note_native_unsupported(account_id: str, model: str) -> None:
+        NATIVE_UNSUPPORTED[(account_id, model)] = (
+            time.time() + NATIVE_UNSUPPORTED_TTL
+        )
+
     async def _open_native(
         record: Any,
         secrets: Any,
@@ -1841,7 +1885,7 @@ def create_openai_router(
                 device_id=device.device_id,
             )
             path = native_agent.COMMIT_PATH
-            turn = native_agent.NativeTurn(
+            turn_args = dict(
                 conversation_id=session.conversation_id,
                 session_id=session.conversation_id,
                 task_id=session.task_id,
@@ -1890,45 +1934,72 @@ def create_openai_router(
                 int(getattr(config, "native_history_chars", 0) or 0),
                 image_refs=history_images,
             )
-            if history_images:
-                prompt += (
-                    "\n\n（历史图片用 [历史图片 #n] 标注；需要查看时调用 "
-                    "view_image(index=n)。）"
-                )
+            # 历史图片的查看方式写在 view_image 的工具描述里，不再在 prompt 末尾
+            # 追加说明段落：它紧贴用户消息，会被当成用户本轮输入的一部分。
             prompt += native_agent.prompt_rules(
                 native_choice, payload.parallel_tool_calls, entries
             )
-            # 原生任务只认上传后的引用编号；任一张上传失败就整体退回 IDE 通道。
+            # 原生任务只认上传后的引用编号。
             # 只上传最后一条用户消息里的图片：历史图片已在正文留省略标记，
             # 重复上传会让模型把它们当成本轮附件（实测会答错图片数量和颜色）。
+            urls = list(
+                dict.fromkeys(
+                    ide_chat.collect_image_urls(
+                        [
+                            {
+                                "role": "user",
+                                "content": native_agent.last_user_content(
+                                    payload.messages
+                                ),
+                            }
+                        ]
+                    )
+                )
+            )
             image_ids: list[str] = []
             uploaded_images: list[tuple[str, str]] = []
-            for url in dict.fromkeys(
-                ide_chat.collect_image_urls(
-                    [
-                        {
-                            "role": "user",
-                            "content": native_agent.last_user_content(
-                                payload.messages
-                            ),
-                        }
-                    ]
-                )
-            ):
-                image_id = await ide_upload.upload_image(
-                    config,
-                    secrets.token,
-                    record.user_id,
-                    device,
-                    url,
-                    account_id=record.id,
-                    transport=transport,
-                    client=async_client,
-                )
+            # 上传失败同样按「原生通道重试次数」重试：单张图抖动不该直接
+            # 丢掉整个原生通道。重试次数为 0 时只试一次。
+            upload_retries = native_agent.retry_count(config)
+            for url in urls:
+                image_id = ""
+                for attempt in range(upload_retries + 1):
+                    image_id = await ide_upload.upload_image(
+                        config,
+                        secrets.token,
+                        record.user_id,
+                        device,
+                        url,
+                        account_id=record.id,
+                        transport=transport,
+                        client=async_client,
+                    )
+                    if image_id:
+                        break
+                    if attempt >= upload_retries:
+                        break
+                    delay = min(2.0, 0.5 * (attempt + 1))
+                    logger.info(
+                        "native image upload failed (%d/%d); retrying in %ss account=%s",
+                        attempt + 1,
+                        upload_retries,
+                        delay,
+                        record.id,
+                    )
+                    await asyncio.sleep(delay)
                 if not image_id:
-                    raise native_agent.NativeUnavailable("image upload failed")
+                    # 重试后仍失败就跳过这张，其余图片照常上传。
+                    logger.warning(
+                        "native image upload failed, skipping one image account=%s",
+                        record.id,
+                    )
+                    continue
                 image_ids.append(image_id)
                 uploaded_images.append((image_id, _image_media_type(url)))
+            if urls and not image_ids:
+                # 全部失败时不能继续：模型只能看到文字，看不到图，比退回
+                # IDE 文本桥接（图片可直传）更差。
+                raise native_agent.NativeUnavailable("image upload failed")
             if uploaded_images:
                 image_store.append(image_key, uploaded_images)
             body = native_agent.build_create_body(
@@ -1944,50 +2015,99 @@ def create_openai_router(
                 history_ids=history_ids,
             )
             path = native_agent.CREATE_PATH
-            turn = native_agent.NativeTurn(
+            turn_args = dict(
                 conversation_id=conversation_id,
                 session_id=session_id or conversation_id,
                 request_seq=1,
             )
 
+        # 本轮的原生状态。空响应重试时每次重新构造，避免上一轮的
+        # task_id / history_ids / pending 混进新一轮。
+        turn = native_agent.NativeTurn(**turn_args)
+
         # 账单基线查询与账号节流并行，基本不增加请求延迟。
-        await asyncio.gather(
-            native_agent.gate(
+        gate_state = {"entered": False}
+
+        async def enter_gate() -> None:
+            gate_state["entered"] = await native_agent.gate(
                 record.id, float(getattr(config, "native_interval", 0) or 0)
-            ),
-            native_billing_tracker.before(
-                turn.usage_id, secrets.token, request_id
-            ),
-        )
-        raw = native_agent.stream_native(
-            config,
-            secrets.token,
-            record.user_id,
-            device,
-            body,
-            path,
-            transport=transport,
-            client=async_client,
-        )
-        adapted = native_agent.adapt(raw, turn, back_map, subagent)
-        try:
-            buffered, ok = await _preflight(adapted)
-        except native_agent.NativeUnavailable:
-            await adapted.aclose()
-            await native_billing_tracker.drop(turn.usage_id, request_id)
-            reset_native_state()
-            raise
-        except BaseException:
-            await adapted.aclose()
-            await native_billing_tracker.drop(turn.usage_id, request_id)
-            raise
-        if not ok:
-            await adapted.aclose()
-            await native_billing_tracker.drop(turn.usage_id, request_id)
-            reset_native_state()
-            raise native_agent.NativeUnavailable(
-                "native turn finished without any payload"
             )
+
+        try:
+            await asyncio.gather(
+                enter_gate(),
+                native_billing_tracker.before(
+                    turn.usage_id, secrets.token, request_id
+                ),
+            )
+        except BaseException:
+            if gate_state["entered"]:
+                gate_state["entered"] = False
+                native_agent.gate_release(record.id)
+            raise
+
+        def release_gate() -> None:
+            """这次请求结束：把账号的 gate 在途计数还回去。"""
+
+            if gate_state["entered"]:
+                gate_state["entered"] = False
+                native_agent.gate_release(record.id)
+        # 空轮（没有正文、思考或调用）多半是上游偶发的空响应：同账号重开
+        # 一次再试，而不是立刻回退文本通道。只补一次：传输层已按设置重试，
+        # 两层都用满会把请求拖成几十次。续接轮不重试，避免重复回灌工具结果。
+        empty_retries = (
+            1 if native_agent.retry_count(config) > 0 and path == native_agent.CREATE_PATH else 0
+        )
+        while True:
+            raw = native_agent.stream_native(
+                config,
+                secrets.token,
+                record.user_id,
+                device,
+                body,
+                path,
+                transport=transport,
+                client=async_client,
+            )
+            adapted = native_agent.adapt(
+                raw,
+                turn,
+                back_map,
+                subagent,
+                early_header=bool(config.native_early_tool_header),
+            )
+            try:
+                buffered, ok = await _preflight(adapted)
+            except native_agent.NativeUnavailable:
+                await adapted.aclose()
+                await native_billing_tracker.drop(turn.usage_id, request_id)
+                release_gate()
+                reset_native_state()
+                raise
+            except BaseException:
+                await adapted.aclose()
+                await native_billing_tracker.drop(turn.usage_id, request_id)
+                release_gate()
+                raise
+            if ok:
+                break
+            await adapted.aclose()
+            if empty_retries <= 0:
+                await native_billing_tracker.drop(turn.usage_id, request_id)
+                release_gate()
+                reset_native_state()
+                raise native_agent.NativeUnavailable(
+                    "native turn finished without any payload"
+                )
+            empty_retries -= 1
+            logger.info(
+                "native turn finished without any payload; retrying (%d left)",
+                empty_retries,
+            )
+            await asyncio.sleep(1.0)
+            # 换一个干净的 turn：失败那次可能已经记了半截 history id。
+            # 计费轮保留：重试成功的那一轮仍用同一个 request_id 结算。
+            turn = native_agent.NativeTurn(**turn_args)
 
         # 一轮的收尾事件：工具调用与完成信号。先攒着不发给下游，等确认这一轮
         # 不需要网关代答再放行。
@@ -2057,7 +2177,11 @@ def create_openai_router(
                 while True:
                     tail: list[dict[str, Any]] = []
                     async for event in source:
-                        if tail or event.get("event") in turn_end_events:
+                        # 只扣住收尾事件（工具调用与完成信号）：它们可能被网关
+                        # 代答，提前下发会把不该交给客户端的调用暴露出去。
+                        # 思考与正文必须立刻放行：上游常在生成调用参数前后继续
+                        # 输出思考，一并扣住会让思考中途停住、整轮结束才继续。
+                        if event.get("event") in turn_end_events:
                             tail.append(event)
                             continue
                         yield event
@@ -2121,12 +2245,8 @@ def create_openai_router(
                                 device_id=device.device_id,
                                 images=images,
                             )
-                            await native_agent.gate(
-                                record.id,
-                                float(
-                                    getattr(config, "native_interval", 0) or 0
-                                ),
-                            )
+                            # 代答轮次是同一请求内的串行续轮，不是并发起跑，
+                            # 不再走账号节流闸；前面的轮次已经占着在途计数。
                             source = native_agent.adapt(
                                 native_agent.stream_native(
                                     config,
@@ -2141,6 +2261,7 @@ def create_openai_router(
                                 reply,
                                 back_map,
                                 subagent,
+                                early_header=bool(config.native_early_tool_header),
                             )
                             try:
                                 head, ok = await _preflight(source)
@@ -2209,11 +2330,8 @@ def create_openai_router(
                             user_id=record.user_id,
                             device_id=device.device_id,
                         )
-                        # 代答的几轮不单独查账单基线：它们的用量会并进本轮的增量里
-                        await native_agent.gate(
-                            record.id,
-                            float(getattr(config, "native_interval", 0) or 0),
-                        )
+                        # 代答的几轮不单独查账单基线：它们的用量会并进本轮的增量里；
+                        # 也不走账号节流闸：这是同一请求内的串行续轮，不是并发起跑。
                         source = native_agent.adapt(
                             native_agent.stream_native(
                                 config,
@@ -2228,6 +2346,7 @@ def create_openai_router(
                             reply,
                             back_map,
                             subagent,
+                            early_header=bool(config.native_early_tool_header),
                         )
                         try:
                             head, ok = await _preflight(source)
@@ -2256,6 +2375,7 @@ def create_openai_router(
                     persist()
                 except Exception:
                     logger.exception("failed to persist native session")
+                release_gate()
 
         return chained(), turn
 
@@ -2301,8 +2421,14 @@ def create_openai_router(
             getattr(request.state, "trae_endpoint", "") or "/v1/chat/completions"
         )
 
+        # 实际走的通道：native / raw（IDE 文本桥）/ web，写进日志供后台区分
+        # 「原生调用」与「回退文本桥」。
+        transport_used = ""
+
         def _record_usage(**kwargs: Any) -> None:
-            record_usage(endpoint=endpoint_path, **kwargs)
+            record_usage(
+                endpoint=endpoint_path, transport=transport_used, **kwargs
+            )
         client_ip = request_ip(request)
         client_name = (
             request.headers.get("x-trae-client", "").strip()
@@ -2516,7 +2642,9 @@ def create_openai_router(
                 native_used = False
                 native_turn = None
                 billing_session_id = upstream_session_id
-                if _native_enabled(payload, web):
+                if _native_enabled(payload, web) and not native_unsupported(
+                    record.id, payload.model
+                ):
                     try:
                         stream, native_turn = await _open_native(
                             record,
@@ -2530,11 +2658,16 @@ def create_openai_router(
                             request_id,
                         )
                         native_used = True
+                        transport_used = "native"
                         billing_session_id = native_turn.conversation_id
                     except native_agent.NativeUnavailable as exc:
                         logger.warning(
                             "native tool channel unavailable, falling back: %s", exc
                         )
+                        # 确定性失败记住一小段时间：下次同一账号与模型直接走
+                        # 文本桥，不再先失败一次。瞬时故障不记。
+                        if getattr(exc, "deterministic", False):
+                            note_native_unsupported(record.id, payload.model)
                         stream = None
                     except UpstreamError as exc:
                         last_error = exc
@@ -2551,6 +2684,7 @@ def create_openai_router(
                             continue
                         raise
                 if stream is None:
+                    transport_used = "web" if web else "raw"
                     if web:
                         stream = web_chat.stream_chat(
                             config,
@@ -2577,9 +2711,9 @@ def create_openai_router(
                                 config.history_max_messages or 0
                             ),
                             max_prompt_tokens=max_prompt_tokens,
-                            include_completed_calls=bool(
-                                config.tool_duplicate_warning
-                            ),
+                            # 文本桥接固定提醒「已执行的调用不要重跑」：它只在
+                            # 回退通道生效，开关已让位给「工具调用提前显示」。
+                            include_completed_calls=True,
                         )
                         stream = ide_chat.stream_raw(
                             config,
@@ -2705,6 +2839,8 @@ def create_openai_router(
                         conversation_key=conversation_key,
                         tools_used=tools_expected,
                         tool_calls=len(translator.calls),
+                        # 输出额度耗尽时丢弃了残缺调用：行为不变，只落库供排查
+                        truncated=translator.dropped_truncated_call,
                     )
                     if native_used and native_turn is not None:
                         # 原生工具链：每轮按会话基线差记账，后台结算
@@ -2813,6 +2949,9 @@ def create_openai_router(
                                 }
                             }
                         )
+                        # 错误事件没有收尾标记：补一个空 delta 的终态块，
+                        # 否则只认 finish_reason 的客户端会一直停在思考中。
+                        yield translator.terminal()
                         yield "data: [DONE]\n\n"
                     except BaseException:
                         status_code = 499
@@ -2843,6 +2982,7 @@ def create_openai_router(
                                 conversation_key=conversation_key,
                                 tools_used=tools_expected,
                                 tool_calls=len(translator.calls),
+                                truncated=translator.dropped_truncated_call,
                             )
                             if native_used and native_turn is not None:
                                 if status_code == 200:

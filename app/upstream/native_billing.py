@@ -50,7 +50,9 @@ class NativeBillingTracker:
         poll_interval: float = 1.2,
         settle_grace: float = 12.0,
         poll_timeout: float = 20.0,
-        fetch_timeout: float = 2.5,
+        # 基线查询挡在每轮请求前面，只给很短的时间：查不到就用上次轮询
+        # 的总量当基线，差量留给后台 _poll 补，不能拖慢首字。
+        fetch_timeout: float = 0.8,
     ) -> None:
         self.fetch = fetch
         self.inject = inject
