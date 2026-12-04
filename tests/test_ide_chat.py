@@ -1347,12 +1347,33 @@ def test_compact_history_respects_token_budget() -> None:
     assert kept[-1]["content"] == "最新问题"
 
 
-def test_compact_history_quantizes_window_start() -> None:
-    # 撞线后起点对齐到 16 条一档：这里需要保留 200 条，起点 100 会被
-    # 抬到 112，多丢 12 条，换接下来若干轮起点不动、前缀缓存不断。
+def test_compact_history_aligns_window_start_to_content_grid() -> None:
+    # 撞线后起点对齐到「内容量」刻度（预算的 15%）：这里需要保留 200 条、
+    # 起点 100，累计 1000 字会被抬到 1200 字刻度，多丢 20 条，换接下来
+    # 十几轮起点完全不动、前缀缓存不断。
     messages = [{"role": "user", "content": "0123456789"} for _ in range(300)]
     kept = ide_chat._compact_history(messages, 2000, 0)
-    assert len(kept) == 188
+    assert len(kept) == 180
+
+
+def test_compact_history_window_start_stable_across_turns() -> None:
+    """持续追加消息时，窗口只在跨内容刻度时跳一次，不是每轮都挪。"""
+
+    budget = 120_000
+    messages = [
+        {"role": "user", "content": f"u{index:04d}|" + "x" * 995}
+        for index in range(300)
+    ]
+    sizes: list[int] = []
+    for turn in range(200):
+        messages.append(
+            {"role": "assistant", "content": f"a{turn:04d}|" + "y" * 995}
+        )
+        kept = ide_chat._compact_history(messages, budget, 0)
+        sizes.append(len(kept))
+    jumps = sum(1 for left, right in zip(sizes, sizes[1:]) if right < left)
+    # 刻度约为预算的 15%，200 轮里只跳十几次；逐条挪会是 200 次
+    assert jumps <= 25
 
 
 def test_tool_results_are_truncated_before_budgeting() -> None:

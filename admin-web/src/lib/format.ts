@@ -3,15 +3,10 @@ export function asNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(number) ? number : fallback;
 }
 
+// 除模型属性（上下文、最大输出，走 formatContext 的 K/M）外，所有数字一律
+// 完整显示：积分、Token、请求数都按千分位展开，不做万/亿/M 缩写。
 export function formatNumber(value: unknown): string {
-  const number = asNumber(value);
-  if (Math.abs(number) >= 100_000_000) {
-    return (number / 100_000_000).toFixed(1).replace(/\.0$/, "") + "亿";
-  }
-  if (Math.abs(number) >= 10_000) {
-    return (number / 10_000).toFixed(1).replace(/\.0$/, "") + "万";
-  }
-  return number.toLocaleString("zh-CN");
+  return asNumber(value).toLocaleString("zh-CN");
 }
 
 export function formatFullNumber(value: unknown): string {
@@ -28,20 +23,6 @@ export function formatContext(value: unknown): string {
   }
   if (number >= 1000) {
     return `${Math.round(number / 1000)}K`;
-  }
-  return number.toLocaleString("zh-CN");
-}
-
-export function formatMillion(value: unknown): string {
-  const number = asNumber(value);
-  if (!number) return "0M";
-  return `${(number / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
-}
-
-export function formatTokenCount(value: unknown): string {
-  const number = asNumber(value);
-  if (Math.abs(number) >= 1_000_000) {
-    return `${(number / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
   }
   return number.toLocaleString("zh-CN");
 }

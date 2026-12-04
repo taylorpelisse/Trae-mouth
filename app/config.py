@@ -134,10 +134,11 @@ class Config:
     api_key: str = ""
     reasoning_as_content: bool = True
     strict_tool_args: bool = True
-    # 单条工具结果与整段历史的字符上限。云端实测工具轮输入常到 30 万 token，
-    # 上限压低后每轮重复计费的输入明显减少；截断按整块进行，不会截半条。
+    # 单条工具结果与整段历史的字符上限。历史预算只作为「模型目录没给上下文」
+    # 时的兜底，真正的硬顶是上下文窗口（max_prompt_tokens）。预算压低会让裁剪
+    # 提前触发、前缀缓存频繁断开，单轮成本反而成倍上升。
     tool_result_max_chars: int = 30000
-    history_max_chars: int = 400000
+    history_max_chars: int = 1200000
     history_max_messages: int = 0
     global_ide: bool = True
     # 原生工具通道默认开启；原生不可用时自动回退提示词桥接
@@ -253,7 +254,7 @@ class Config:
             tool_result_max_chars=_env_int(
                 "TRAE_MOUTH_TOOL_RESULT_MAX_CHARS", 30000
             ),
-            history_max_chars=_env_int("TRAE_MOUTH_HISTORY_MAX_CHARS", 400000),
+            history_max_chars=_env_int("TRAE_MOUTH_HISTORY_MAX_CHARS", 1200000),
             history_max_messages=_env_int("TRAE_MOUTH_HISTORY_MAX_MESSAGES", 0),
             global_ide=_env_bool("TRAE_MOUTH_GLOBAL_IDE", True),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),

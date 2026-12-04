@@ -31,13 +31,7 @@ import {
 } from "recharts";
 import { apiGet } from "../lib/api";
 import type { Account, CreditSummary, DashboardMetrics, UpdateInfo } from "../lib/types";
-import {
-  formatDuration,
-  formatFullNumber,
-  formatMillion,
-  formatNumber,
-  formatTokenCount,
-} from "../lib/format";
+import { formatDuration, formatFullNumber, formatNumber } from "../lib/format";
 import { Button } from "../components/ui/button";
 import { SectionCard } from "../components/ui/card";
 import { EmptyState, PageHeader, StatCard } from "../components/ui/feedback";
@@ -388,7 +382,7 @@ export function DashboardPage() {
         <StatCard
           label="今日 Token"
           loading={metrics.isLoading}
-          value={formatMillion(today?.tokens ?? 0)}
+          value={formatNumber(today?.tokens ?? 0)}
           hint="prompt + completion"
           icon={<Cpu className="h-4 w-4" />}
         />
@@ -505,7 +499,7 @@ export function DashboardPage() {
                 <div>
                   Token
                   <p className="mt-1 text-base font-medium tabular-nums text-ink">
-                    {formatMillion(usage?.total_tokens ?? 0)}
+                    {formatNumber(usage?.total_tokens ?? 0)}
                   </p>
                 </div>
                 <div>
@@ -591,7 +585,7 @@ export function DashboardPage() {
           <>
             <div className="mb-4 grid grid-cols-3 gap-3">
               {[
-                ["Token 消耗", formatTokenCount(usageTotals?.tokens ?? 0), "text-ink"],
+                ["Token 消耗", formatNumber(usageTotals?.tokens ?? 0), "text-ink"],
                 ["积分消耗", formatNumber(usageTotals?.credits ?? 0), "text-danger"],
                 ["调用次数", formatNumber(usageTotals?.requests ?? 0), "text-ink"],
               ].map(([label, value, tone]) => (
@@ -614,7 +608,7 @@ export function DashboardPage() {
                     tickLine={false}
                     axisLine={false}
                     width={56}
-                    tickFormatter={(value) => formatTokenCount(value)}
+                    tickFormatter={(value) => formatNumber(value)}
                   />
                   <YAxis
                     yAxisId="credits"
@@ -658,13 +652,13 @@ export function DashboardPage() {
               <span>
                 输入 Token{" "}
                 <span className="font-medium tabular-nums text-ink">
-                  {formatMillion(usageTotals?.prompt_tokens ?? 0)}
+                  {formatNumber(usageTotals?.prompt_tokens ?? 0)}
                 </span>
               </span>
               <span>
                 输出 Token{" "}
                 <span className="font-medium tabular-nums text-ink">
-                  {formatMillion(usageTotals?.completion_tokens ?? 0)}
+                  {formatNumber(usageTotals?.completion_tokens ?? 0)}
                 </span>
               </span>
               <span title="只统计账单已回查的请求">

@@ -1976,9 +1976,11 @@ HEAD_BUDGET_RATIO = 0.25
 # 预算小于这个量级时不做头部保留：那样只会挤掉更重要的近期对话。
 HEAD_MIN_CHARS = 8192
 HEAD_MIN_TOKENS = 4096
-# 裁剪窗口起点的量化间隔（消息条数）。撞线时把起点对齐到这个间隔，起点
-# 会在接下来若干轮保持不动，上游前缀缓存只在跳点时断一次，而不是每轮都断。
-COMPACT_START_QUANTUM = 16
+# 裁剪窗口起点按「内容量」对齐的网格刻度，取历史预算的这个比例。网格从历史
+# 开头起算，新消息只追加在末尾，刻度本身不会移动，因此起点能在若干轮里保持
+# 不动，上游前缀缓存只在跨刻度时断一次。按消息条数对齐在工具轮里不可控：
+# 一条工具结果可能几十万字符，普通消息只有几十字符，跳点频率会随内容大小漂移。
+COMPACT_CUT_STEP_RATIO = 0.15
 
 
 def _compact_history(
@@ -2103,26 +2105,49 @@ def _compact_history(
             break
         used_chars += size
         used_tokens += tokens
-    # 起点量化：撞线时多丢几条，把起点对齐到固定间隔。起点在接下来若干轮
-    # 保持不动，前缀缓存就不会每轮都断在新起点上；否则每轮都要重算尾窗。
+    # 起点对齐到「内容量」网格：撞线时把起点抬到下一根刻度线。刻度由历史
+    # 开头累计的内容量决定，新消息只追加在末尾，刻度本身不动，所以接下来
+    # 若干轮算出的起点完全一样，前缀缓存只在跨刻度时断一次。按消息条数对齐
+    # 在工具轮里不可控：一条工具结果可能几十万字符，普通消息只有几十字符。
     if 0 < start < len(tail):
-        quantized = min(
-            len(tail) - 1,
-            ((start + COMPACT_START_QUANTUM - 1) // COMPACT_START_QUANTUM)
-            * COMPACT_START_QUANTUM,
+        step_chars = (
+            int(remaining_chars * COMPACT_CUT_STEP_RATIO) if max_chars > 0 else 0
         )
-        extra_chars = sum(
-            _history_message_size(message) for _index, message in tail[start:quantized]
+        step_tokens = (
+            int(remaining_tokens * COMPACT_CUT_STEP_RATIO)
+            if max_prompt_tokens > 0
+            else 0
         )
-        extra_tokens = sum(
-            _history_message_tokens(message) for _index, message in tail[start:quantized]
-        )
-        char_cap = max_chars * 0.1 if max_chars > 0 else None
-        token_cap = remaining_tokens * 0.1 if remaining_tokens > 0 else None
-        if (char_cap is None or extra_chars <= char_cap) and (
-            token_cap is None or extra_tokens <= token_cap
-        ):
-            start = quantized
+        if step_chars > 0 or step_tokens > 0:
+            cum_chars = 0
+            cum_tokens = 0
+            for offset in range(start):
+                index, message = tail[offset]
+                count_reasoning = index == reasoning_index
+                cum_chars += _history_message_size(message, count_reasoning)
+                cum_tokens += _history_message_tokens(message, count_reasoning)
+            char_line = (
+                ((cum_chars + step_chars - 1) // step_chars) * step_chars
+                if step_chars > 0
+                else -1
+            )
+            token_line = (
+                ((cum_tokens + step_tokens - 1) // step_tokens) * step_tokens
+                if step_tokens > 0
+                else -1
+            )
+            # 已经正好落在刻度线上就不再多丢，否则每轮都白白让出一格；
+            # 至少留下最后一条，避免极端预算下把整段历史丢光
+            while start < len(tail) - 1:
+                if (char_line < 0 or cum_chars >= char_line) and (
+                    token_line < 0 or cum_tokens >= token_line
+                ):
+                    break
+                index, message = tail[start]
+                count_reasoning = index == reasoning_index
+                cum_chars += _history_message_size(message, count_reasoning)
+                cum_tokens += _history_message_tokens(message, count_reasoning)
+                start += 1
     kept = kept_head + tail[start:]
     if not kept and candidates:
         kept = [candidates[-1]]
