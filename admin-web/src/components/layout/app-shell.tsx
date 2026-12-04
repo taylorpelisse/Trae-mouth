@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   Boxes,
@@ -17,8 +17,9 @@ import {
 } from "lucide-react";
 import { apiGet, apiPost } from "../../lib/api";
 import type { Account, AdminModel, ApiKey } from "../../lib/types";
-import { cn } from "../../lib/cn";
 import { applyLocale } from "../../lib/locale";
+import { BottomDock } from "./bottom-dock";
+import { PageTransition } from "./page-transition";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
@@ -88,10 +89,10 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
   }, [onSearch]);
 
   return (
-    <header className="sticky top-0 z-30 border-b border-border bg-canvas/85 backdrop-blur">
+    <header className="app-header sticky top-0 z-30 border-b border-border bg-canvas/85 backdrop-blur">
       <div className="mx-auto flex h-14 w-full max-w-content items-center justify-between gap-4 px-6">
         <div className="flex items-center gap-2.5">
-          <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" className="h-7 w-7 shrink-0 rounded-[9px]" />
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" className="h-7 w-7 shrink-0 rounded-tile" />
           <span className="text-[15px] font-semibold text-ink">Trae Mouth</span>
           <div className="ml-1 flex items-center gap-0.5">
             <Tooltip>
@@ -197,41 +198,6 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
         </div>
       </div>
     </header>
-  );
-}
-
-function BottomDock() {
-  const location = useLocation();
-  return (
-    <nav
-      aria-label="主导航"
-      className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-5"
-    >
-      <div className="flex max-w-full items-center gap-1 overflow-x-auto scrollbar-none rounded-card border border-border bg-card/95 p-1.5 shadow-dock backdrop-blur">
-        {NAV_ITEMS.map((item) => {
-          const active =
-            location.pathname === item.path ||
-            location.pathname.startsWith(`${item.path}/`);
-          const Icon = item.icon;
-          return (
-            <Link
-              key={item.path}
-              to={item.path}
-              aria-current={active ? "page" : undefined}
-              className={cn(
-                "flex shrink-0 items-center gap-1.5 rounded-field px-3.5 py-2 text-13 font-medium transition-colors",
-                active
-                  ? "bg-accent text-white"
-                  : "text-muted hover:bg-canvas hover:text-ink",
-              )}
-            >
-              <Icon className="h-4 w-4" aria-hidden />
-              <span className="whitespace-nowrap">{item.label}</span>
-            </Link>
-          );
-        })}
-      </div>
-    </nav>
   );
 }
 
@@ -408,10 +374,10 @@ export function AppShell() {
         className="pointer-events-none fixed inset-x-0 top-14 z-30 h-0.5 origin-left bg-accent"
         style={{ transform: `scaleX(${progress})`, transition: "transform 80ms linear" }}
       />
-      <main className="mx-auto w-full max-w-content flex-1 px-6 pb-32 pt-10">
-        <Outlet />
+      <main className="app-main mx-auto w-full max-w-content flex-1 px-6 pb-32 pt-10">
+        <PageTransition />
       </main>
-      <BottomDock />
+      <BottomDock items={NAV_ITEMS} />
       <SearchDialog open={searchOpen} onOpenChange={setSearchOpen} />
     </div>
   );

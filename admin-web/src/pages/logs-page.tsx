@@ -12,6 +12,7 @@ import {
 } from "../lib/format";
 import { Button } from "../components/ui/button";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
+import { KeyValueList } from "../components/ui/key-value-list";
 import {
   Dialog,
   DialogDescription,
@@ -370,8 +371,9 @@ export function LogsPage() {
                 <DialogTitle>请求详情</DialogTitle>
                 <DialogDescription>{selectedLog.request_id}</DialogDescription>
               </DialogHeader>
-              <dl className="mt-6 divide-y divide-border/70 text-13">
-                {[
+              <KeyValueList
+                className="mt-6"
+                items={[
                   ["请求 ID", selectedLog.request_id || "—"],
                   ["时间", logTime(selectedLog.time)],
                   ["端点", selectedLog.endpoint || "—"],
@@ -410,16 +412,8 @@ export function LogsPage() {
                       : formatNumber(selectedLog.credits),
                   ],
                   ["错误", selectedLog.error_code || "—"],
-                ].map(([label, value]) => (
-                  <div
-                    key={String(label)}
-                    className="flex items-start justify-between gap-4 py-2.5"
-                  >
-                    <dt className="shrink-0 text-muted">{String(label)}</dt>
-                    <dd className="break-all text-right text-ink">{String(value)}</dd>
-                  </div>
-                ))}
-              </dl>
+                ]}
+              />
             </>
           ) : null}
         </SheetContent>

@@ -4,7 +4,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   CircleAlert,
-  ClipboardCopy,
   Download,
   FolderInput,
   GripVertical,
@@ -23,7 +22,6 @@ import { toast } from "sonner";
 import { apiDelete, apiGet, apiPatch, apiPost, queryString } from "../lib/api";
 import type { Account, CheckinAutoStatus, CreditSummary } from "../lib/types";
 import {
-  copyText,
   daysUntil,
   formatNumber,
   formatTime,
@@ -31,6 +29,8 @@ import {
 import { cn } from "../lib/cn";
 import { Badge, Progress } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { CopyButton } from "../components/ui/copy-button";
+import { StatusBadge } from "../components/ui/status-badge";
 import {
   Dialog,
   DialogContent,
@@ -113,7 +113,7 @@ const STATUS_OPTIONS = [
 
 function accountHealth(account: Account) {
   if (account.status === "disabled") {
-    return { key: "attention", label: "已停用", detail: "已停用", tone: "muted" as const };
+    return { key: "attention", label: "已停用", detail: "已停用", tone: "pending" as const };
   }
   if (account.status === "cooldown") {
     return {
@@ -705,7 +705,7 @@ export function AccountsPage() {
                                 </TooltipTrigger>
                                 <TooltipContent
                                   side="left"
-                                  className="rounded-[24px] px-3.5 py-3"
+                                  className="rounded-card px-3.5 py-3"
                                 >
                                   <p className="text-xs font-medium text-ink">
                                     临期积分
@@ -1017,12 +1017,12 @@ const LOG_CATEGORIES = [
   { value: "other", label: "其他" },
 ];
 
-type LogTone = "default" | "muted" | "success" | "warning" | "danger" | "accent";
+type LogTone = "default" | "muted" | "success" | "warning" | "danger" | "accent" | "pending";
 
 // 事件名由后端按前缀写出，这里只负责展示文案与颜色
 const LOG_EVENT_META: Record<string, { label: string; tone: LogTone }> = {
   checkin_ok: { label: "签到成功", tone: "success" },
-  checkin_already: { label: "今日已签", tone: "muted" },
+  checkin_already: { label: "今日已签", tone: "pending" },
   checkin_rate_limited: { label: "签到限流", tone: "warning" },
   checkin_failed: { label: "签到失败", tone: "danger" },
   token_refresh_ok: { label: "续期成功", tone: "success" },
@@ -1042,7 +1042,7 @@ const LOG_EVENT_META: Record<string, { label: string; tone: LogTone }> = {
   status_cooldown: { label: "进入冷却", tone: "warning" },
   status_relogin_required: { label: "需要重新登录", tone: "danger" },
   status_invalid: { label: "已失效", tone: "danger" },
-  status_disabled: { label: "已停用", tone: "muted" },
+  status_disabled: { label: "已停用", tone: "pending" },
 };
 
 function logEventMeta(event: string): { label: string; tone: LogTone } {
@@ -1216,7 +1216,7 @@ function AccountLogsDialog({
                 return (
                   <div key={item.id} className="flex flex-col gap-1 px-3 py-2.5">
                     <div className="flex items-center gap-2">
-                      <Badge variant={meta.tone}>{meta.label}</Badge>
+                      <StatusBadge label={meta.label} tone={meta.tone} />
                       <span className="tabular-nums text-xs text-muted">
                         {formatTime(item.created_at)}
                       </span>
@@ -1469,14 +1469,11 @@ function TicketPanel({
             <code className="min-w-0 flex-1 truncate rounded-field border border-border bg-card px-2 py-1.5 text-xs">
               {ticket.code}
             </code>
-            <IconAction
-              label="复制登录码"
-              onClick={() => {
-                copyText(ticket.code).then(() => toast.success("已复制"));
-              }}
-            >
-              <ClipboardCopy className="h-4 w-4" />
-            </IconAction>
+            <CopyButton
+              value={ticket.code}
+              tooltip="复制登录码"
+              successMessage="已复制"
+            />
           </div>
           <p className="text-xs text-muted">
             有效期至 {formatTime(ticket.expires_at)}，一次性使用。
@@ -1683,6 +1680,7 @@ function checkinStatusClass(status: string): string {
   if (status === "签到成功") return "text-accent";
   if (status === "限流中" || status === "稍后重试") return "text-amber-600";
   if (status === "签到异常") return "text-red-600";
+  if (status === "今日已签") return "text-[#B45309]";
   return "text-muted";
 }
 

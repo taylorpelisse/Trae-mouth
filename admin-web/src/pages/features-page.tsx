@@ -29,6 +29,7 @@ import { formatDuration, formatNumber, formatRelative } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
+import { StatusBadge } from "../components/ui/status-badge";
 import {
   Dialog,
   DialogContent,
@@ -181,7 +182,7 @@ export function FeaturesPage() {
         <VideoGenerationPanel />
       ) : active === "model-aliases" ? (
           <section className="overflow-hidden rounded-card border border-border bg-card">
-          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-[18px] py-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border px-5 py-4">
             <div>
               <h2 className="flex items-center gap-2 text-base font-medium text-ink">
                 <Wand2 className="h-4 w-4 text-accent" aria-hidden />
@@ -213,11 +214,11 @@ export function FeaturesPage() {
           </div>
 
           {aliasesQuery.isLoading ? (
-            <div className="p-[18px]">
+            <div className="px-5 py-4">
               <TableSkeleton columns={4} />
             </div>
           ) : items.length === 0 ? (
-            <div className="p-[18px]">
+            <div className="px-5 py-4">
               <EmptyState
                 icon={<ArrowRightLeft className="h-5 w-5" />}
                 title="暂无模型映射"
@@ -505,7 +506,7 @@ function ImageGenerationPanel() {
 
   return (
     <section className="overflow-hidden rounded-card border border-border bg-card">
-      <div className="border-b border-border px-[18px] py-3.5">
+      <div className="border-b border-border px-5 py-4">
         <h2 className="flex items-center gap-2 text-base font-medium text-ink">
           <ImageIcon className="h-4 w-4 text-accent" aria-hidden />
           图片生成
@@ -525,7 +526,7 @@ function ImageGenerationPanel() {
         ) : null}
       </div>
 
-      <div className="grid gap-3 border-b border-border px-[18px] py-4">
+      <div className="grid gap-3 border-b border-border px-5 py-4">
         <Textarea
           value={prompt}
           onChange={(event) => setPrompt(event.target.value)}
@@ -767,7 +768,7 @@ function VideoGenerationPanel() {
 
   return (
     <section className="overflow-hidden rounded-card border border-border bg-card">
-      <div className="border-b border-border px-[18px] py-3.5">
+      <div className="border-b border-border px-5 py-4">
         <h2 className="flex items-center gap-2 text-base font-medium text-ink">
           <Film className="h-4 w-4 text-accent" aria-hidden />
           视频生成
@@ -787,7 +788,7 @@ function VideoGenerationPanel() {
         ) : null}
       </div>
 
-      <div className="grid gap-3 border-b border-border px-[18px] py-4">
+      <div className="grid gap-3 border-b border-border px-5 py-4">
         <Textarea
           value={prompt}
           onChange={(event) => setPrompt(event.target.value)}
@@ -988,13 +989,13 @@ function MediaHistory({
   let content: ReactNode;
   if (loading && jobs.length === 0) {
     content = (
-      <div className="p-[18px]">
+      <div className="px-5 py-4">
         <TableSkeleton columns={3} rows={3} />
       </div>
     );
   } else if (jobs.length === 0) {
     content = (
-      <div className="p-[18px]">
+      <div className="px-5 py-4">
         <EmptyState
           icon={emptyIcon}
           title={emptyText}
@@ -1004,7 +1005,7 @@ function MediaHistory({
     );
   } else {
     content = (
-      <div className="grid grid-cols-1 gap-4 p-[18px] md:grid-cols-2 xl:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 px-5 py-4 md:grid-cols-2 xl:grid-cols-3">
         {jobs.map((job) => {
           const extras = [
             job.params.watermark ? "水印" : "",
@@ -1068,14 +1069,16 @@ function MediaHistory({
                       : "生成中…"}
                 </div>
               )}
-              <div className="space-y-2 p-3">
+              <div className="space-y-3 px-5 py-4">
                 <p className="truncate text-13 text-ink" title={job.prompt}>
                   {job.prompt}
                 </p>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant={jobStatusVariant(job.status)}>
-                    {jobStatusLabel(job.status)}
-                  </Badge>
+                  <StatusBadge
+                    label={jobStatusLabel(job.status)}
+                    tone={jobStatusVariant(job.status)}
+                    busy={job.status === "running"}
+                  />
                   {job.status === "succeeded" ? (
                     <Badge variant={billingVariant(job.billing_type)}>
                       {billingLabel(job.billing_type)}
@@ -1150,7 +1153,7 @@ function MediaHistory({
 
   return (
     <div>
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-[18px] py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4">
         <Input
           value={search}
           onChange={(event) => onSearch(event.target.value)}
@@ -1254,7 +1257,7 @@ function ModelHealthPanel() {
 
   return (
     <section className="overflow-hidden rounded-card border border-border bg-card">
-      <div className="border-b border-border px-[18px] py-3.5">
+      <div className="border-b border-border px-5 py-4">
         <h2 className="flex items-center gap-2 text-base font-medium text-ink">
           <Gauge className="h-4 w-4 text-accent" aria-hidden />
           拥堵探针
@@ -1269,7 +1272,7 @@ function ModelHealthPanel() {
         </p>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-[18px] py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
         <div>
           <p className="text-13 text-ink">每天探测一次</p>
           <p className="mt-0.5 text-xs text-muted">关闭时模型页不显示拥堵状态</p>
@@ -1289,7 +1292,7 @@ function ModelHealthPanel() {
         </div>
       </div>
 
-      <div className="px-[18px] py-3">
+      <div className="px-5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-13 text-ink">
             探测范围：{allModels ? "全部模型" : `${selected.length} 个模型`}
@@ -1378,7 +1381,7 @@ function KeyBindingsPanel() {
 
   return (
     <section className="overflow-hidden rounded-card border border-border bg-card">
-      <div className="border-b border-border px-[18px] py-3.5">
+      <div className="border-b border-border px-5 py-4">
         <h2 className="flex items-center gap-2 text-base font-medium text-ink">
           <Users className="h-4 w-4 text-accent" aria-hidden />
           Key 账号绑定
@@ -1390,11 +1393,11 @@ function KeyBindingsPanel() {
       </div>
 
       {keysQuery.isLoading ? (
-        <div className="p-[18px]">
+        <div className="px-5 py-4">
           <TableSkeleton columns={4} />
         </div>
       ) : keys.length === 0 ? (
-        <div className="p-[18px]">
+        <div className="px-5 py-4">
           <EmptyState
             icon={<Users className="h-5 w-5" />}
             title="暂无密钥"

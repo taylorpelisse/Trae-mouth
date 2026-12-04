@@ -22,7 +22,7 @@ export const CardHeader = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("flex flex-col gap-1.5 px-[18px] pb-0 pt-[14px]", className)}
+    className={cn("flex flex-col gap-1.5 px-5 pb-0 pt-4", className)}
     {...props}
   />
 ));
@@ -54,7 +54,7 @@ export const CardContent = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("px-[18px] py-[14px]", className)}
+    className={cn("px-5 py-4", className)}
     {...props}
   />
 ));

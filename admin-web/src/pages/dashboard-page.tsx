@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -51,7 +58,7 @@ const USAGE_RANGE_OPTIONS = [
 // 三处图表共用同一套提示框样式：内边距、圆角、边框、字号一致，
 // 日期与数值之间也统一留出间距，避免有的紧凑有的松散。
 const CHART_TOOLTIP_CONTENT_STYLE: CSSProperties = {
-  borderRadius: 16,
+  borderRadius: 18,
   border: "1px solid #E3EBE6",
   fontSize: 12,
   padding: "10px 14px",
@@ -91,6 +98,77 @@ function useEntranceChart<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, duration]);
   return { data: snapshot ?? data, active };
+}
+
+/**
+ * 区间切换的淡出淡入：先淡出 87ms，到点再应用新区间，随后淡入 87ms，合计约 175ms。
+ * 区间延迟应用，旧图在淡出期间原地保持不动，不会先跳数据再淡。
+ */
+function useFadedValue<T>(value: T, half = 87) {
+  const [shown, setShown] = useState(value);
+  const [fading, setFading] = useState(false);
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+
+  useEffect(() => {
+    if (shownRef.current === value) {
+      setFading(false);
+      return undefined;
+    }
+    setFading(true);
+    const timer = window.setTimeout(() => {
+      setShown(value);
+      setFading(false);
+    }, half);
+    return () => window.clearTimeout(timer);
+  }, [value, half]);
+
+  return { shown, fading };
+}
+
+/** 内容区淡入淡出的类名，单程 87ms，和分段控件滑块的 175ms 对齐 */
+function fadeClass(fading: boolean) {
+  return `transition-opacity duration-[87ms] ${
+    fading ? "pointer-events-none opacity-0" : "opacity-100"
+  }`;
+}
+
+/**
+ * 首屏加载：骨架先停留，数据到达后淡出 87ms 再交棒给内容，
+ * 避免浅色占位块突然消失。有缓存时（loading 从 false 开始）直接出内容，不播动画。
+ */
+function ChartSwap({
+  loading,
+  skeleton,
+  children,
+}: {
+  loading: boolean;
+  skeleton: ReactNode;
+  children: ReactNode;
+}) {
+  const [phase, setPhase] = useState<"load" | "out" | "ready">(
+    loading ? "load" : "ready",
+  );
+
+  useEffect(() => {
+    if (loading) {
+      setPhase("load");
+      return;
+    }
+    setPhase((prev) => (prev === "load" ? "out" : prev));
+  }, [loading]);
+
+  useEffect(() => {
+    if (phase !== "out") return undefined;
+    const timer = window.setTimeout(() => setPhase("ready"), 87);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+
+  return (
+    <div className={fadeClass(phase === "out")}>
+      {phase === "ready" ? children : skeleton}
+    </div>
+  );
 }
 
 function healthQuery() {
@@ -134,7 +212,7 @@ function FlowDiagram() {
         </div>
         <div>
           <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-control border border-accent/30 bg-card">
-            <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" className="h-6 w-6 rounded-[7px]" />
+            <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" className="h-6 w-6 rounded-tile" />
           </div>
           <p className="mt-2 text-xs font-medium text-ink">Trae Mouth</p>
         </div>
@@ -165,11 +243,15 @@ export function DashboardPage() {
   const [creditRange, setCreditRange] = useState<"week" | "month">("week");
   const [usageTrendRange, setUsageTrendRange] = useState<"week" | "month">("week");
   const [usageRange, setUsageRange] = useState<"7d" | "14d" | "30d">("14d");
+  // 按钮立刻跟手，图表与汇总数字延后 87ms 再切，中间用淡出淡入遮住跳变
+  const usageFade = useFadedValue(usageRange);
+  const usageTrendFade = useFadedValue(usageTrendRange);
+  const creditFade = useFadedValue(creditRange);
 
   const metrics = useQuery({
-    queryKey: ["admin", "metrics", usageRange],
+    queryKey: ["admin", "metrics", usageFade.shown],
     queryFn: () =>
-      apiGet<DashboardMetrics>(`/metrics?range=${usageRange}`, { silent: true }),
+      apiGet<DashboardMetrics>(`/metrics?range=${usageFade.shown}`, { silent: true }),
     refetchInterval: 30_000,
   });
   const accounts = useQuery({
@@ -183,16 +265,16 @@ export function DashboardPage() {
     refetchInterval: 60_000,
   });
   const creditHistory = useQuery({
-    queryKey: ["admin", "credits", "history", creditRange],
+    queryKey: ["admin", "credits", "history", creditFade.shown],
     queryFn: () =>
       apiGet<{ series: { date: string; income: number; expense: number }[]; totals: { income: number; expense: number; net: number } }>(
-        `/credits/history?range=${creditRange}`,
+        `/credits/history?range=${creditFade.shown}`,
         { silent: true },
       ),
     refetchInterval: 60_000,
   });
   const usageHistory = useQuery({
-    queryKey: ["admin", "usage", "history", usageTrendRange],
+    queryKey: ["admin", "usage", "history", usageTrendFade.shown],
     queryFn: () =>
       apiGet<{
         series: {
@@ -216,7 +298,7 @@ export function DashboardPage() {
           billed_prompt: number;
           billed_count: number;
         };
-      }>(`/usage/history?range=${usageTrendRange}`, { silent: true }),
+      }>(`/usage/history?range=${usageTrendFade.shown}`, { silent: true }),
     refetchInterval: 60_000,
   });
   const health = useQuery(healthQuery());
@@ -339,8 +421,8 @@ export function DashboardPage() {
       <div className="mb-4 grid gap-4 lg:grid-cols-3">
         <SectionCard
           className="flex h-full flex-col lg:col-span-2"
-          contentClassName="flex flex-1 flex-col"
-          title={`近 ${usageRange.replace("d", "")} 天调用趋势`}
+          contentClassName={`flex flex-1 flex-col ${fadeClass(usageFade.fading)}`}
+          title={`近 ${usageFade.shown.replace("d", "")} 天调用趋势`}
           description="成功与失败调用数"
           actions={
             <SegmentedControl
@@ -352,9 +434,11 @@ export function DashboardPage() {
             />
           }
         >
-          {metrics.isLoading ? (
-            <Skeleton className="h-64 w-full rounded-tile" />
-          ) : trend.length ? (
+          <ChartSwap
+            loading={metrics.isLoading}
+            skeleton={<Skeleton className="h-64 w-full rounded-tile" />}
+          >
+          {trend.length ? (
             <>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -438,6 +522,7 @@ export function DashboardPage() {
               description="近 14 天暂无调用记录，产生流量后自动显示"
             />
           )}
+          </ChartSwap>
         </SectionCard>
 
         <SectionCard
@@ -486,6 +571,7 @@ export function DashboardPage() {
 
       <SectionCard
         className="mb-4"
+        contentClassName={fadeClass(usageTrendFade.fading)}
         title="使用趋势"
         description="本周 / 本月每日 Token 与积分消耗（Asia/Shanghai）"
         actions={
@@ -498,9 +584,10 @@ export function DashboardPage() {
           />
         }
       >
-        {usageHistory.isLoading ? (
-          <Skeleton className="h-56 w-full rounded-tile" />
-        ) : (
+        <ChartSwap
+          loading={usageHistory.isLoading}
+          skeleton={<Skeleton className="h-56 w-full rounded-tile" />}
+        >
           <>
             <div className="mb-4 grid grid-cols-3 gap-3">
               {[
@@ -595,10 +682,11 @@ export function DashboardPage() {
               </span>
             </div>
           </>
-        )}
+        </ChartSwap>
       </SectionCard>
 
       <SectionCard
+        contentClassName={fadeClass(creditFade.fading)}
         title="积分收支"
         description="收入来自签到/奖励记录，支出按每日积分消耗统计（Asia/Shanghai）"
         actions={
@@ -611,9 +699,11 @@ export function DashboardPage() {
           />
         }
       >
-        {creditHistory.isLoading ? (
-          <Skeleton className="h-56 w-full rounded-tile" />
-        ) : creditSeries.length ? (
+        <ChartSwap
+          loading={creditHistory.isLoading}
+          skeleton={<Skeleton className="h-56 w-full rounded-tile" />}
+        >
+          {creditSeries.length ? (
           <>
             <div className="mb-4 grid grid-cols-3 gap-3">
               {[
@@ -675,6 +765,7 @@ export function DashboardPage() {
             }
           />
         )}
+        </ChartSwap>
       </SectionCard>
     </>
   );

@@ -1,12 +1,13 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, ClipboardCopy, RefreshCw, Search } from "lucide-react";
+import { Boxes, RefreshCw, Search } from "lucide-react";
 import { toast } from "sonner";
 import { apiGet } from "../lib/api";
 import type { AdminModel, MaintenanceStatus, ModelHealthState } from "../lib/types";
-import { copyText, formatContext } from "../lib/format";
+import { formatContext } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { CopyButton } from "../components/ui/copy-button";
 import { EmptyState, PageHeader, StatCard } from "../components/ui/feedback";
 import { Input } from "../components/ui/input";
 import {
@@ -275,16 +276,12 @@ export function ModelsPage() {
                         <span className="min-w-0 truncate" title={model.id}>
                           {model.id}
                         </span>
-                        <button
-                          type="button"
-                          aria-label="复制模型名称"
-                          className="shrink-0 text-muted hover:text-ink"
-                          onClick={() =>
-                            copyText(model.id).then(() => toast.success("已复制模型名称"))
-                          }
-                        >
-                          <ClipboardCopy className="h-3.5 w-3.5" />
-                        </button>
+                        <CopyButton
+                          value={model.id}
+                          tooltip="复制模型名称"
+                          successMessage="已复制模型名称"
+                          className="h-5 w-5 shrink-0"
+                        />
                       </div>
                       {model.name && model.name !== model.id ? (
                         <p className="mt-0.5 truncate text-[10px] text-muted">{model.name}</p>
@@ -310,12 +307,15 @@ export function ModelsPage() {
                                 : item.status === "busy"
                                   ? "拥堵"
                                   : "无数据";
+                          // 拥堵=浅黄（琥珀）、正常=浅蓝、顺畅保持原有的强调绿
                           const tone =
                             item.status === "smooth"
                               ? "text-accent"
                               : item.status === "busy"
-                                ? "text-danger"
-                                : "text-muted";
+                                ? "text-amber-600"
+                                : item.status === "normal"
+                                  ? "text-blue-600"
+                                  : "text-muted";
                           const detail = [
                             item.first_token_ms != null
                               ? `首字 ${item.first_token_ms}ms`

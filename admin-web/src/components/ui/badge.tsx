@@ -8,6 +8,8 @@ const variants = {
   warning: "bg-warning/10 text-warning",
   danger: "bg-danger/10 text-danger",
   accent: "bg-accent/10 text-accent",
+  // 浅黄提示：底色和文字都偏黄，用于「今日已签」「已停用」这类中性但需要看清的状态
+  pending: "bg-[#FEF3C7] text-[#B45309]",
 };
 
 export function Badge({

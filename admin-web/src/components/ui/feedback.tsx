@@ -79,7 +79,7 @@ export function StatCard({
               ? "text-blue-600"
               : "text-ink";
   return (
-    <div className="rounded-card border border-border bg-card p-[18px] shadow-soft">
+    <div className="rounded-card border border-border bg-card px-5 py-4 shadow-soft">
       <div className="flex items-start justify-between gap-2">
         <p className="text-13 text-muted">{label}</p>
         {icon ? <span className="text-muted">{icon}</span> : null}

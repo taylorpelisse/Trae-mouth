@@ -1,22 +1,16 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, Plus, Power, Trash2 } from "lucide-react";
+import { Plus, Power, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiGet, apiPatch, apiPost } from "../lib/api";
 import { formatTime } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
+import { CopyButton } from "../components/ui/copy-button";
 import { SectionCard } from "../components/ui/card";
+import { FormField, SelectField } from "../components/ui/form-field";
 import { Input } from "../components/ui/input";
-import { Label } from "../components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "../components/ui/select";
 
 type AccessToken = {
   id: number;
@@ -98,42 +92,34 @@ export function AccessTokensSection() {
     >
       <div className="grid gap-3">
         <div className="grid gap-3 md:grid-cols-[1fr_160px_160px_auto] md:items-end">
-          <div className="grid gap-1.5">
-            <Label htmlFor="token-name">名称</Label>
+          <FormField label="名称" htmlFor="token-name">
             <Input
               id="token-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
               placeholder="例如：Tangerine 个人 Key"
             />
-          </div>
-          <div className="grid gap-1.5">
-            <Label>权限</Label>
-            <Select value={scope} onValueChange={setScope}>
-              <SelectTrigger aria-label="令牌权限">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="readonly">只读（仅查看）</SelectItem>
-                <SelectItem value="admin">管理员（可调用一般写接口）</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="grid gap-1.5">
-            <Label>有效期</Label>
-            <Select value={expiry} onValueChange={setExpiry}>
-              <SelectTrigger aria-label="令牌有效期">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {EXPIRY_OPTIONS.map(([value, label]) => (
-                  <SelectItem key={value} value={value}>
-                    {label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
+          </FormField>
+          <SelectField
+            label="权限"
+            value={scope}
+            onValueChange={setScope}
+            ariaLabel="令牌权限"
+            options={[
+              { value: "readonly", label: "只读（仅查看）" },
+              { value: "admin", label: "管理员（可调用一般写接口）" },
+            ]}
+          />
+          <SelectField
+            label="有效期"
+            value={expiry}
+            onValueChange={setExpiry}
+            ariaLabel="令牌有效期"
+            options={EXPIRY_OPTIONS.map(([value, label]) => ({
+              value,
+              label,
+            }))}
+          />
           <Button
             onClick={() => createMutation.mutate()}
             disabled={!name.trim() || createMutation.isPending}
@@ -152,17 +138,12 @@ export function AccessTokensSection() {
               <code className="min-w-0 flex-1 break-all rounded-field border border-border bg-canvas px-3 py-2 font-mono text-xs">
                 {created}
               </code>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  void navigator.clipboard.writeText(created);
-                  toast.success("已复制");
-                }}
-              >
-                <Copy className="h-3.5 w-3.5" />
-                复制
-              </Button>
+              <CopyButton
+                value={created}
+                tooltip="复制访问令牌"
+                successMessage="已复制访问令牌"
+                className="h-8 w-8"
+              />
             </div>
             <Button
               variant="ghost"

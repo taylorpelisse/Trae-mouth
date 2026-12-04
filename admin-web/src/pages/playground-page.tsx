@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ListChecks,
-  LoaderCircle,
   Play,
   Square,
 } from "lucide-react";
@@ -11,6 +10,7 @@ import { apiGet, API_BASE } from "../lib/api";
 import type { Account, AdminModel } from "../lib/types";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { StatusBadge as UiStatusBadge } from "../components/ui/status-badge";
 import { SectionCard } from "../components/ui/card";
 import { PageHeader } from "../components/ui/feedback";
 import { Input } from "../components/ui/input";
@@ -68,17 +68,16 @@ function accountName(account: Account): string {
 }
 
 function StatusBadge({ status }: { status: JobStatus }) {
-  if (status === "pass") return <Badge variant="success">通过</Badge>;
-  if (status === "fail") return <Badge variant="danger">失败</Badge>;
-  if (status === "running") {
-    return (
-      <Badge variant="warning">
-        <LoaderCircle className="mr-1 h-3 w-3 animate-spin" />
-        测试中
-      </Badge>
-    );
+  if (status === "pass") {
+    return <UiStatusBadge label="通过" tone="success" />;
   }
-  return <Badge variant="muted">待测试</Badge>;
+  if (status === "fail") {
+    return <UiStatusBadge label="失败" tone="danger" />;
+  }
+  if (status === "running") {
+    return <UiStatusBadge label="测试中" tone="warning" busy />;
+  }
+  return <UiStatusBadge label="待测试" tone="muted" />;
 }
 
 async function runOne(
@@ -387,8 +386,13 @@ export function PlaygroundPage() {
         }
       />
 
-      <div className="grid gap-4 lg:grid-cols-[420px_minmax(0,1fr)]">
-        <SectionCard title="测试范围" description="选择账号、模型和测试项">
+      {/* 两栏都固定 600px 的内容高度，超出在各自卡片内滚动，页面不会被撑长 */}
+      <div className="grid items-start gap-4 lg:grid-cols-[420px_minmax(0,1fr)]">
+        <SectionCard
+          contentClassName="thin-scroll lg:h-[600px] lg:overflow-y-auto"
+          title="测试范围"
+          description="选择账号、模型和测试项"
+        >
           <div className="flex flex-col gap-4">
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
@@ -476,7 +480,7 @@ export function PlaygroundPage() {
                 placeholder="搜索账号名称或 UID"
                 aria-label="搜索账号"
               />
-              <div className="max-h-72 overflow-y-auto rounded-tile border border-border">
+              <div className="thin-scroll min-h-[180px] max-h-72 overflow-y-auto rounded-tile border border-border lg:min-h-0 lg:max-h-none lg:flex-1">
                 {visibleAccounts.map((account) => (
                   <label
                     key={account.id}
@@ -507,6 +511,7 @@ export function PlaygroundPage() {
         </SectionCard>
 
         <SectionCard
+          contentClassName="flex flex-col lg:h-[600px]"
           title="测试结果"
           description={
             jobs.length
@@ -515,13 +520,15 @@ export function PlaygroundPage() {
           }
         >
           {jobs.length === 0 ? (
-            <div className="flex min-h-[320px] flex-col items-center justify-center gap-2 rounded-tile border border-dashed border-border text-13 text-muted">
+            <div className="flex h-full min-h-[160px] flex-1 flex-col items-center justify-center gap-2 rounded-tile border border-dashed border-border text-13 text-muted">
               <ListChecks className="h-6 w-6" />
               暂无测试结果
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-tile border border-border">
-              <Table>
+            /* 与左栏同为 600px 固定高度，结果在框内滚动；
+               高度交给 Table 自带的滚动容器，表头才能粘在框顶 */
+            <div className="thin-scroll min-h-0 flex-1 overflow-hidden rounded-tile border border-border [&>div]:h-full [&>div]:overflow-auto">
+              <Table className="table-sticky">
                 <TableHeader>
                   <TableRow>
                     <TableHead>账号</TableHead>

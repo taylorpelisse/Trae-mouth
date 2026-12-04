@@ -16,13 +16,15 @@ export default {
         danger: "#DC2626",
       },
       borderRadius: {
+        // 只允许 18 / 24 / 32 三档，按卡片尺寸递进：
+        // 大面板 32、卡片 24、小卡片/输入/按钮 18。
         panel: "32px",
         card: "24px",
         tile: "18px",
-        control: "12px",
-        chip: "8px",
-        field: "24px",
-        keycap: "6px",
+        control: "18px",
+        chip: "18px",
+        field: "18px",
+        keycap: "18px",
       },
       maxWidth: {
         content: "1440px",

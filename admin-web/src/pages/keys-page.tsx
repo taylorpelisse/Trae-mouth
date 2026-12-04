@@ -19,8 +19,11 @@ import {
   formatTime,
   fromDateTimeInput,
 } from "../lib/format";
-import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { CopyButton, CopyLine } from "../components/ui/copy-button";
+import { FormDialog } from "../components/ui/form-dialog";
+import { FormField } from "../components/ui/form-field";
+import { StatusBadge } from "../components/ui/status-badge";
 import {
   Dialog,
   DialogContent,
@@ -33,7 +36,6 @@ import { EmptyState, PageHeader } from "../components/ui/feedback";
 import { DateTimePicker } from "../components/ui/date-time-picker";
 import { IconAction } from "../components/ui/icon-action";
 import { Input } from "../components/ui/input";
-import { Label } from "../components/ui/label";
 import { TableSkeleton } from "../components/ui/skeleton";
 import {
   Table,
@@ -48,7 +50,8 @@ type KeyList = { ok: boolean; keys: ApiKey[] };
 type CreatedKey = { ok: boolean; key: ApiKey; token: string };
 
 function keyState(key: ApiKey) {
-  if (key.disabled) return { label: "停用", variant: "muted" as const };
+  // 与账号页「已停用」保持同一套配色：浅黄底 + 琥珀字
+  if (key.disabled) return { label: "停用", variant: "pending" as const };
   if (key.expires_at && key.expires_at <= Date.now() / 1000) {
     return { label: "已过期", variant: "warning" as const };
   }
@@ -59,31 +62,6 @@ function keyState(key: ApiKey) {
     return { label: "Token 配额用尽", variant: "warning" as const };
   }
   return { label: "启用", variant: "success" as const };
-}
-
-function CopyLine({
-  label,
-  value,
-  mono = true,
-}: {
-  label: string;
-  value: string;
-  mono?: boolean;
-}) {
-  return (
-    <div className="flex items-center gap-2 rounded-tile border border-border bg-canvas px-3 py-2">
-      <span className="w-40 shrink-0 text-xs text-muted">{label}</span>
-      <code className={`min-w-0 flex-1 truncate text-xs ${mono ? "font-mono" : ""}`}>
-        {value}
-      </code>
-      <IconAction
-        label={`复制${label}`}
-        onClick={() => copyText(value).then(() => toast.success("已复制"))}
-      >
-        <ClipboardCopy className="h-4 w-4" />
-      </IconAction>
-    </div>
-  );
 }
 
 export function KeysPage() {
@@ -194,7 +172,7 @@ export function KeysPage() {
                       </button>
                     </TableCell>
                     <TableCell className="text-center">
-                      <Badge variant={state.variant}>{state.label}</Badge>
+                      <StatusBadge label={state.label} tone={state.variant} />
                     </TableCell>
                     <TableCell className="text-center">
                       {key.expires_at ? (
@@ -218,11 +196,16 @@ export function KeysPage() {
                         </IconAction>
                         <IconAction
                           label={key.disabled ? "启用密钥" : "停用密钥"}
+                          className={key.disabled ? "text-warning hover:text-warning" : undefined}
                           onClick={() => toggle.mutate(key)}
                         >
                           <Power className="h-4 w-4" />
                         </IconAction>
-                        <IconAction label="删除密钥" onClick={() => setDeleting(key)}>
+                        <IconAction
+                          label="删除密钥"
+                          className="text-danger hover:text-danger"
+                          onClick={() => setDeleting(key)}
+                        >
                           <Trash2 className="h-4 w-4" />
                         </IconAction>
                       </div>
@@ -255,15 +238,11 @@ export function KeysPage() {
             <code className="min-w-0 flex-1 break-all rounded-field border border-border bg-canvas px-3 py-2 font-mono text-xs">
               {createdToken}
             </code>
-            <IconAction
-              label="复制密钥"
-              onClick={() =>
-                createdToken &&
-                copyText(createdToken).then(() => toast.success("已复制"))
-              }
-            >
-              <ClipboardCopy className="h-4 w-4" />
-            </IconAction>
+            <CopyButton
+              value={createdToken || ""}
+              tooltip="复制密钥"
+              successMessage="已复制"
+            />
           </div>
           <DialogFooter>
             <Button onClick={() => setCreatedToken(null)}>我已保存</Button>
@@ -369,56 +348,53 @@ function CreateKeyDialog({
           <DialogDescription>创建后完整密钥仅展示一次，请立即保存。</DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="key-name">名称</Label>
+          <FormField label="名称" htmlFor="key-name">
             <Input
               id="key-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="如 本地开发"
+              placeholder="如：本地开发"
             />
-          </div>
+          </FormField>
+
           <details className="rounded-tile border border-border bg-canvas px-3 py-2 text-13">
             <summary className="cursor-pointer text-muted">高级设置</summary>
             <div className="mt-3 grid gap-3">
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="key-scopes">Scopes</Label>
+              <FormField label="Scopes" htmlFor="key-scopes">
                 <Input
                   id="key-scopes"
                   value={scopes}
                   onChange={(event) => setScopes(event.target.value)}
                   placeholder="chat,models"
                 />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="key-ips">IP 白名单</Label>
+              </FormField>
+              <FormField label="IP 白名单" htmlFor="key-ips">
                 <Input
                   id="key-ips"
                   value={allowedIps}
                   onChange={(event) => setAllowedIps(event.target.value)}
-                  placeholder="逗号分隔 IP 或 CIDR，留空不限"
+                  placeholder="逗号分隔 IP 或 CIDR，留空不限制"
                 />
-              </div>
+              </FormField>
               <div className="grid grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="key-quota-requests">请求配额</Label>
+                <FormField label="请求配额" htmlFor="key-quota-requests">
                   <Input
                     id="key-quota-requests"
                     inputMode="numeric"
                     value={quotaRequests}
                     onChange={(event) => setQuotaRequests(event.target.value)}
                   />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="key-quota-tokens">Token 配额</Label>
+                </FormField>
+                <FormField label="Token 配额" htmlFor="key-quota-tokens">
                   <Input
                     id="key-quota-tokens"
                     inputMode="numeric"
                     value={quotaTokens}
                     onChange={(event) => setQuotaTokens(event.target.value)}
                   />
-                </div>
+                </FormField>
               </div>
+
               <p className="text-xs text-muted">配额填 0 表示不限制。</p>
             </div>
           </details>
@@ -565,37 +541,40 @@ function AccessDialog({
 }) {
   const origin = window.location.origin;
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>接入入口</DialogTitle>
-          <DialogDescription>
-            业务 API Key 在「密钥」页创建；以下地址使用同源服务。
-          </DialogDescription>
-        </DialogHeader>
-        <div className="flex flex-col gap-2">
-          <CopyLine label="服务地址" value={origin} />
-          <CopyLine label="鉴权" value="Authorization: Bearer <业务 API Key>" />
-          <p className="text-xs text-muted">也支持 x-api-key 头。</p>
+    <FormDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="接入入口"
+      description="业务 API Key 在「密钥」页创建；以下地址使用同源服务。"
+      className="max-w-2xl"
+      footer={
+        <Button variant="outline" onClick={() => onOpenChange(false)}>
+          关闭
+        </Button>
+      }
+    >
+      <div className="flex flex-col gap-2">
+        <CopyLine label="服务地址" value={origin} />
+        <CopyLine label="鉴权" value="Authorization: Bearer <业务 API Key>" />
+        <p className="text-xs text-muted">也支持 x-api-key 头。</p>
 
-          <p className="mt-2 text-xs font-medium text-foreground">OpenAI 兼容</p>
-          <CopyLine label="Base URL" value={`${origin}/v1`} />
-          <CopyLine label="Chat Completions" value={`${origin}/v1/chat/completions`} />
-          <CopyLine label="Responses" value={`${origin}/v1/responses`} />
-          <CopyLine label="Models" value={`${origin}/v1/models`} />
-          <CopyLine label="OPENAI_BASE_URL" value={`${origin}/v1`} />
-          <CopyLine label="OPENAI_API_KEY" value="<业务 API Key>" />
+        <p className="mt-2 text-xs font-medium text-foreground">OpenAI 兼容</p>
+        <CopyLine label="Base URL" value={`${origin}/v1`} />
+        <CopyLine label="Chat Completions" value={`${origin}/v1/chat/completions`} />
+        <CopyLine label="Responses" value={`${origin}/v1/responses`} />
+        <CopyLine label="Models" value={`${origin}/v1/models`} />
+        <CopyLine label="OPENAI_BASE_URL" value={`${origin}/v1`} />
+        <CopyLine label="OPENAI_API_KEY" value="<业务 API Key>" />
 
-          <p className="mt-2 text-xs font-medium text-foreground">Anthropic 兼容</p>
-          <CopyLine label="Messages" value={`${origin}/v1/messages`} />
-          <CopyLine label="Count Tokens" value={`${origin}/v1/messages/count_tokens`} />
-          <CopyLine label="ANTHROPIC_BASE_URL" value={origin} />
-          <CopyLine label="ANTHROPIC_AUTH_TOKEN" value="<业务 API Key>" />
-        </div>
-        <p className="text-xs text-muted">
-          支持流式、工具调用与多轮会话；模型列表以 /v1/models 返回为准，模型名需与列表一致。
-        </p>
-      </DialogContent>
-    </Dialog>
+        <p className="mt-2 text-xs font-medium text-foreground">Anthropic 兼容</p>
+        <CopyLine label="Messages" value={`${origin}/v1/messages`} />
+        <CopyLine label="Count Tokens" value={`${origin}/v1/messages/count_tokens`} />
+        <CopyLine label="ANTHROPIC_BASE_URL" value={origin} />
+        <CopyLine label="ANTHROPIC_AUTH_TOKEN" value="<业务 API Key>" />
+      </div>
+      <p className="text-xs text-muted">
+        支持流式、工具调用与多轮会话；模型列表以 /v1/models 返回为准，模型名需与列表一致。
+      </p>
+    </FormDialog>
   );
 }

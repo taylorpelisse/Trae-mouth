@@ -17,6 +17,7 @@ import { Progress } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { SectionCard } from "../components/ui/card";
 import { PageHeader } from "../components/ui/feedback";
+import { FormField } from "../components/ui/form-field";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { SegmentedControl } from "../components/ui/segmented";
@@ -871,15 +872,13 @@ function NumberField({
   onChange: (value: number) => void;
 }) {
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label>{label}</Label>
+    <FormField label={label} hint={hint}>
       <Input
         inputMode="numeric"
         value={value === undefined || value === null ? "" : String(value)}
         onChange={(event) => onChange(Number(event.target.value.replace(/[^\d.-]/g, "")))}
       />
-      {hint ? <p className="text-xs text-muted">{hint}</p> : null}
-    </div>
+    </FormField>
   );
 }
 
@@ -895,14 +894,12 @@ function TextField({
   onChange: (value: string) => void;
 }) {
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label>{label}</Label>
+    <FormField label={label} hint={hint}>
       <Input
         value={value === undefined || value === null ? "" : String(value)}
         onChange={(event) => onChange(event.target.value)}
       />
-      {hint ? <p className="text-xs text-muted">{hint}</p> : null}
-    </div>
+    </FormField>
   );
 }
 
@@ -918,15 +915,13 @@ function TimeField({
   onChange: (value: string) => void;
 }) {
   return (
-    <div className="flex flex-col gap-1.5">
-      <Label>{label}</Label>
+    <FormField label={label} hint={hint}>
       <Input
         type="time"
         value={value === undefined || value === null ? "" : String(value)}
         onChange={(event) => onChange(event.target.value)}
       />
-      {hint ? <p className="text-xs text-muted">{hint}</p> : null}
-    </div>
+    </FormField>
   );
 }
 
@@ -954,14 +949,22 @@ function describeNext(job: MaintenanceJob, idle = "未设定"): string {
 }
 
 function describeResult(job: MaintenanceJob): {
-  text: string;
-  tone: "muted" | "danger";
+  time: string;
+  ok: string;
+  failed: string;
+  skipped: string;
+  failedCount: number;
 } {
   const last = job.last;
-  if (!last) return { text: "未运行", tone: "muted" };
+  if (!last) {
+    return { time: "未运行", ok: "—", failed: "—", skipped: "—", failedCount: 0 };
+  }
   return {
-    text: `${describeClock(last.finished)} · 成功 ${last.ok} · 失败 ${last.failed} · 跳过 ${last.skipped}`,
-    tone: last.failed > 0 ? "danger" : "muted",
+    time: describeClock(last.finished),
+    ok: String(last.ok),
+    failed: String(last.failed),
+    skipped: String(last.skipped),
+    failedCount: last.failed,
   };
 }
 
@@ -1007,32 +1010,53 @@ function MaintenanceStatusLines({ status }: { status?: MaintenanceStatus }) {
         </div>
       ) : null}
       <div className="overflow-hidden rounded-tile border border-border">
-        <div className="grid grid-cols-[5rem_5.5rem_1fr] gap-3 bg-canvas px-3 py-1.5 text-xs text-muted">
-          <span>任务</span>
-          <span>下次</span>
-          <span className="text-right">上次结果</span>
-        </div>
-        {rows.map(({ label, job, idle }) => {
-          const result = describeResult(job);
-          return (
-            <div
-              key={label}
-              className="grid grid-cols-[5rem_5.5rem_1fr] items-center gap-3 border-t border-border px-3 py-1.5 text-xs"
-            >
-              <span className="text-ink">{label}</span>
-              <span className="text-muted">{describeNext(job, idle)}</span>
-              <span
-                className={
-                  result.tone === "danger"
-                    ? "text-right text-danger"
-                    : "text-right text-muted"
-                }
-              >
-                {result.text}
-              </span>
-            </div>
-          );
-        })}
+        <table className="w-full table-fixed text-xs">
+          <colgroup>
+            <col className="w-[26%]" />
+            <col className="w-[24%]" />
+            <col className="w-[50%]" />
+          </colgroup>
+          <thead>
+            <tr className="bg-canvas text-muted">
+              <th className="px-3 py-1.5 text-center font-medium">任务</th>
+              <th className="px-3 py-1.5 text-center font-medium">下次</th>
+              <th className="px-3 py-1.5 text-center font-medium">上次结果</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(({ label, job, idle }) => {
+              const result = describeResult(job);
+              return (
+                <tr key={label} className="border-t border-border">
+                  <td className="px-3 py-1.5 text-center text-ink">{label}</td>
+                  <td className="px-3 py-1.5 text-center text-muted">
+                    {describeNext(job, idle)}
+                  </td>
+                  <td className="px-3 py-1.5">
+                    <div className="mx-auto grid w-[21rem] grid-cols-[7.5rem_4.5rem_4.5rem_4.5rem] items-center">
+                      <span className="text-center tabular-nums text-muted">
+                        {result.time}
+                      </span>
+                      <span className="text-center tabular-nums text-muted">
+                        成功 {result.ok}
+                      </span>
+                      <span
+                        className={`text-center tabular-nums ${
+                          result.failedCount > 0 ? "text-danger" : "text-muted"
+                        }`}
+                      >
+                        失败 {result.failed}
+                      </span>
+                      <span className="text-center tabular-nums text-muted">
+                        跳过 {result.skipped}
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
       <p className="mt-2 text-xs text-muted">
         {status.catalog_account
