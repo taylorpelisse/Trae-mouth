@@ -1905,7 +1905,8 @@ def create_openai_router(
                     payload.messages,
                     record.id,
                 )
-                if plan.mode == "incremental":
+                if plan.mode in {"incremental", "anchor"}:
+                    # 两种续接都依赖服务端仍留着那些历史条目；缺了就退回重放。
                     missing = await native_agent.query_history(
                         config,
                         secrets.token,
@@ -1922,11 +1923,18 @@ def create_openai_router(
                             "unknown" if missing is None else len(missing),
                         )
                         plan = native_agent.HistoryPlan()
-                if plan.mode == "incremental":
+                if plan.mode == "incremental" or plan.mode == "anchor":
                     conversation_id = plan.conversation_id
                     session_id = uuid.uuid4().hex[:24]
                     history_ids = plan.history_ids
                     replay_messages = plan.tail
+                    if plan.mode == "anchor":
+                        # 客户端压缩过历史：不重放整段，用服务端历史加这一条
+                        # 新提问续接，输入只有一句话，成本和首字都降下来。
+                        logger.info(
+                            "native history rewritten by client; continuing "
+                            "with server history anchor"
+                        )
                 else:
                     history_store.clear(conversation_key)
             prompt = native_agent.render_messages(

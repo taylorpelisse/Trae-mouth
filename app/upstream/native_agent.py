@@ -1520,10 +1520,56 @@ def incremental_tail(
 
 @dataclass
 class HistoryPlan:
-    mode: str = "replay"  # replay：整段重放、换新会话；incremental：只发增量
+    # replay：整段重放、换新会话；incremental：历史原样顺延，只发增量；
+    # anchor：客户端把历史压缩或改写过了，改用服务端历史 + 最后一条新提问续接
+    mode: str = "replay"
     conversation_id: str = ""
     history_ids: list[str] = field(default_factory=list)
     tail: list[Mapping[str, Any]] = field(default_factory=list)
+
+
+def anchor_tail(
+    covered: Iterable[Mapping[str, Any]],
+    messages: Iterable[Mapping[str, Any]],
+) -> Optional[list[Mapping[str, Any]]]:
+    """历史被客户端压缩后，还能安全续接的部分。
+
+    客户端接近上下文上限时会压缩自己的历史（丢中间、留头尾），前缀于是对
+    不上，按原逻辑只能整段重放。实测上游缓存只认严格前缀，重放等于把全部
+    输入重新计费，单价是续接的五倍以上。
+
+    只接受「压缩」不接受「改写」：客户端现有的每条消息都必须能在服务端历
+    史里按顺序找到（子序列）。客户端改掉某条工具结果或用户输入时，服务端
+    历史里是旧内容，续接会让模型看不到修改，必须继续整段重放。
+    最后一条必须是新的用户提问；工具结果与助手回答都由服务端历史承载。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    known = [message for message in covered if isinstance(message, Mapping)]
+    if not items or not known:
+        return None
+    last = items[-1]
+    if str(last.get("role") or "").lower() != "user":
+        return None
+
+    def mark(value: Mapping[str, Any]) -> str:
+        # covered 里存的已经是指纹，不能再算一次；只有下游消息才需要指纹
+        return json.dumps(dict(value), sort_keys=True, ensure_ascii=False)
+
+    known_marks = [mark(item) for item in known]
+    # 客户端当前的已发生消息必须是服务端历史的有序子序列（压缩只丢、不改）
+    cursor = 0
+    for item in items[:-1]:
+        target = mark(message_fingerprint(item))
+        while cursor < len(known_marks) and known_marks[cursor] != target:
+            cursor += 1
+        if cursor >= len(known_marks):
+            return None
+        cursor += 1
+    # 重试同一条提问时不要再发一次：它已经在服务端历史里了
+    if mark(message_fingerprint(last)) in known_marks:
+        return None
+    return [last]
 
 
 def plan_history_turn(
@@ -1536,11 +1582,16 @@ def plan_history_turn(
     if state is None or not state.history_ids or state.account_id != account_id:
         return HistoryPlan()
     tail = incremental_tail(state.covered, messages)
-    if tail is None:
-        return HistoryPlan()
-    return HistoryPlan(
-        "incremental", state.conversation_id, list(state.history_ids), tail
-    )
+    if tail is not None:
+        return HistoryPlan(
+            "incremental", state.conversation_id, list(state.history_ids), tail
+        )
+    anchored = anchor_tail(state.covered, messages)
+    if anchored is not None:
+        return HistoryPlan(
+            "anchor", state.conversation_id, list(state.history_ids), anchored
+        )
+    return HistoryPlan()
 
 
 @dataclass

@@ -275,7 +275,10 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
   };
 
   return (
-    <nav aria-label="主导航" className="app-dock fixed inset-x-0 bottom-0 z-40">
+    <nav
+      aria-label="主导航"
+      className="app-dock pointer-events-none fixed inset-x-0 bottom-0 z-40"
+    >
       {/* 外层只负责窄屏横向滚动，顶部留出放大上扬的空间，避免放大后被裁切 */}
       <div
         ref={scrollerRef}
@@ -286,7 +289,7 @@ export function BottomDock({ items }: { items: readonly DockNavItem[] }) {
           onPointerMove={onMove}
           onPointerLeave={onLeave}
           onPointerCancel={onLeave}
-          className="dock-nav relative mx-auto flex shrink-0 items-end gap-1 rounded-card border border-border bg-card/95 p-1.5 shadow-dock backdrop-blur"
+          className="dock-nav pointer-events-auto relative mx-auto flex shrink-0 items-end gap-1 rounded-card border border-border bg-card/95 p-1.5 shadow-dock backdrop-blur"
         >
           {items.map((item, index) => {
             const active =

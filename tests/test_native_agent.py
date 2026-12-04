@@ -1528,6 +1528,82 @@ def test_incremental_tail_only_accepts_new_user_turn() -> None:
     assert native_agent.incremental_tail(covered, base) is None
 
 
+def test_anchor_tail_continues_after_client_compression() -> None:
+    base = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "北京天气"},
+        {"role": "assistant", "content": "北京晴"},
+        {"role": "user", "content": "天津天气"},
+        {"role": "assistant", "content": "天津阴"},
+    ]
+    covered = [native_agent.message_fingerprint(message) for message in base]
+    # 客户端压缩：丢掉中间一轮（头尾保留），前缀对不上
+    compressed = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "北京天气"},
+        {"role": "user", "content": "天津天气"},
+        {"role": "assistant", "content": "天津阴"},
+    ]
+    assert native_agent.incremental_tail(covered, compressed) is None
+    # 丢消息是压缩，可以用服务端历史续接最后一条新提问
+    followup = compressed + [{"role": "user", "content": "上海呢"}]
+    assert native_agent.anchor_tail(covered, followup) == [
+        {"role": "user", "content": "上海呢"}
+    ]
+    # 末尾不是用户提问：不续接
+    assert native_agent.anchor_tail(covered, compressed) is None
+    # 改写历史内容（不是丢消息）：服务端历史里是旧内容，必须整段重放
+    edited = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "北京天气"},
+        {"role": "user", "content": "天津下雨吗"},
+        {"role": "assistant", "content": "天津阴"},
+        {"role": "user", "content": "上海呢"},
+    ]
+    assert native_agent.anchor_tail(covered, edited) is None
+    # 重试同一条提问：它已在历史里，不再重复发送
+    assert native_agent.anchor_tail(
+        covered,
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": "北京天气"}],
+    ) is None
+    # 新增了服务端历史里没有的工具结果：只能整段重放
+    with_tool = followup[:-1] + [
+        {"role": "tool", "tool_call_id": "call_9", "content": "结果"},
+        {"role": "user", "content": "继续"},
+    ]
+    assert native_agent.anchor_tail(covered, with_tool) is None
+    # 没有已知历史时不能凭空续接
+    assert native_agent.anchor_tail([], followup) is None
+
+
+def test_plan_history_turn_prefers_anchor_when_compressed() -> None:
+    base = [
+        {"role": "user", "content": "北京天气"},
+        {"role": "assistant", "content": "北京晴"},
+        {"role": "user", "content": "天津天气"},
+        {"role": "assistant", "content": "天津阴"},
+    ]
+    state = native_agent.NativeHistory(
+        conversation_key="k",
+        conversation_id="c",
+        account_id="a1",
+        history_ids=["h1", "h2", "h3", "h4"],
+        covered=[native_agent.message_fingerprint(message) for message in base],
+    )
+    # 客户端压缩：只丢掉中间一轮，整体顺序没变
+    compressed = [
+        {"role": "user", "content": "北京天气"},
+        {"role": "user", "content": "天津天气"},
+        {"role": "assistant", "content": "天津阴"},
+        {"role": "user", "content": "上海呢"},
+    ]
+    plan = native_agent.plan_history_turn(state, compressed, "a1")
+    assert plan.mode == "anchor"
+    assert plan.conversation_id == "c"
+    assert plan.history_ids == ["h1", "h2", "h3", "h4"]
+    assert plan.tail == [{"role": "user", "content": "上海呢"}]
+
+
 def test_plan_history_turn_requires_same_account_and_history() -> None:
     messages = [{"role": "user", "content": "一"}, {"role": "user", "content": "二"}]
     state = native_agent.NativeHistory(

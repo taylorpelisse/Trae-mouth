@@ -5,7 +5,12 @@ import { toast } from "sonner";
 import { apiDelete, apiGet } from "../lib/api";
 import type { AdminLog, ApiKey } from "../lib/types";
 import { cn } from "../lib/cn";
-import { formatContext, formatDuration, formatNumber } from "../lib/format";
+import {
+  formatContext,
+  formatDuration,
+  formatNumber,
+  formatTokenCount,
+} from "../lib/format";
 import { Button } from "../components/ui/button";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import { KeyValueList } from "../components/ui/key-value-list";
@@ -342,8 +347,8 @@ export function LogsPage() {
                       : "—"}
                   </TableCell>
                   <TableCell className="text-center text-xs">
-                    {formatNumber(log.prompt_tokens)} /{" "}
-                    {formatNumber(log.completion_tokens)}
+                    {formatTokenCount(log.prompt_tokens)} /{" "}
+                    {formatTokenCount(log.completion_tokens)}
                   </TableCell>
                   <TableCell className="text-center">
                     {(() => {
@@ -436,8 +441,8 @@ export function LogsPage() {
                   ],
                   ["首字", formatDuration(selectedLog.first_token_ms)],
                   ["总耗时", formatDuration(selectedLog.total_ms)],
-                  ["输入 Token", formatNumber(selectedLog.prompt_tokens)],
-                  ["输出 Token", formatNumber(selectedLog.completion_tokens)],
+                  ["输入 Token", formatTokenCount(selectedLog.prompt_tokens)],
+                  ["输出 Token", formatTokenCount(selectedLog.completion_tokens)],
                   [
                     "缓存命中率",
                     selectedLog.cached_tokens && selectedLog.prompt_tokens

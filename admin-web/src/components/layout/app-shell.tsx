@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
+  ArrowUp,
   Boxes,
   FlaskConical,
   Github,
@@ -16,7 +17,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { apiGet, apiPost } from "../../lib/api";
-import type { Account, AdminModel, ApiKey } from "../../lib/types";
+import type { Account, AdminModel, ApiKey, UpdateInfo } from "../../lib/types";
 import { applyLocale } from "../../lib/locale";
 import { BottomDock } from "./bottom-dock";
 import { PageTransition } from "./page-transition";
@@ -88,6 +89,15 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onSearch]);
 
+  // 全局更新检查：任何页面加载或浏览器刷新都会走这里。后端对页面触发的
+  // 检查有 60 秒最短间隔，同一分钟内多次刷新只会真的问 GitHub 一次。
+  const update = useQuery({
+    queryKey: ["admin", "update"],
+    queryFn: () => apiGet<UpdateInfo>("/update?fresh=1", { silent: true }),
+    staleTime: 0,
+    refetchInterval: 3_600_000,
+  });
+
   return (
     <header className="app-header sticky top-0 z-30 border-b border-border bg-canvas/85 backdrop-blur">
       <div className="mx-auto flex h-14 w-full max-w-content items-center justify-between gap-4 px-6">
@@ -123,6 +133,23 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
               </TooltipTrigger>
               <TooltipContent>反馈</TooltipContent>
             </Tooltip>
+            {update.data?.available ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Link
+                    to="/settings"
+                    aria-label={`发现新版本 ${update.data.latest}`}
+                    className="flex h-8 items-center gap-1 rounded-control bg-accent/10 px-2 text-xs font-medium text-accent transition-colors hover:bg-accent hover:text-white"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                    {update.data.latest}
+                  </Link>
+                </TooltipTrigger>
+                <TooltipContent>
+                  发现新版本 {update.data.latest}，点击前往更新
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
           </div>
         </div>
 
