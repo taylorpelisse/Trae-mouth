@@ -553,7 +553,7 @@ export function DashboardPage() {
                     {value}
                     {label === "服务版本" && update.data?.available ? (
                       <Link
-                        to="/settings"
+                        to="/settings?focus=update#system"
                         aria-label={`发现新版本 ${update.data.latest}`}
                         title={`发现新版本 ${update.data.latest}，点击前往更新`}
                         className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent/10 text-accent transition-colors hover:bg-accent hover:text-white"

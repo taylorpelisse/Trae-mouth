@@ -137,7 +137,7 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Link
-                    to="/settings"
+                    to="/settings?focus=update#system"
                     aria-label={`发现新版本 ${update.data.latest}`}
                     className="flex h-8 items-center gap-1 rounded-control bg-accent/10 px-2 text-xs font-medium text-accent transition-colors hover:bg-accent hover:text-white"
                   >

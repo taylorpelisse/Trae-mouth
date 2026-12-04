@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "../lib/api";
@@ -138,6 +139,38 @@ export function SettingsPage() {
     queryKey: ["admin", "settings"],
     queryFn: () => apiGet<SettingsResponse>("/settings"),
   });
+
+  // 从仪表盘或页头的更新标记跳进来时，直接落在系统页并滚到「版本更新」卡片。
+  // 用 location 而不是首次渲染读取：已经停在设置页时点标记不会重新挂载。
+  const location = useLocation();
+  const focusUpdate = useMemo(
+    () => new URLSearchParams(location.search).get("focus") === "update",
+    [location.search],
+  );
+  const focusConsumed = useRef(false);
+
+  useEffect(() => {
+    if (focusUpdate && !focusConsumed.current) setTab("system");
+  }, [focusUpdate]);
+
+  useEffect(() => {
+    if (
+      !focusUpdate ||
+      focusConsumed.current ||
+      tab !== "system" ||
+      settingsQuery.isLoading
+    ) {
+      return;
+    }
+    const card = document.getElementById("update-card");
+    if (!card) return;
+    focusConsumed.current = true;
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+    // 参数只用来定位一次，清掉后再切标签或刷新不会反复滚动
+    const url = new URL(window.location.href);
+    url.searchParams.delete("focus");
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }, [focusUpdate, tab, settingsQuery.isLoading]);
   const concurrencyQuery = useQuery({
     queryKey: ["admin", "concurrency"],
     queryFn: () =>
@@ -647,6 +680,7 @@ export function SettingsPage() {
             </div>
           </SectionCard>
 
+          <div id="update-card" className="scroll-mt-20">
           <SectionCard
             title="版本更新"
             description={
@@ -777,6 +811,7 @@ export function SettingsPage() {
               </p>
             ) : null}
           </SectionCard>
+          </div>
 
           <SectionCard
             title="运行信息"
