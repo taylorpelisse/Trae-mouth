@@ -3,3 +3,6 @@ uvicorn>=0.30
 httpx>=0.27
 cryptography>=42
 pydantic>=2.7,<3
+# opentelemetry-api 1.46 起 get_logger 只接受一个位置参数，而 FastAPI 自带的
+# OpenTelemetry 埋点仍按位置参数调用它，会让每个请求抛 TypeError；锁在 1.46 之前。
+opentelemetry-api<1.46
