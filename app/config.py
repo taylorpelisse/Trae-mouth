@@ -157,6 +157,9 @@ class Config:
     # 原生通道的服务端历史续聊：会话 id 固定、下一轮只发新消息 + history_id_list。
     # 默认关闭；实测通过前不要默认开启。
     native_server_history: bool = False
+    # 工具结果之后夹带用户输入时，不再整段重放，而是引用服务端历史、只发
+    # 「工具结果 + 追加输入」。依赖 native_server_history；关掉即恢复整段重放。
+    native_followup_history: bool = True
     first_token_timeout: int = 60
     stream_heartbeat: int = 15
     conversation_affinity_ttl: int = 7 * 86400
@@ -267,6 +270,9 @@ class Config:
                 "TRAE_MOUTH_NATIVE_HISTORY_CHARS", 1200000
             ),
             native_server_history=_env_bool("TRAE_MOUTH_NATIVE_SERVER_HISTORY", False),
+            native_followup_history=_env_bool(
+                "TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY", True
+            ),
             first_token_timeout=_env_int("TRAE_MOUTH_FIRST_TOKEN_TIMEOUT", 60),
             stream_heartbeat=_env_int("TRAE_MOUTH_STREAM_HEARTBEAT", 15),
             conversation_affinity_ttl=_env_int(

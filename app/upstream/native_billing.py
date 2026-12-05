@@ -49,10 +49,13 @@ class NativeBillingTracker:
         *,
         poll_interval: float = 1.2,
         settle_grace: float = 12.0,
-        poll_timeout: float = 20.0,
+        poll_timeout: float = 60.0,
         # 基线查询挡在每轮请求前面，只给很短的时间：查不到就用上次轮询
         # 的总量当基线，差量留给后台 _poll 补，不能拖慢首字。
         fetch_timeout: float = 0.8,
+        # 后台轮询不受首字影响，给足时间：大上下文（几十万 token）的账单
+        # 往往要几秒才出来，按首字那种短超时会一直查不到、最后记成未结算。
+        poll_fetch_timeout: float = 10.0,
     ) -> None:
         self.fetch = fetch
         self.inject = inject
@@ -60,6 +63,7 @@ class NativeBillingTracker:
         self.settle_grace = settle_grace
         self.poll_timeout = poll_timeout
         self.fetch_timeout = fetch_timeout
+        self.poll_fetch_timeout = poll_fetch_timeout
         self._states: dict[str, State] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -81,11 +85,13 @@ class NativeBillingTracker:
             self._locks[session_id] = lock
         return lock
 
-    async def _totals(self, state: State) -> Optional[dict[str, Any]]:
+    async def _totals(
+        self, state: State, timeout: Optional[float] = None
+    ) -> Optional[dict[str, Any]]:
         try:
             result = await asyncio.wait_for(
                 self.fetch(state.token, state.session_id),
-                timeout=self.fetch_timeout,
+                timeout=self.fetch_timeout if timeout is None else timeout,
             )
         except Exception:
             logger.debug("native billing baseline failed", exc_info=True)
@@ -211,7 +217,7 @@ class NativeBillingTracker:
         started = time.monotonic()
         while True:
             await asyncio.sleep(self.poll_interval)
-            totals = await self._totals(state)
+            totals = await self._totals(state, self.poll_fetch_timeout)
             elapsed = time.monotonic() - started
             if totals:
                 async with self._lock(state.session_id):

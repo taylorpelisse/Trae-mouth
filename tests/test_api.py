@@ -96,6 +96,93 @@ def test_change_password(config) -> None:
         assert new_login.status_code == 200
 
 
+def test_import_puts_account_in_selected_pool(config) -> None:
+    client = make_client(config)
+    with client:
+        headers = setup_admin(client)
+        pool = client.post(
+            "/admin/api/pools", headers=headers, json={"name": "新池"}
+        ).json()["pool"]
+        # 空名字不行；重名也不行，改名同样查重
+        assert (
+            client.post("/admin/api/pools", headers=headers, json={"name": "  "}).status_code
+            == 400
+        )
+        other = client.post(
+            "/admin/api/pools", headers=headers, json={"name": "另一个池"}
+        ).json()["pool"]
+        assert (
+            client.patch(
+                f"/admin/api/pools/{other['id']}", headers=headers, json={"name": "新池"}
+            ).status_code
+            == 400
+        )
+        renamed = client.patch(
+            f"/admin/api/pools/{pool['id']}", headers=headers, json={"name": "改名后的池"}
+        )
+        assert renamed.json()["pool"]["name"] == "改名后的池"
+
+        # 手动导入：不存在的池直接拒绝；选了池就进池
+        token = make_jwt({"data": {"id": "manual-2"}, "exp": 4102444800})
+        missing = client.post(
+            "/admin/api/accounts/import/manual",
+            json={"token": token, "pool_id": "pool_missing"},
+            headers=headers,
+        )
+        assert missing.status_code == 404
+        manual = client.post(
+            "/admin/api/accounts/import/manual",
+            json={"token": token, "pool_id": pool["id"]},
+            headers=headers,
+        ).json()["account"]
+        assert manual["pool_id"] == pool["id"]
+
+        # 登录助手：池记在导入码上，用它进来的账号直接进池
+        bad_code = client.post(
+            "/admin/api/accounts/import/code",
+            json={"pool_id": "pool_missing"},
+            headers=headers,
+        )
+        assert bad_code.status_code == 404
+        code = client.post(
+            "/admin/api/accounts/import/code",
+            json={"pool_id": pool["id"]},
+            headers=headers,
+        ).json()["code"]
+        assert client.app.state.accounts.import_code_pool(code) == pool["id"]
+        _, storage = auth_payload(user_id="public-2", username="public-user")
+        imported = client.post(
+            "/public/accounts/import/storage",
+            json={
+                "import_code": code,
+                "encrypted_value": storage["iCubeAuthInfo://icube.cloudide"],
+                "server_data": storage["iCubeServerData://icube.cloudide"],
+            },
+        ).json()["account"]
+        assert imported["pool_id"] == pool["id"]
+
+        # 不选池的导入码：账号留在未分组
+        plain_code = client.post(
+            "/admin/api/accounts/import/code", json={}, headers=headers
+        ).json()["code"]
+        _, storage = auth_payload(user_id="public-3", username="public-user")
+        plain = client.post(
+            "/public/accounts/import/storage",
+            json={
+                "import_code": plain_code,
+                "encrypted_value": storage["iCubeAuthInfo://icube.cloudide"],
+                "server_data": storage["iCubeServerData://icube.cloudide"],
+            },
+        ).json()["account"]
+        assert plain["pool_id"] == ""
+
+        # 把已入池的账号移回未分组
+        moved = client.patch(
+            f"/admin/api/accounts/{manual['id']}", headers=headers, json={"pool_id": ""}
+        )
+        assert moved.json()["account"]["pool_id"] == ""
+
+
 def test_manual_and_public_storage_import(config) -> None:
     client = make_client(config)
     with client:

@@ -1624,6 +1624,133 @@ def test_plan_history_turn_requires_same_account_and_history() -> None:
     assert native_agent.plan_history_turn(None, messages, "a1").mode == "replay"
 
 
+def test_plan_history_turn_stops_near_history_id_limit() -> None:
+    messages = [{"role": "user", "content": "一"}, {"role": "user", "content": "二"}]
+    limit = native_agent.HISTORY_ID_LIMIT
+    state = native_agent.NativeHistory(
+        conversation_key="k",
+        conversation_id="c",
+        account_id="a1",
+        history_ids=[f"h{i}" for i in range(limit)],
+        covered=[native_agent.message_fingerprint(messages[0])],
+    )
+    # 上限之内照常增量续接
+    assert native_agent.plan_history_turn(state, messages, "a1").mode == "incremental"
+    # 接近上游的 1000 条上限：再续接只会拿到空响应，换新会话整段重放
+    state.history_ids.append("h-extra")
+    assert native_agent.plan_history_turn(state, messages, "a1").mode == "replay"
+    assert native_agent.history_plan_reason(state, messages, "a1") == (
+        "too_many_history_ids"
+    )
+
+
+def test_followup_tail_only_accepts_results_then_user_input() -> None:
+    session = native_agent.NativeSession(
+        conversation_key="k",
+        conversation_id="c",
+        task_id="t",
+        agent_run_id="r",
+        account_id="a1",
+        request_seq=1,
+        pending=[
+            {"id": "call_1", "name": "mcp_local_get_weather", "arguments": "{}"}
+        ],
+    )
+    base = [{"role": "user", "content": "北京天气"}]
+    extra = {"role": "user", "content": "顺便看看上海"}
+    # 发起调用的 assistant 消息留在服务端历史里，只发它之后的
+    assert native_agent.followup_tail(
+        session, base + [WEATHER_CALL, WEATHER_RESULT, extra]
+    ) == [WEATHER_RESULT, extra]
+    # 结果缺失、重复、夹着别的工具或助手消息：都不续，交给整段重放
+    assert native_agent.followup_tail(session, base + [WEATHER_CALL, extra]) is None
+    assert (
+        native_agent.followup_tail(
+            session, base + [WEATHER_CALL, WEATHER_RESULT, WEATHER_RESULT, extra]
+        )
+        is None
+    )
+    assert (
+        native_agent.followup_tail(
+            session,
+            base
+            + [
+                WEATHER_CALL,
+                {"role": "tool", "tool_call_id": "call_9", "content": "x"},
+                WEATHER_RESULT,
+                extra,
+            ],
+        )
+        is None
+    )
+    assert (
+        native_agent.followup_tail(
+            session,
+            base
+            + [WEATHER_CALL, {"role": "assistant", "content": "x"}, WEATHER_RESULT, extra],
+        )
+        is None
+    )
+    # 没有发起这些调用的 assistant 消息
+    assert native_agent.followup_tail(session, base + [WEATHER_RESULT, extra]) is None
+
+
+def test_plan_followup_turn_needs_history_of_same_task() -> None:
+    base = [{"role": "user", "content": "北京天气"}]
+    extra = {"role": "user", "content": "顺便看看上海"}
+    messages = base + [WEATHER_CALL, WEATHER_RESULT, extra]
+
+    def session(**fields) -> native_agent.NativeSession:
+        values = dict(
+            conversation_key="k",
+            conversation_id="c",
+            task_id="t",
+            agent_run_id="r",
+            account_id="a1",
+            request_seq=1,
+            pending=[
+                {"id": "call_1", "name": "mcp_local_get_weather", "arguments": "{}"}
+            ],
+        )
+        values.update(fields)
+        return native_agent.NativeSession(**values)
+
+    state = native_agent.NativeHistory(
+        conversation_key="k",
+        conversation_id="c",
+        account_id="a1",
+        history_ids=["h1", "h2"],
+        covered=[native_agent.message_fingerprint(message) for message in base],
+    )
+    plan = native_agent.plan_followup_turn(state, session(), messages, "a1")
+    assert plan.mode == "followup"
+    assert plan.conversation_id == "c"
+    assert plan.history_ids == ["h1", "h2"]
+    assert plan.tail == [WEATHER_RESULT, extra]
+
+    # 历史与任务不在同一个会话或账号上、没有历史、接近上限：都整段重放
+    assert native_agent.plan_followup_turn(state, session(), messages, "a2").mode == "replay"
+    assert (
+        native_agent.plan_followup_turn(state, session(account_id="a2"), messages, "a1").mode
+        == "replay"
+    )
+    assert (
+        native_agent.plan_followup_turn(
+            state, session(conversation_id="c2"), messages, "a1"
+        ).mode
+        == "replay"
+    )
+    assert (
+        native_agent.plan_followup_turn(None, session(), messages, "a1").mode
+        == "replay"
+    )
+    assert native_agent.plan_followup_turn(state, None, messages, "a1").mode == "replay"
+    state.history_ids = [
+        f"h{i}" for i in range(native_agent.HISTORY_ID_LIMIT + 1)
+    ]
+    assert native_agent.plan_followup_turn(state, session(), messages, "a1").mode == "replay"
+
+
 def test_adapt_collects_history_ids_and_flags_missing() -> None:
     import asyncio
 
@@ -1654,6 +1781,42 @@ def test_adapt_collects_history_ids_and_flags_missing() -> None:
 
     _out, turn = asyncio.run(consume(missing_events))
     assert turn.missing_history and not turn.completed
+
+
+def test_build_commit_body_clips_oversized_tool_result(config) -> None:
+    """超过回灌上限的工具结果由网关先截断，并告诉模型省略了多少。"""
+
+    def commit(content):
+        body = native_agent.build_commit_body(
+            conversation_id="c",
+            task_id="t",
+            request_seq=2,
+            pending=[{"id": "call_1", "name": "read_file", "agent_run_id": "run-1"}],
+            contents={"call_1": content},
+            user_id="u",
+            device_id="d",
+        )
+        return json.loads(body["toolcall_results"][0]["toolcall_resp"])["content"][0][
+            "text"
+        ]
+
+    big = "HEAD" + "x" * (native_agent.TOOL_RESULT_LIMIT + 10000) + "TAILEND"
+    text = commit(big)
+    # 总量压在上游保留上限之内，头尾都还在
+    assert len(text) <= native_agent.TOOL_RESULT_LIMIT
+    assert text.startswith("HEAD") and text.endswith("TAILEND")
+    omitted = len(big) - native_agent.TOOL_RESULT_HEAD - native_agent.TOOL_RESULT_TAIL
+    assert f"省略 {omitted} 字符" in text
+    assert f"原文共 {len(big)} 字符" in text
+    # 明确提示不要假设这就是全部
+    assert "不要假设上面就是全部" in text
+
+    # 上限之内原样发送，不加标记
+    assert commit("晴 25 度") == "晴 25 度"
+    exact = "y" * native_agent.TOOL_RESULT_LIMIT
+    assert commit(exact) == exact
+    # 图片等结构化内容也按文本截断
+    assert commit([{"type": "text", "text": big}]).startswith("HEAD")
 
 
 def test_build_create_body_accepts_session_and_history_ids(config) -> None:
@@ -1818,6 +1981,210 @@ def test_native_history_disabled_keeps_full_replay(config) -> None:
         with app.state.accounts.db.read() as conn:
             rows = conn.execute("SELECT * FROM native_history").fetchall()
         assert rows == []
+
+
+FOLLOWUP_ANSWER = "北京晴，上海多云"
+# WEATHER_RESULT 会被别的用例改写，这里用自己的
+FRESH_RESULT = {"role": "tool", "tool_call_id": "call_1", "content": "晴 25 度"}
+
+FOLLOWUP_CREATE = [
+    ("task_created", {"task_id": "task-2", "agent_run_id": "run-2"}),
+    history_event("h3"),
+    ("thought", {"thought": FOLLOWUP_ANSWER, "reasoning_content": ""}),
+    history_event("h4", "llm_default"),
+    ("token_usage", {"usage": {"prompt_tokens": 20, "completion_tokens": 5}}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+THIRD_CREATE = [
+    ("task_created", {"task_id": "task-3", "agent_run_id": "run-3"}),
+    history_event("h5"),
+    ("thought", {"thought": "天津阴", "reasoning_content": ""}),
+    history_event("h6", "llm_default"),
+    ("token_usage", {"usage": {"prompt_tokens": 24, "completion_tokens": 5}}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+
+def test_native_followup_continues_with_server_history(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[FIRST_CREATE, FOLLOWUP_CREATE, THIRD_CREATE],
+    )
+    with client:
+        prepare_account(app)
+        first = post_chat(client, [{"role": "user", "content": "北京天气"}])
+        assert first.status_code == 200, first.text
+        # 工具结果之后夹带用户输入：commit 接不住，但历史都在服务端，
+        # 引用它、只发工具结果和追加的那句话
+        followup = [
+            {"role": "user", "content": "北京天气"},
+            WEATHER_CALL,
+            FRESH_RESULT,
+            {"role": "user", "content": "顺便看看上海"},
+        ]
+        second = post_chat(client, followup)
+        assert second.status_code == 200, second.text
+        assert second.json()["choices"][0]["message"]["content"] == FOLLOWUP_ANSWER
+
+        assert "commit" not in [kind for kind, _payload in seen]
+        creates = payloads(seen, "create")
+        assert len(creates) == 2
+        continued = creates[1]
+        assert continued["conversation_id"] == creates[0]["conversation_id"]
+        assert continued["session_id"] != continued["conversation_id"]
+        assert continued["history_id_list"] == ["h1", "h2"]
+        text = continued["user_input"]["messages"][0]["text_content"]
+        assert "晴 25 度" in text and "顺便看看上海" in text
+        assert "北京天气" not in text
+        assert [query["history_id_list"] for query in payloads(seen, "query")] == [
+            ["h1", "h2"]
+        ]
+
+        # 之后的新一轮照常增量续接，历史 ID 接着攒
+        third = post_chat(
+            client,
+            followup
+            + [
+                {"role": "assistant", "content": FOLLOWUP_ANSWER},
+                {"role": "user", "content": "天津呢"},
+            ],
+        )
+        assert third.status_code == 200, third.text
+        assert third.json()["choices"][0]["message"]["content"] == "天津阴"
+        creates = payloads(seen, "create")
+        assert len(creates) == 3
+        assert creates[2]["conversation_id"] == creates[0]["conversation_id"]
+        assert creates[2]["history_id_list"] == ["h1", "h2", "h3", "h4"]
+        text = creates[2]["user_input"]["messages"][0]["text_content"]
+        assert "天津呢" in text and "晴 25 度" not in text
+
+
+def test_native_followup_replays_when_server_reports_missing(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+        query_response={"missing": ["h1"], "code": None, "message": None},
+    )
+    with client:
+        prepare_account(app)
+        first = post_chat(client, [{"role": "user", "content": "北京天气"}])
+        assert first.status_code == 200, first.text
+        second = post_chat(
+            client,
+            [
+                {"role": "user", "content": "北京天气"},
+                WEATHER_CALL,
+                FRESH_RESULT,
+                {"role": "user", "content": "顺便看看上海"},
+            ],
+        )
+        assert second.status_code == 200, second.text
+        assert len(payloads(seen, "query")) == 1
+        creates = payloads(seen, "create")
+        assert len(creates) == 2
+        # 服务端缺历史：退回整段重放，内容和追加的指令都不能丢
+        assert creates[1]["history_id_list"] == []
+        assert creates[1]["conversation_id"] != creates[0]["conversation_id"]
+        text = creates[1]["user_input"]["messages"][0]["text_content"]
+        assert "北京天气" in text and "晴 25 度" in text and "顺便看看上海" in text
+
+
+def test_native_followup_switch_off_keeps_full_replay(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    config.native_followup_history = False
+    app, client = make_app(
+        config, seen=seen, create_queue=[FIRST_CREATE, SECOND_CREATE]
+    )
+    with client:
+        prepare_account(app)
+        first = post_chat(client, [{"role": "user", "content": "北京天气"}])
+        assert first.status_code == 200, first.text
+        second = post_chat(
+            client,
+            [
+                {"role": "user", "content": "北京天气"},
+                WEATHER_CALL,
+                FRESH_RESULT,
+                {"role": "user", "content": "顺便看看上海"},
+            ],
+        )
+        assert second.status_code == 200, second.text
+        creates = payloads(seen, "create")
+        assert creates[1]["history_id_list"] == []
+        assert creates[1]["conversation_id"] != creates[0]["conversation_id"]
+        text = creates[1]["user_input"]["messages"][0]["text_content"]
+        assert "北京天气" in text and "顺便看看上海" in text
+        assert payloads(seen, "query") == []
+
+
+def test_native_followup_replays_when_tool_results_incomplete(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    # 首轮并行发起两个调用
+    two_calls = FIRST_CREATE[:5] + [
+        (
+            "tool_call",
+            {
+                "toolcall_id": "call_2",
+                "tool_name": "mcp_local_get_weather",
+                "arguments": '{"city":"上海"}',
+            },
+        )
+    ] + FIRST_CREATE[5:]
+    app, client = make_app(
+        config, seen=seen, create_queue=[two_calls, SECOND_CREATE]
+    )
+    with client:
+        prepare_account(app)
+        first = post_chat(client, [{"role": "user", "content": "北京和上海天气"}])
+        assert first.status_code == 200, first.text
+        calls = first.json()["choices"][0]["message"]["tool_calls"]
+        assert [call["id"] for call in calls] == ["call_1", "call_2"]
+        # 只回灌了其中一个结果就追加用户输入：另一个调用还没结果，不能续
+        second = post_chat(
+            client,
+            [
+                {"role": "user", "content": "北京和上海天气"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city":"北京"}',
+                            },
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city":"上海"}',
+                            },
+                        },
+                    ],
+                },
+                WEATHER_RESULT,
+                {"role": "user", "content": "顺便看看天津"},
+            ],
+        )
+        assert second.status_code == 200, second.text
+        assert "commit" not in [kind for kind, _payload in seen]
+        creates = payloads(seen, "create")
+        assert creates[1]["history_id_list"] == []
+        assert creates[1]["conversation_id"] != creates[0]["conversation_id"]
+        assert payloads(seen, "query") == []
 
 
 def test_native_history_store_records_and_clears(config) -> None:

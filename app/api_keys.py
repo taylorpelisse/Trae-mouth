@@ -30,6 +30,8 @@ class ApiKeyRecord:
     last_used_at: Optional[int]
     expires_at: Optional[int]
     disabled: bool
+    # 服务账号池；空表示不限定（或按 allowed_accounts）
+    pool_id: str = ""
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -49,6 +51,7 @@ class ApiKeyRecord:
                 for item in self.allowed_accounts.split(",")
                 if item.strip()
             ],
+            "pool_id": self.pool_id,
             "quota_tokens": self.quota_tokens,
             "quota_requests": self.quota_requests,
             "used_tokens": self.used_tokens,
@@ -83,6 +86,7 @@ def _record_from_row(row: Any) -> ApiKeyRecord:
         last_used_at=int(row["last_used_at"]) if row["last_used_at"] is not None else None,
         expires_at=int(row["expires_at"]) if row["expires_at"] is not None else None,
         disabled=bool(row["disabled"]),
+        pool_id=str(row["pool_id"]) if "pool_id" in row.keys() else "",
     )
 
 
@@ -142,6 +146,7 @@ class ApiKeyStore:
         scopes: str = "chat,models",
         allowed_ips: str = "",
         allowed_accounts: Any = "",
+        pool_id: str = "",
         quota_tokens: int = 0,
         quota_requests: int = 0,
         expires_at: Optional[int] = None,
@@ -152,9 +157,9 @@ class ApiKeyStore:
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO api_keys(id, name, note, key_hash, prefix, scopes, allowed_ips, "
-                "allowed_accounts, quota_tokens, quota_requests, used_tokens, used_requests, "
-                "created_at, updated_at, expires_at, disabled) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,0)",
+                "allowed_accounts, pool_id, quota_tokens, quota_requests, used_tokens, "
+                "used_requests, created_at, updated_at, expires_at, disabled) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,0)",
                 (
                     key_id,
                     name.strip(),
@@ -164,6 +169,7 @@ class ApiKeyStore:
                     _normalize_scopes(scopes),
                     allowed_ips,
                     _normalize_accounts(allowed_accounts),
+                    str(pool_id or "")[:64],
                     max(0, int(quota_tokens)),
                     max(0, int(quota_requests)),
                     now,
@@ -224,6 +230,7 @@ class ApiKeyStore:
             "scopes",
             "allowed_ips",
             "allowed_accounts",
+            "pool_id",
             "quota_tokens",
             "quota_requests",
             "expires_at",
@@ -237,6 +244,8 @@ class ApiKeyStore:
                 updates["allowed_accounts"] = _normalize_accounts(
                     updates["allowed_accounts"]
                 )
+            if "pool_id" in updates:
+                updates["pool_id"] = str(updates["pool_id"] or "")[:64]
             if "name" in updates:
                 updates["name"] = str(updates["name"]).strip()
             if "note" in updates:
@@ -406,7 +415,7 @@ class ApiKeyStore:
         with self.db.tx() as conn:
             row = conn.execute(
                 "SELECT date(created_at, 'unixepoch', 'localtime') AS day, "
-                "prompt_tokens, cached_tokens, credits, billing_ok "
+                "account_id, prompt_tokens, cached_tokens, credits, billing_ok "
                 "FROM usage_events WHERE request_id = ? ORDER BY id DESC LIMIT 1",
                 (request_id,),
             ).fetchone()
@@ -454,6 +463,14 @@ class ApiKeyStore:
                     day,
                 ),
             )
+            # 把这笔真实消耗记进账号的「自上次校准已花」，有效余额随之下降，
+            # 选号的余额闸值不必等下一次定时刷新。
+            if delta_credits > 0 and row["account_id"]:
+                conn.execute(
+                    "UPDATE credit_balance SET spent = COALESCE(spent, 0) + ? "
+                    "WHERE account_id = ?",
+                    (float(delta_credits), str(row["account_id"])),
+                )
 
     def settle_billing(
         self,

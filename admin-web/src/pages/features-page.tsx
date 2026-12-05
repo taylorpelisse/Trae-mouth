@@ -39,6 +39,7 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 import { EmptyState, PageHeader } from "../components/ui/feedback";
+import { Hint } from "../components/ui/hint";
 import { IconAction } from "../components/ui/icon-action";
 import { SegmentedControl } from "../components/ui/segmented";
 import { Input, Textarea } from "../components/ui/input";
@@ -474,7 +475,7 @@ function ImageGenerationPanel() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => apiDelete(`/features/image-generation/${id}`),
     onSuccess: () => {
-      toast.success("已删除");
+      toast.success("已删除图片记录");
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "image-generation"],
       });
@@ -485,7 +486,7 @@ function ImageGenerationPanel() {
     mutationFn: (id: string) =>
       apiPost(`/features/image-generation/${id}/cancel`),
     onSuccess: () => {
-      toast.success("已取消");
+      toast.success("已取消图片生成");
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "image-generation"],
       });
@@ -496,7 +497,7 @@ function ImageGenerationPanel() {
     mutationFn: (id: string) =>
       apiPost(`/features/image-generation/${id}/retry`),
     onSuccess: () => {
-      toast.success("已重新提交");
+      toast.success("已重新提交图片生成");
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "image-generation"],
       });
@@ -736,7 +737,7 @@ function VideoGenerationPanel() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => apiDelete(`/features/video-generation/${id}`),
     onSuccess: () => {
-      toast.success("已删除");
+      toast.success("已删除视频记录");
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "video-generation"],
       });
@@ -747,7 +748,7 @@ function VideoGenerationPanel() {
     mutationFn: (id: string) =>
       apiPost(`/features/video-generation/${id}/cancel`),
     onSuccess: () => {
-      toast.success("已取消");
+      toast.success("已取消视频生成");
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "video-generation"],
       });
@@ -758,7 +759,7 @@ function VideoGenerationPanel() {
     mutationFn: (id: string) =>
       apiPost(`/features/video-generation/${id}/retry`),
     onSuccess: () => {
-      toast.success("已重新提交");
+      toast.success("已重新提交视频生成");
       queryClient.invalidateQueries({
         queryKey: ["admin", "feature", "video-generation"],
       });
@@ -1070,9 +1071,11 @@ function MediaHistory({
                 </div>
               )}
               <div className="space-y-3 px-5 py-4">
-                <p className="truncate text-13 text-ink" title={job.prompt}>
-                  {job.prompt}
-                </p>
+                <Hint label={job.prompt}>
+                  <p className="truncate text-13 text-ink">
+                    {job.prompt}
+                  </p>
+                </Hint>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <StatusBadge
                     label={jobStatusLabel(job.status)}
@@ -1223,7 +1226,7 @@ function ModelHealthPanel() {
     mutationFn: (next: boolean) => apiPost("/model-health", { enabled: next }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["admin", "model-health"] });
-      toast.success("已保存");
+      toast.success("拥堵探针设置已保存");
     },
     onError: (error: Error) => toast.error(error.message),
   });
@@ -1330,9 +1333,11 @@ function ModelHealthPanel() {
                   checked={checked}
                   onChange={() => toggleModel(model.id)}
                 />
-                <span className="min-w-0 truncate font-mono text-xs" title={model.id}>
-                  {model.id}
-                </span>
+                <Hint label={model.id}>
+                  <span className="min-w-0 truncate font-mono text-xs">
+                    {model.id}
+                  </span>
+                </Hint>
                 {model.name && model.name !== model.id ? (
                   <span className="min-w-0 truncate text-xs text-muted">
                     {model.name}

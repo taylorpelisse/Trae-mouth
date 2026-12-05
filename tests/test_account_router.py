@@ -53,6 +53,37 @@ def test_router_rotates_new_conversations_and_keeps_affinity(tmp_path) -> None:
     assert restarted.choose(preferred=first).id == first
 
 
+def test_router_rotates_each_scope_on_its_own_cursor(tmp_path) -> None:
+    store, first, second = make_store(tmp_path)
+    third, _ = store.add_manual(
+        token=make_jwt({"data": {"id": "user-3"}, "exp": 4102444800}),
+        user_id="user-3",
+        refresh_token="r3",
+        token_expires_at=int(time.time()) + 86400,
+        device=build_device(),
+    )
+    store.set_pool(first, "pool-a")
+    store.set_pool(second, "pool-a")
+    store.set_pool(third.id, "pool-b")
+    router = AccountRouter(store, affinity_ttl=3600, cooldown=60)
+    assert store.pool_account_ids("pool-a") == {first, second}
+    assert store.pool_account_ids("pool-b") == {third.id}
+    assert store.pool_account_ids("") == set()
+
+    # 两个池各自轮转：另一个池的选号不会拨动这一池的顺序
+    assert router.choose(allowed=[first, second]).id == first
+    assert router.choose(allowed=[third.id]).id == third.id
+    assert router.choose(allowed=[first, second]).id == second
+    # 不限定时仍是全体账号一起轮转
+    assert router.choose().id == first
+
+    # 移出池 = 未分组
+    store.set_pool(second, "")
+    assert store.pool_account_ids("pool-a") == {first}
+    assert store.clear_pool("pool-a") == 1
+    assert store.pool_account_ids("pool-a") == set()
+
+
 def test_router_marks_failures_and_skips_cooldown(tmp_path) -> None:
     store, first, second = make_store(tmp_path)
     router = AccountRouter(store, affinity_ttl=3600, cooldown=60)
@@ -119,6 +150,27 @@ def test_router_skips_accounts_below_min_credits(tmp_path) -> None:
         )
     assert router.active() == []
     assert router.choose() is None
+
+
+def test_router_drops_stickiness_when_balance_exhausted(tmp_path) -> None:
+    store, first, second = make_store(tmp_path)
+    router = AccountRouter(store, affinity_ttl=3600, cooldown=60, min_credits=100)
+    now = int(time.time())
+    with store.db.tx() as conn:
+        for account_id in (first, second):
+            conn.execute(
+                "INSERT INTO credit_balance(account_id, balance, updated_at) "
+                "VALUES(?,?,?)",
+                (account_id, 500, now),
+            )
+    router.bind("conv-1", first)
+    assert router.affinity_or_rotate("conv-1") == first
+
+    # 上游报额度不足后有效余额为 0：不再粘在这个账号上，选号也跳过它
+    store.mark_credits_spent(first)
+    assert store.account_credit_balance(first) == 0
+    assert router.affinity_or_rotate("conv-1") is None
+    assert [router.choose().id for _ in range(3)] == [second] * 3
 
 
 def test_router_prefers_expiring_credits(tmp_path) -> None:

@@ -71,6 +71,8 @@ class AccountRecord:
     has_refresh_token: bool = False
     # 关掉后不再接收模型请求；签到、令牌刷新等维护动作不受影响
     model_requests_enabled: bool = True
+    # 所属账号池；空表示未分组
+    pool_id: str = ""
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -98,6 +100,7 @@ class AccountRecord:
             "refresh_expires_at": self.refresh_expires_at,
             "has_refresh_token": self.has_refresh_token,
             "model_requests_enabled": self.model_requests_enabled,
+            "pool_id": self.pool_id,
         }
 
 
@@ -129,12 +132,13 @@ def _record_from_row(row: sqlite3.Row) -> AccountRecord:
             row["refresh_expires_at"] if "refresh_expires_at" in keys else None
         ),
         has_refresh_token=bool(row["has_refresh_token"]) if "has_refresh_token" in keys else False,
-        model_requests_enabled=(
-            bool(row["model_requests_enabled"])
-            if "model_requests_enabled" in keys
-            else True
-        ),
-    )
+            model_requests_enabled=(
+                bool(row["model_requests_enabled"])
+                if "model_requests_enabled" in keys
+                else True
+            ),
+            pool_id=str(row["pool_id"]) if "pool_id" in keys else "",
+        )
 
 
 class AccountStore:
@@ -227,16 +231,49 @@ class AccountStore:
         return float(row[0] or 0) if row else 0.0
 
     def account_credit_balance(self, account_id: str) -> Optional[float]:
-        """账号最近一次记录的积分余额；没有记录时返回 None。"""
+        """账号的有效余额；没有记录时返回 None。
+
+        有效余额 = 上次校准的余额 − 校准之后已经结算掉的积分，这样两次刷新
+        之间也能及时把耗尽的账号挡在选号之外。
+        """
 
         if not account_id:
             return None
         with self.db.read() as conn:
             row = conn.execute(
-                "SELECT balance FROM credit_balance WHERE account_id = ?",
+                "SELECT balance, COALESCE(spent, 0) AS spent FROM credit_balance "
+                "WHERE account_id = ?",
                 (account_id,),
             ).fetchone()
-        return float(row["balance"]) if row else None
+        if not row:
+            return None
+        return round(max(0.0, float(row["balance"]) - float(row["spent"])), 2)
+
+    def add_credit_spent(self, account_id: str, amount: float) -> None:
+        """记一笔已结算的消耗：不动校准基准，只累加消费。"""
+
+        if not account_id or amount <= 0:
+            return
+        with self.db.tx() as conn:
+            conn.execute(
+                "UPDATE credit_balance SET spent = COALESCE(spent, 0) + ? "
+                "WHERE account_id = ?",
+                (float(amount), account_id),
+            )
+
+    def mark_credits_spent(self, account_id: str) -> None:
+        """上游明确报额度不足：把有效余额直接压到 0，等下次校准纠正。"""
+
+        if not account_id:
+            return
+        with self.db.tx() as conn:
+            # 还没有余额记录时也建一行 0 余额，否则闸值会把它当成「没刷过」放行
+            conn.execute(
+                "INSERT INTO credit_balance(account_id, balance, spent, updated_at) "
+                "VALUES(?, 0, 0, ?) ON CONFLICT(account_id) DO UPDATE SET "
+                "spent = credit_balance.balance",
+                (account_id, now_ts()),
+            )
 
     def expiring_accounts(self, window: int) -> dict[str, int]:
         """账号 -> 最近一个到期时间；只算 window 内会过期且还有剩余额度的包。
@@ -255,13 +292,19 @@ class AccountStore:
         return {str(row["account_id"]): int(row["expire_at"]) for row in rows}
 
     def credit_balances(self) -> dict[str, float]:
-        """全部账号最近一次记录的积分余额。"""
+        """全部账号的有效余额（校准余额 − 校准后已结算的消耗）。"""
 
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT account_id, balance FROM credit_balance"
+                "SELECT account_id, balance, COALESCE(spent, 0) AS spent "
+                "FROM credit_balance"
             ).fetchall()
-        return {str(row["account_id"]): float(row["balance"]) for row in rows}
+        return {
+            str(row["account_id"]): round(
+                max(0.0, float(row["balance"]) - float(row["spent"])), 2
+            )
+            for row in rows
+        }
 
     def bind_conversation_account(
         self, conversation_key: str, account_id: str, *, purge_before: int = 0
@@ -614,6 +657,35 @@ class AccountStore:
                 (1 if enabled else 0, now, account_id),
             )
 
+    def set_pool(self, account_id: str, pool_id: str) -> None:
+        """把账号放进某个池；pool_id 为空表示移出所有池（未分组）。"""
+        now = now_ts()
+        with self.db.tx() as conn:
+            conn.execute(
+                "UPDATE accounts SET pool_id = ?, updated_at = ? WHERE id = ?",
+                (str(pool_id or ""), now, account_id),
+            )
+
+    def pool_account_ids(self, pool_id: str) -> set[str]:
+        """池里的全部账号（不限状态）；可用性由路由在白名单内再筛。"""
+        if not pool_id:
+            return set()
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT id FROM accounts WHERE pool_id = ?", (pool_id,)
+            ).fetchall()
+        return {str(row["id"]) for row in rows}
+
+    def clear_pool(self, pool_id: str) -> int:
+        """把池里的账号全部移回未分组，返回移动的个数。"""
+        now = now_ts()
+        with self.db.tx() as conn:
+            cursor = conn.execute(
+                "UPDATE accounts SET pool_id = '', updated_at = ? WHERE pool_id = ?",
+                (now, pool_id),
+            )
+            return int(cursor.rowcount or 0)
+
     def set_order(self, account_ids: list[str]) -> list[str]:
         """按给定顺序重排账号，返回实际生效的顺序。
 
@@ -829,8 +901,9 @@ class AccountStore:
 
     # -- import codes --------------------------------------------------
     def create_import_code(
-        self, created_by: str = "admin", ttl: int = 600
+        self, created_by: str = "admin", ttl: int = 600, pool_id: str = ""
     ) -> tuple[str, int]:
+        """签发导入码。``pool_id`` 记在码上：用它进来的账号直接进这个池。"""
         code = "tmimp_" + new_token(24)
         now = now_ts()
         expires_at = now + max(30, int(ttl))
@@ -841,13 +914,24 @@ class AccountStore:
             )
             conn.execute(
                 "INSERT INTO import_codes(code_hash, created_by, created_at, "
-                "expires_at, used_at) VALUES(?,?,?,?,NULL)",
-                (hash_token(code), created_by, now, expires_at),
+                "expires_at, used_at, pool_id) VALUES(?,?,?,?,NULL,?)",
+                (hash_token(code), created_by, now, expires_at, pool_id),
             )
             conn.execute(
                 "DELETE FROM import_codes WHERE expires_at < ?", (now - 86400,)
             )
         return code, expires_at
+
+    def import_code_pool(self, code: str) -> str:
+        """导入码指定的账号池；没有或码不存在时为空。"""
+        if not code:
+            return ""
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT pool_id FROM import_codes WHERE code_hash = ?",
+                (hash_token(code),),
+            ).fetchone()
+        return str(row["pool_id"] or "") if row else ""
 
     def consume_import_code(self, code: str) -> bool:
         if not code:

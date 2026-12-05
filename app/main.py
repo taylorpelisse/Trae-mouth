@@ -53,6 +53,7 @@ from . import update as update_service
 from . import checkin as checkin_service
 from . import maintenance as maintenance_service
 from .model_health import ModelHealthStore, probe_all
+from .pools import PoolStore
 from .media_gen import MediaService
 from .admin_console import create_admin_console_router
 from .api.openai_routes import create_openai_router
@@ -77,7 +78,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -98,6 +99,8 @@ class LoginBody(BaseModel):
 
 class ImportLocalBody(BaseModel):
     path: str = ""
+    # 导入的账号放进哪个池；空表示未分组
+    pool_id: str = ""
 
 
 class ManualImportBody(BaseModel):
@@ -108,10 +111,13 @@ class ManualImportBody(BaseModel):
     client_id: str = ""
     label: str = ""
     username: str = ""
+    pool_id: str = ""
 
 
 class CodeBody(BaseModel):
     ttl: int = Field(default=600, ge=30, le=86400)
+    # 用这个导入码进来的账号放进哪个池；空表示未分组
+    pool_id: str = ""
 
 
 class CodeCheckBody(BaseModel):
@@ -124,6 +130,18 @@ class PatchAccountBody(BaseModel):
     disabled: Optional[bool] = None
     concurrency_limit: Optional[int] = Field(default=None, ge=1, le=32)
     model_requests_enabled: Optional[bool] = None
+    # 不传 = 不动；传空字符串 = 移出所有池（未分组）
+    pool_id: Optional[str] = None
+
+
+class PoolCreateBody(BaseModel):
+    name: str = ""
+    note: str = ""
+
+
+class PoolPatchBody(BaseModel):
+    name: Optional[str] = None
+    note: Optional[str] = None
 
 
 class AccountOrderBody(BaseModel):
@@ -142,6 +160,8 @@ class ApiKeyCreateBody(BaseModel):
     allowed_ips: str = ""
     # 账号绑定：空列表 = 全部账号；非空时该 Key 只在这些账号里挑号
     allowed_accounts: list[str] = Field(default_factory=list)
+    # 服务账号池：非空时该 Key 只用这个池里的账号
+    pool_id: str = ""
     quota_tokens: int = Field(default=0, ge=0)
     quota_requests: int = Field(default=0, ge=0)
     expires_at: Optional[int] = None
@@ -186,6 +206,8 @@ class ApiKeyPatchBody(BaseModel):
     scopes: Optional[str] = None
     allowed_ips: Optional[str] = None
     allowed_accounts: Optional[list[str]] = None
+    # 不传 = 不动；传空字符串 = 不限定账号池
+    pool_id: Optional[str] = None
     quota_tokens: Optional[int] = Field(default=None, ge=0)
     quota_requests: Optional[int] = Field(default=None, ge=0)
     expires_at: Optional[int] = None
@@ -643,6 +665,7 @@ def create_app(
     )
     admin = AdminStore(db)
     health_store = ModelHealthStore(db)
+    pools = PoolStore(db)
     limiter = LoginLimiter()
     events = EventBus()
     checkin = checkin_service.CheckinService(
@@ -669,6 +692,18 @@ def create_app(
         refresher=refresher,
         transport=transport,
     )
+
+    # 签到结束立刻做一次积分校准：签到奖励和当天的消耗直接反映到余额，
+    # 不用等下一个刷新时刻。签到成功的账号优先，没有就全体。
+    def _refresh_credits_after_checkin(account_ids: Any = None) -> None:
+        try:
+            maintenance.start_manual(
+                "credits", only=set(account_ids) if account_ids else None
+            )
+        except Exception:
+            logger.debug("credit refresh after check-in failed", exc_info=True)
+
+    checkin.after_pass = _refresh_credits_after_checkin
 
     http_client: Optional[httpx.AsyncClient] = None
     if transport is None:
@@ -739,6 +774,7 @@ def create_app(
     app.state.accounts = accounts
     app.state.admin = admin
     app.state.api_keys = api_keys
+    app.state.pools = pools
     app.state.admin_tokens = admin_tokens
     app.state.media = media
     app.state.limiter = limiter
@@ -777,6 +813,7 @@ def create_app(
                 "/admin/api/update",
                 "/admin/api/accounts/import",
                 "/admin/api/accounts/manual",
+                "/admin/api/pools",
             )
         ):
             return True
@@ -1174,6 +1211,74 @@ def create_app(
         admin.audit(user_id, "account_reorder", f"{len(ordered)} accounts")
         return {"ok": True, "order": ordered}
 
+    # -- account pools ----------------------------------------------------
+    def _checked_pool(pool_id: str) -> str:
+        """账号池必须真实存在；空字符串表示未分组/不限定。"""
+        pool_id = str(pool_id or "").strip()
+        if pool_id and pools.get(pool_id) is None:
+            raise HTTPException(status_code=404, detail="账号池不存在")
+        return pool_id
+
+    @app.get("/admin/api/pools")
+    def list_pools(_: str = Depends(current_admin)) -> dict[str, Any]:
+        account_count: dict[str, int] = {}
+        for record in accounts.list():
+            if record.pool_id:
+                account_count[record.pool_id] = account_count.get(record.pool_id, 0) + 1
+        return {
+            "ok": True,
+            "pools": [
+                {
+                    **record.to_public(),
+                    "account_count": account_count.get(record.id, 0),
+                    "key_count": pools.key_usage(record.id),
+                }
+                for record in pools.list()
+            ],
+        }
+
+    @app.post("/admin/api/pools")
+    def create_pool(
+        body: PoolCreateBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        try:
+            record = pools.create(name=body.name, note=body.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, "pool_create", f"{record.id} {record.name}")
+        return {"ok": True, "pool": record.to_public()}
+
+    @app.patch("/admin/api/pools/{pool_id}")
+    def patch_pool(
+        pool_id: str,
+        body: PoolPatchBody,
+        user_id: str = Depends(current_admin),
+    ) -> dict[str, Any]:
+        if pools.get(pool_id) is None:
+            raise HTTPException(status_code=404, detail="账号池不存在")
+        try:
+            record = pools.update(pool_id, body.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, "pool_update", pool_id)
+        return {"ok": True, "pool": record.to_public() if record else None}
+
+    @app.delete("/admin/api/pools/{pool_id}")
+    def delete_pool(pool_id: str, user_id: str = Depends(current_admin)) -> dict[str, Any]:
+        if pools.get(pool_id) is None:
+            raise HTTPException(status_code=404, detail="账号池不存在")
+        used = pools.key_usage(pool_id)
+        if used:
+            # 删了池，这些密钥会悄悄落到全部账号上，两个池就不再互不影响
+            raise HTTPException(
+                status_code=409,
+                detail=f"仍有 {used} 个密钥在使用这个账号池，先给它们换池或改为全部账号",
+            )
+        moved = accounts.clear_pool(pool_id)
+        pools.delete(pool_id)
+        admin.audit(user_id, "pool_delete", f"{pool_id} accounts={moved}")
+        return {"ok": True, "moved": moved}
+
     @app.get("/admin/api/events")
     async def account_event_stream(
         request: Request, _: str = Depends(current_admin)
@@ -1290,8 +1395,14 @@ def create_app(
             }
         )
 
-    def _store_imported(imported: ImportedAccount, label: str = "") -> tuple[dict[str, Any], bool]:
-        record, created = accounts.add_imported(imported, label=label, actor="admin")
+    def _store_imported(
+        imported: ImportedAccount, label: str = "", pool_id: str = "", actor: str = "admin"
+    ) -> tuple[dict[str, Any], bool]:
+        record, created = accounts.add_imported(imported, label=label, actor=actor)
+        if pool_id and pools.get(pool_id) is not None:
+            # 池在签发导入码时校验过；校验后又被删掉的极端情况留作未分组
+            accounts.set_pool(record.id, pool_id)
+            record = accounts.get(record.id) or record
         _publish_account(record, "account_imported" if created else "account_updated")
         return record.to_public(), created
 
@@ -1301,6 +1412,7 @@ def create_app(
     ) -> dict[str, Any]:
         if not config.allow_local_import:
             raise HTTPException(status_code=403, detail="local import disabled")
+        pool_id = _checked_pool(body.pool_id)
         imported: list[tuple[str, ImportedAccount]] = []
         import_kwargs = _import_kwargs(config)
         local_device = load_device_override(config)
@@ -1333,7 +1445,7 @@ def create_app(
         created_count = 0
         updated_count = 0
         for _edition, account in imported:
-            public, created = _store_imported(account)
+            public, created = _store_imported(account, pool_id=pool_id)
             added.append(public)
             created_count += 1 if created else 0
             updated_count += 0 if created else 1
@@ -1398,6 +1510,10 @@ def create_app(
             ),
             actor="admin",
         )
+        pool_id = _checked_pool(body.pool_id)
+        if pool_id:
+            accounts.set_pool(record.id, pool_id)
+            record = accounts.get(record.id) or record
         return {
             "ok": True,
             "created": 1 if created else 0,
@@ -1409,7 +1525,9 @@ def create_app(
         body: CodeBody, request: Request, _: str = Depends(current_admin)
     ) -> dict[str, Any]:
         code, expires_at = accounts.create_import_code(
-            created_by="admin", ttl=body.ttl or config.import_code_ttl
+            created_by="admin",
+            ttl=body.ttl or config.import_code_ttl,
+            pool_id=_checked_pool(body.pool_id),
         )
         relay = _relay_base(request, config)
         if _is_loopback(request):
@@ -1524,6 +1642,8 @@ def create_app(
             accounts.set_concurrency(account_id, body.concurrency_limit)
         if body.model_requests_enabled is not None:
             accounts.set_model_requests(account_id, body.model_requests_enabled)
+        if body.pool_id is not None:
+            accounts.set_pool(account_id, _checked_pool(body.pool_id))
         admin.audit(user_id, "account_update", account_id)
         record = accounts.get(account_id)
         _publish_account(record)
@@ -1759,6 +1879,7 @@ def create_app(
             scopes=body.scopes,
             allowed_ips=body.allowed_ips,
             allowed_accounts=body.allowed_accounts,
+            pool_id=_checked_pool(body.pool_id),
             quota_tokens=body.quota_tokens,
             quota_requests=body.quota_requests,
             expires_at=body.expires_at,
@@ -1779,6 +1900,8 @@ def create_app(
             _validate_key_constraints("", fields["allowed_accounts"], None)
         if "allowed_ips" in fields:
             _validate_key_constraints("", None, fields["allowed_ips"])
+        if "pool_id" in fields:
+            fields["pool_id"] = _checked_pool(fields["pool_id"])
         record = api_keys.update(key_id, fields)
         if record is None:
             raise HTTPException(status_code=404, detail="api key not found")
@@ -2014,6 +2137,8 @@ def create_app(
         trace = callback.get("login_trace_id") or body.login_trace_id
         if trace and body.login_trace_id and trace != body.login_trace_id:
             raise HTTPException(status_code=400, detail="login_trace_id mismatch")
+        # 池记在导入码上：用它进来的账号直接进这个池
+        pool_id = accounts.import_code_pool(body.import_code)
         if not accounts.consume_import_code(body.import_code):
             raise HTTPException(
                 status_code=403, detail="导入码无效、已使用或已过期"
@@ -2032,18 +2157,12 @@ def create_app(
             )
         except importer.ImportError_ as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        record, created = accounts.add_imported(
-            account, actor="web_oauth"
-        )
-        _publish_account(record, "account_imported" if created else "account_updated")
-        return {
-            "ok": True,
-            "created": created,
-            "account": record.to_public(),
-        }
+        public, created = _store_imported(account, pool_id=pool_id, actor="web_oauth")
+        return {"ok": True, "created": created, "account": public}
 
     @app.post("/public/accounts/import/storage")
     def public_import_storage(body: PublicStorageBody) -> dict[str, Any]:
+        pool_id = accounts.import_code_pool(body.import_code)
         if not accounts.consume_import_code(body.import_code):
             raise HTTPException(
                 status_code=403, detail="导入码无效、已使用或已过期"
@@ -2068,13 +2187,8 @@ def create_app(
             )
         except importer.ImportError_ as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        record, created = accounts.add_imported(account, actor="helper")
-        _publish_account(record, "account_imported" if created else "account_updated")
-        return {
-            "ok": True,
-            "created": created,
-            "account": record.to_public(),
-        }
+        public, created = _store_imported(account, pool_id=pool_id, actor="helper")
+        return {"ok": True, "created": created, "account": public}
 
     @app.get("/public/helper/oneclick.bat", include_in_schema=False)
     def helper_oneclick(request: Request, code: str = "") -> Response:
@@ -2189,6 +2303,7 @@ exit /b %RC%
             checkin=checkin,
             maintenance=maintenance,
             media=media,
+            pools=pools,
         )
     )
 

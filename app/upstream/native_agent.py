@@ -622,6 +622,32 @@ def view_image_entry() -> dict[str, Any]:
     }
 
 
+# 回灌通道（commit_toolcall_result）里，上游只保留单条工具结果的前约 2 万字符，
+# 超出的部分静默丢弃、没有任何标记。实测 20,000 字符能看到末尾，20,800 起看不到，
+# 计费也封顶在约 1.3 万 token。与其让上游在任意位置硬切，不如网关先按「头 + 尾 +
+# 明确标记」截断：模型知道内容不全，可以用更小的范围分段重读。总量留出余量，
+# 保证标记本身不会被上游二次切掉。
+TOOL_RESULT_LIMIT = 19000
+TOOL_RESULT_HEAD = 13500
+TOOL_RESULT_TAIL = 5000
+
+
+def clip_tool_result(text: str) -> str:
+    """单条工具结果超过回灌通道上限时的截断，保留头尾并说明省略了多少。"""
+
+    if len(text) <= TOOL_RESULT_LIMIT:
+        return text
+    head = text[:TOOL_RESULT_HEAD]
+    tail = text[-TOOL_RESULT_TAIL:]
+    omitted = len(text) - len(head) - len(tail)
+    marker = (
+        f"\n\n...[工具结果过长，中间已省略 {omitted} 字符（原文共 {len(text)} 字符）。"
+        f"上面是开头，下面是结尾；需要中间内容时请用更小的范围（如偏移、行号、"
+        f"更精确的过滤条件）分段重新获取，不要假设上面就是全部]...\n\n"
+    )
+    return head + marker + tail
+
+
 def build_commit_body(
     *,
     conversation_id: str,
@@ -639,12 +665,12 @@ def build_commit_body(
     for item in pending:
         call_id = str(item.get("id") or "")
         is_error = call_id in failed_ids
+        # 超过上游保留上限时自己先截断，别让上游静默切掉后半段
+        text = clip_tool_result(_text_of(contents.get(call_id, "")))
         result = {
             "toolcall_id": call_id,
             "toolcall_name": str(item.get("name") or ""),
-            "toolcall_resp": tool_result_payload(
-                contents.get(call_id, ""), is_error=is_error
-            ),
+            "toolcall_resp": tool_result_payload(text, is_error=is_error),
             "toolcall_status": "failed" if is_error else "success",
             "is_truncated": False,
             "agent_run_id": str(item.get("agent_run_id") or ""),
@@ -1521,11 +1547,18 @@ def incremental_tail(
 @dataclass
 class HistoryPlan:
     # replay：整段重放、换新会话；incremental：历史原样顺延，只发增量；
-    # anchor：客户端把历史压缩或改写过了，改用服务端历史 + 最后一条新提问续接
+    # anchor：客户端把历史压缩或改写过了，改用服务端历史 + 最后一条新提问续接；
+    # followup：工具结果之后夹带了用户输入，用服务端历史 + 工具结果和追加输入续接
     mode: str = "replay"
     conversation_id: str = ""
     history_ids: list[str] = field(default_factory=list)
     tail: list[Mapping[str, Any]] = field(default_factory=list)
+
+
+# 实测历史 ID 超过 990 个（上游 history_message_limit=1000）时上游直接返回空
+# 响应；而只带最近一部分 ID 虽然能用，模型却完全记不得被丢掉的早期内容。
+# 所以接近上限时不续接，换新会话整段重放，让 ID 重新起算。
+HISTORY_ID_LIMIT = 950
 
 
 def anchor_tail(
@@ -1579,7 +1612,12 @@ def plan_history_turn(
 ) -> HistoryPlan:
     """决定这一轮怎么发；先于「服务端缺不缺历史」的查询，后者由调用方做。"""
 
-    if state is None or not state.history_ids or state.account_id != account_id:
+    if (
+        state is None
+        or not state.history_ids
+        or state.account_id != account_id
+        or len(state.history_ids) > HISTORY_ID_LIMIT
+    ):
         return HistoryPlan()
     tail = incremental_tail(state.covered, messages)
     if tail is not None:
@@ -1592,6 +1630,104 @@ def plan_history_turn(
             "anchor", state.conversation_id, list(state.history_ids), anchored
         )
     return HistoryPlan()
+
+
+def followup_tail(
+    session: NativeSession, messages: Iterable[Mapping[str, Any]]
+) -> Optional[list[Mapping[str, Any]]]:
+    """工具结果之后夹带用户输入时，用服务端历史续接要发的消息。
+
+    ``commit_toolcall_result`` 接不住追加的用户输入，以前只能整段重放；而
+    工具轮的调用和结果由服务端保存、从没当文本发过，重放等于把整段上下文
+    按冷价重新计费。同一个会话用 ``history_id_list`` 引用服务端历史，只把
+    「工具结果 + 追加输入」当文本发，实测 39 万 token 的上下文命中 99.95%。
+
+    发起调用的 assistant 消息留在服务端历史里，这里从它之后第一条起取。只
+    接受最规整的形态：这些调用的结果齐全，之后只有用户消息。夹了别的（结果
+    缺失、重复、别的工具、助手消息）就不续，交给调用方整段重放，免得静默
+    丢内容。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    pending_ids = {str(item.get("id") or "") for item in session.pending or []}
+    if not pending_ids:
+        return None
+    call_index = -1
+    for index, message in enumerate(items):
+        if str(message.get("role") or "").lower() != "assistant":
+            continue
+        calls = message.get("tool_calls")
+        if isinstance(calls, list) and any(
+            isinstance(call, Mapping)
+            and str(call.get("id") or "") in pending_ids
+            for call in calls
+        ):
+            call_index = index
+    if call_index < 0 or call_index + 1 >= len(items):
+        return None
+    first = call_index + 1
+    seen: set[str] = set()
+    for message in items[first:]:
+        role = str(message.get("role") or "").lower()
+        if role == "user":
+            continue
+        call_id = str(message.get("tool_call_id") or "")
+        if role != "tool" or call_id not in pending_ids or call_id in seen:
+            return None
+        seen.add(call_id)
+    if seen != pending_ids:
+        return None
+    return items[first:]
+
+
+def plan_followup_turn(
+    state: Optional[NativeHistory],
+    session: Optional[NativeSession],
+    messages: Iterable[Mapping[str, Any]],
+    account_id: str,
+) -> HistoryPlan:
+    """工具结果后夹带用户输入时的续接方案；接不了就返回重放。"""
+
+    if (
+        state is None
+        or not state.history_ids
+        or state.account_id != account_id
+        or session is None
+        or session.account_id != account_id
+        or state.conversation_id != session.conversation_id
+        or len(state.history_ids) > HISTORY_ID_LIMIT
+    ):
+        return HistoryPlan()
+    tail = followup_tail(session, messages)
+    if tail is None:
+        return HistoryPlan()
+    return HistoryPlan("followup", state.conversation_id, list(state.history_ids), tail)
+
+
+def history_plan_reason(
+    state: Optional[NativeHistory],
+    messages: Iterable[Mapping[str, Any]],
+    account_id: str,
+) -> str:
+    """诊断用：解释 ``plan_history_turn`` 为什么给不出续接方案。只供日志。"""
+
+    if state is None:
+        return "no_history_state"
+    if not state.history_ids:
+        return "no_history_ids"
+    if state.account_id != account_id:
+        return "account_changed"
+    if len(state.history_ids) > HISTORY_ID_LIMIT:
+        return "too_many_history_ids"
+    known = list(state.covered)
+    items = [message for message in messages if isinstance(message, Mapping)]
+    if len(items) <= len(known):
+        return f"not_extended({len(items)}<={len(known)})"
+    marks = [message_fingerprint(message) for message in items]
+    for index, (mark, old) in enumerate(zip(marks, known)):
+        if mark != old:
+            return f"prefix_mismatch@{index}/{len(known)}:{old.get('role')}"
+    return "tail_shape"
 
 
 @dataclass

@@ -301,7 +301,7 @@ def apply_credit_usage(db: Any, account_id: str, data: Any) -> tuple[Optional[fl
                         )
             with db.tx() as conn:
                 conn.execute(
-                    "UPDATE credit_balance SET balance = ?, updated_at = ? "
+                    "UPDATE credit_balance SET balance = ?, spent = 0, updated_at = ? "
                     "WHERE account_id = ?",
                     (balance, now, account_id),
                 )
@@ -319,7 +319,8 @@ def cached_credit(db: Any, account_id: str) -> dict[str, Any]:
     now = int(time.time())
     with db.read() as conn:
         balance_row = conn.execute(
-            "SELECT balance, updated_at FROM credit_balance WHERE account_id = ?",
+            "SELECT balance, COALESCE(spent, 0) AS spent, updated_at "
+            "FROM credit_balance WHERE account_id = ?",
             (account_id,),
         ).fetchone()
         daily_row = conn.execute(
@@ -336,8 +337,19 @@ def cached_credit(db: Any, account_id: str) -> dict[str, Any]:
     used = None
     if daily_row is not None:
         used = max(0.0, float(daily_row["latest"]) - float(daily_row["baseline"]))
+    # 有效余额 = 上次校准的余额 − 校准之后已经结算掉的积分。
+    # 四舍五入到两位，避免浮点尾差越滚越大。
+    balance = None
+    if balance_row is not None:
+        balance = round(
+            max(
+                0.0,
+                float(balance_row["balance"]) - float(balance_row["spent"]),
+            ),
+            2,
+        )
     return {
-        "balance": float(balance_row["balance"]) if balance_row else None,
+        "balance": balance,
         "used_today": used,
         "updated_at": int(balance_row["updated_at"]) if balance_row else 0,
         "expiring": [
@@ -615,10 +627,17 @@ class AccountMaintenance:
             started.append("safety")
         return started
 
-    def start_manual(self, job: str, *, force: bool = False) -> bool:
+    def start_manual(
+        self,
+        job: str,
+        *,
+        force: bool = False,
+        only: Optional[set[str]] = None,
+    ) -> bool:
         """在后台启动一轮手动任务；同一任务已在进行时返回 False。
 
         ``force`` 用于模型目录：连仍在有效期内的账号也重新拉取。
+        ``only`` 限定只处理这些账号（后台按账号池刷新时用）；None 表示全部。
         """
         if (
             job not in JOB_ACTIONS
@@ -627,13 +646,17 @@ class AccountMaintenance:
             return False
         self._manual.add(job)
         trigger = "force" if force else "manual"
-        asyncio.get_running_loop().create_task(self._manual_run(job, trigger))
+        asyncio.get_running_loop().create_task(
+            self._manual_run(job, trigger, only)
+        )
         return True
 
-    async def _manual_run(self, job: str, trigger: str) -> None:
+    async def _manual_run(
+        self, job: str, trigger: str, only: Optional[set[str]] = None
+    ) -> None:
         self._manual.discard(job)
         try:
-            await self.run(job, trigger)
+            await self.run(job, trigger, only=only)
         except Exception:
             logger.exception("manual %s failed", job)
 

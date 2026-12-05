@@ -127,6 +127,7 @@ def create_admin_console_router(
     checkin: Any,
     maintenance: Any,
     media: Any,
+    pools: Any,
     transport: Any = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/admin/api")
@@ -201,9 +202,32 @@ def create_admin_console_router(
         }
         return raw
 
-    def all_credits(refresh: bool = False) -> dict[str, Any]:
+    def pool_scope(pool_id: str) -> Optional[set[str]]:
+        """手动刷新的账号范围：None 表示全部启用账号。
+
+        ``pool_id`` 是账号页左上角选中的池：``none`` 表示未分组的账号，其余是
+        池 id（不存在时 404，避免悄悄刷成全部账号）。
+        """
+        pool_id = str(pool_id or "").strip()
+        if not pool_id:
+            return None
+        if pool_id == "none":
+            return {
+                record.id for record in accounts.list() if not record.pool_id
+            }
+        if pools.get(pool_id) is None:
+            raise HTTPException(status_code=404, detail="账号池不存在")
+        return accounts.pool_account_ids(pool_id)
+
+    def all_credits(
+        refresh: bool = False, pool_id: str = ""
+    ) -> dict[str, Any]:
         """积分列表只读本地记录，不请求上游；带 refresh 时在后台错峰刷新一次。"""
-        started = maintenance.start_manual("credits") if refresh else False
+        started = (
+            maintenance.start_manual("credits", only=pool_scope(pool_id))
+            if refresh
+            else False
+        )
         records = [row for row in accounts.list() if row.status == STATUS_ACTIVE]
         items = []
         for record in records:
@@ -751,13 +775,17 @@ def create_admin_console_router(
     # 这两个接口要启动后台任务，必须跑在事件循环里，所以是 async
     @router.get("/credits")
     async def credits(
-        refresh: int = 0, _: str = Depends(current_admin)
+        refresh: int = 0,
+        pool_id: str = "",
+        _: str = Depends(current_admin),
     ) -> dict[str, Any]:
-        return all_credits(bool(refresh))
+        return all_credits(bool(refresh), pool_id)
 
     @router.post("/credits")
-    async def refresh_credits(_: str = Depends(current_admin)) -> dict[str, Any]:
-        return all_credits(True)
+    async def refresh_credits(
+        pool_id: str = "", _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        return all_credits(True, pool_id)
 
     @router.get("/credits/history")
     def credit_history(
@@ -922,16 +950,25 @@ def create_admin_console_router(
                 "code": 0,
                 "message": "account not found",
             }
-        return await checkin.run(account)
+        result = await checkin.run(account)
+        # 单个账号签到成功后也立刻补一次积分校准
+        if result.get("claimed") or result.get("already"):
+            try:
+                maintenance.start_manual("credits", only={account.id})
+            except Exception:
+                pass
+        return result
 
     @router.get("/checkin/auto")
     def checkin_auto(_: str = Depends(current_admin)) -> dict[str, Any]:
         return checkin_service.AutoCheckin(checkin).status()
 
     @router.post("/accounts/refresh-all")
-    async def refresh_all(_: str = Depends(current_admin)) -> dict[str, Any]:
+    async def refresh_all(
+        pool_id: str = "", _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
         # 在后台逐个刷新令牌、资料和积分，账号之间按设置的间隔错峰
-        started = maintenance.start_manual("sync")
+        started = maintenance.start_manual("sync", only=pool_scope(pool_id))
         return {
             "ok": True,
             "success": True,

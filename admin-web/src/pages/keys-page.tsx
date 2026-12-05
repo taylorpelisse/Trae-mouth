@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ClipboardCopy,
   KeyRound,
+  Layers,
   Pencil,
   Plus,
   Power,
@@ -11,7 +12,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiGet, apiPatch, apiPost } from "../lib/api";
-import type { ApiKey } from "../lib/types";
+import type { AccountPool, ApiKey } from "../lib/types";
 import {
   copyText,
   formatDateTimeInput,
@@ -36,6 +37,13 @@ import { EmptyState, PageHeader } from "../components/ui/feedback";
 import { DateTimePicker } from "../components/ui/date-time-picker";
 import { IconAction } from "../components/ui/icon-action";
 import { Input } from "../components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
 import { TableSkeleton } from "../components/ui/skeleton";
 import {
   Table,
@@ -47,7 +55,46 @@ import {
 } from "../components/ui/table";
 
 type KeyList = { ok: boolean; keys: ApiKey[] };
+type PoolList = { ok: boolean; pools: AccountPool[] };
 type CreatedKey = { ok: boolean; key: ApiKey; token: string };
+
+// 「全部账号」不是一个池，只是不限定；Radix Select 不接受空字符串作选项值
+const POOL_ANY = "any";
+
+function PoolSelect({
+  id,
+  value,
+  pools,
+  onChange,
+  disabled,
+}: {
+  id?: string;
+  // 空字符串表示全部账号
+  value: string;
+  pools: AccountPool[];
+  onChange: (poolId: string) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <Select
+      value={value || POOL_ANY}
+      onValueChange={(next) => onChange(next === POOL_ANY ? "" : next)}
+      disabled={disabled}
+    >
+      <SelectTrigger id={id} aria-label="服务账号池">
+        <SelectValue placeholder="全部账号" />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={POOL_ANY}>全部账号</SelectItem>
+        {pools.map((pool) => (
+          <SelectItem key={pool.id} value={pool.id}>
+            {pool.name}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
 
 function keyState(key: ApiKey) {
   // 与账号页「已停用」保持同一套配色：浅黄底 + 琥珀字
@@ -71,6 +118,7 @@ export function KeysPage() {
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   const [editingNote, setEditingNote] = useState<ApiKey | null>(null);
   const [editingExpiry, setEditingExpiry] = useState<ApiKey | null>(null);
+  const [editingPool, setEditingPool] = useState<ApiKey | null>(null);
   const [deleting, setDeleting] = useState<ApiKey | null>(null);
 
   const keysQuery = useQuery({
@@ -78,7 +126,14 @@ export function KeysPage() {
     queryFn: () => apiGet<KeyList>("/keys"),
     refetchInterval: 30_000,
   });
+  const poolsQuery = useQuery({
+    queryKey: ["admin", "pools"],
+    queryFn: () => apiGet<PoolList>("/pools"),
+    refetchInterval: 60_000,
+  });
   const keys = keysQuery.data?.keys ?? [];
+  const pools = poolsQuery.data?.pools ?? [];
+  const poolNames = new Map(pools.map((pool) => [pool.id, pool.name]));
 
   const toggle = useMutation({
     mutationFn: (key: ApiKey) =>
@@ -153,6 +208,11 @@ export function KeysPage() {
                   <TableRow key={key.id}>
                     <TableCell className="text-center font-medium text-ink">
                       {key.name || "未命名"}
+                      {key.pool_id ? (
+                        <span className="mt-0.5 block text-xs font-normal text-muted">
+                          账号池：{poolNames.get(key.pool_id) ?? key.pool_id}
+                        </span>
+                      ) : null}
                     </TableCell>
                     <TableCell className="max-w-[120px] truncate text-center text-muted">
                       {key.note || "—"}
@@ -163,7 +223,7 @@ export function KeysPage() {
                         className="inline-flex items-center gap-1 font-mono text-xs text-muted hover:text-ink"
                         onClick={() =>
                           copyText(key.prefix).then(() =>
-                            toast.success("已复制前缀（完整密钥仅在创建时显示）"),
+                            toast.success("已复制密钥前缀"),
                           )
                         }
                       >
@@ -190,6 +250,9 @@ export function KeysPage() {
                       <div className="flex items-center justify-center gap-1">
                         <IconAction label="编辑备注" onClick={() => setEditingNote(key)}>
                           <Pencil className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction label="服务账号池" onClick={() => setEditingPool(key)}>
+                          <Layers className="h-4 w-4" />
                         </IconAction>
                         <IconAction label="设置有效期" onClick={() => setEditingExpiry(key)}>
                           <KeyRound className="h-4 w-4" />
@@ -221,10 +284,23 @@ export function KeysPage() {
       <CreateKeyDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
+        pools={pools}
         onCreated={(token) => {
           setCreateOpen(false);
           setCreatedToken(token);
           queryClient.invalidateQueries({ queryKey: ["admin", "keys"] });
+          queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
+        }}
+      />
+
+      <KeyPoolDialog
+        keyRecord={editingPool}
+        pools={pools}
+        onClose={() => setEditingPool(null)}
+        onSaved={() => {
+          setEditingPool(null);
+          queryClient.invalidateQueries({ queryKey: ["admin", "keys"] });
+          queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
         }}
       />
 
@@ -299,15 +375,18 @@ export function KeysPage() {
 function CreateKeyDialog({
   open,
   onOpenChange,
+  pools,
   onCreated,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  pools: AccountPool[];
   onCreated: (token: string) => void;
 }) {
   const [name, setName] = useState("");
   const [scopes, setScopes] = useState("chat,models");
   const [allowedIps, setAllowedIps] = useState("");
+  const [poolId, setPoolId] = useState("");
   const [quotaRequests, setQuotaRequests] = useState("0");
   const [quotaTokens, setQuotaTokens] = useState("0");
   const [pending, setPending] = useState(false);
@@ -324,12 +403,14 @@ function CreateKeyDialog({
         name: name.trim(),
         scopes: scopes.trim() || "chat,models",
         allowed_ips: allowedIps.trim(),
+        pool_id: poolId,
         quota_requests: Math.max(0, Number(quotaRequests) || 0),
         quota_tokens: Math.max(0, Number(quotaTokens) || 0),
       });
       toast.success("密钥已创建");
       setName("");
       setAllowedIps("");
+      setPoolId("");
       setQuotaRequests("0");
       setQuotaTokens("0");
       onCreated(data.token);
@@ -355,6 +436,13 @@ function CreateKeyDialog({
               onChange={(event) => setName(event.target.value)}
               placeholder="如：本地开发"
             />
+          </FormField>
+          <FormField
+            label="服务账号池"
+            htmlFor="key-pool"
+            hint="选定后这个密钥只用该池的账号，池里账号全部不可用时直接报错，不借用其他池"
+          >
+            <PoolSelect id="key-pool" value={poolId} pools={pools} onChange={setPoolId} />
           </FormField>
 
           <details className="rounded-tile border border-border bg-canvas px-3 py-2 text-13">
@@ -527,6 +615,69 @@ function ExpiryDialog({
             </Button>
           </div>
         </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function KeyPoolDialog({
+  keyRecord,
+  pools,
+  onClose,
+  onSaved,
+}: {
+  keyRecord: ApiKey | null;
+  pools: AccountPool[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  // 空字符串表示全部账号
+  const [poolId, setPoolId] = useState("");
+  const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    setPoolId(keyRecord?.pool_id ?? "");
+  }, [keyRecord]);
+
+  async function save() {
+    if (!keyRecord) return;
+    setPending(true);
+    try {
+      await apiPatch(`/keys/${keyRecord.id}`, { pool_id: poolId });
+      toast.success(
+        poolId
+          ? `已改为由「${pools.find((pool) => pool.id === poolId)?.name ?? ""}」服务`
+          : "已改为使用全部账号",
+      );
+      onSaved();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(keyRecord)} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>服务账号池</DialogTitle>
+          <DialogDescription>
+            「{keyRecord?.name || "未命名"}」只用所选池里的账号；池里账号全部不可用时直接报错，不借用其他池。
+          </DialogDescription>
+        </DialogHeader>
+        <PoolSelect value={poolId} pools={pools} onChange={setPoolId} />
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            disabled={pending || poolId === (keyRecord?.pool_id ?? "")}
+            onClick={save}
+          >
+            {pending ? "保存中…" : "保存"}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

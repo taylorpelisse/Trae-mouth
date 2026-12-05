@@ -69,6 +69,9 @@ class CheckinService:
         self.db = db
         self.accounts = accounts
         self.transport = transport
+        # 一整轮签到结束后调用，参数是这轮签到成功的账号；由应用层接到
+        # 积分校准上，签到奖励和当日消耗立刻反映到余额。
+        self.after_pass: Optional[Any] = None
 
     def generation(self, account_id: str) -> int:
         """这个账号当前的签到设备号用到第几代。"""
@@ -407,6 +410,13 @@ class AutoCheckin:
             "check-in pass finished: trigger=%s signed=%s rate_limited=%s failed=%s pending=%s",
             trigger, summary["signed"], summary["rate_limited"], summary["failed"], summary["pending"],
         )
+        signed = [item["account_id"] for item in items if item["status"] == "signed"]
+        hook = getattr(self.service, "after_pass", None)
+        if hook:
+            try:
+                hook(signed)
+            except Exception:
+                logger.debug("check-in post action failed", exc_info=True)
         return summary
 
     def status(self) -> dict[str, Any]:

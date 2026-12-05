@@ -146,6 +146,16 @@ CREATE TABLE IF NOT EXISTS import_codes (
     used_at INTEGER
 );
 
+-- 账号池：一组账号的命名分组。密钥选定池后只在该池的账号里选号。
+CREATE TABLE IF NOT EXISTS account_pools (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS conversation_accounts (
     conversation_key TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -389,6 +399,8 @@ ACCOUNT_COLUMNS = {
     "sort_order": "INTEGER NOT NULL DEFAULT 0",
     # 账号级「模型请求」开关：关掉只停止对外供模型，签到与令牌刷新照常
     "model_requests_enabled": "INTEGER NOT NULL DEFAULT 1",
+    # 所属账号池；空表示未分组
+    "pool_id": "TEXT NOT NULL DEFAULT ''",
 }
 
 API_KEY_COLUMNS = {
@@ -397,6 +409,19 @@ API_KEY_COLUMNS = {
     # 填了之后该 Key 只在这些账号里挑号，绑定的账号全不可用时直接 503，
     # 不回落其他账号，否则绑定等于没绑。
     "allowed_accounts": "TEXT NOT NULL DEFAULT ''",
+    # 服务账号池：非空时该 Key 只用这个池里的账号，优先于 allowed_accounts
+    "pool_id": "TEXT NOT NULL DEFAULT ''",
+}
+
+IMPORT_CODE_COLUMNS = {
+    # 用这个导入码进来的账号放进哪个池；空表示未分组
+    "pool_id": "TEXT NOT NULL DEFAULT ''",
+}
+
+CREDIT_COLUMNS = {
+    # 自上次校准（积分刷新）以来已经结算掉的积分。有效余额 = balance - spent，
+    # 这样两次刷新之间也能及时把耗尽的账号挡在选号之外。
+    "spent": "REAL NOT NULL DEFAULT 0",
 }
 
 MEDIA_COLUMNS = {
@@ -485,6 +510,8 @@ class Database:
                 ("api_keys", API_KEY_COLUMNS),
                 ("usage_events", USAGE_COLUMNS),
                 ("media_jobs", MEDIA_COLUMNS),
+                ("import_codes", IMPORT_CODE_COLUMNS),
+                ("credit_balance", CREDIT_COLUMNS),
                 ("response_history", {"api_key_id": "TEXT NOT NULL DEFAULT ''"}),
             ):
                 present = {
@@ -502,6 +529,9 @@ class Database:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_media_idempotency "
                 "ON media_jobs(api_key_id, idempotency_key)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_accounts_pool ON accounts(pool_id)"
             )
             # 旧日志没有扣费类型：已经回查到账单的标 bill，其余标 unknown。
             # 新写入的聊天事件默认 unknown，attach_billing 成功后再改成 bill。

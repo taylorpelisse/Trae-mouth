@@ -41,6 +41,7 @@ import {
 import { Button } from "../components/ui/button";
 import { SectionCard } from "../components/ui/card";
 import { EmptyState, PageHeader, StatCard } from "../components/ui/feedback";
+import { Hint } from "../components/ui/hint";
 import { Skeleton } from "../components/ui/skeleton";
 import { SegmentedControl } from "../components/ui/segmented";
 
@@ -72,32 +73,42 @@ const CHART_TOOLTIP_LABEL_STYLE: CSSProperties = {
 const CHART_TOOLTIP_ITEM_STYLE: CSSProperties = { padding: 0 };
 
 /**
- * 图表只在首次有数据时播放一次入场动画。
+ * 每次切换区间都重播一次入场动画。
  *
- * Recharts 在 data 变化时会把动画重新定向；仪表盘会定时轮询，若一直开着
- * 动画，轮询结果会把画到一半的动画打断，看起来像是瞬间画完。这里在入场
- * 动画期间冻结首屏数据，动画结束后再恢复实时数据并关闭动画。
+ * Recharts 在 data 变化时会重新定向动画；仪表盘会定时轮询，若动画期间吃到
+ * 轮询结果，曲线会中途跳变。这里按区间（trigger）重播：触发瞬间进入播放态，
+ * 图表随之重挂载，动画期间冻结该区间的数据，结束后再恢复实时数据。
+ * 同一区间内的轮询更新不重播，也不改动正在播放的画面。
  */
 function useEntranceChart<T>(
   data: T,
   ready: boolean,
+  trigger: string,
   duration = 1200,
 ): { data: T; active: boolean } {
-  const [snapshot, setSnapshot] = useState<T | null>(null);
-  const [active, setActive] = useState(true);
+  const [anim, setAnim] = useState<{ trigger: string | null; snapshot: T | null; playing: boolean }>({
+    trigger: null,
+    snapshot: null,
+    playing: false,
+  });
+
+  // trigger 变化后立即进入播放态，且整个动画窗口保持 playing，直到计时结束才释放。
+  const active = ready && (anim.playing || anim.trigger !== trigger);
+  const shown = anim.trigger === trigger ? (anim.snapshot ?? data) : data;
+
   useEffect(() => {
-    if (!ready) return;
-    setSnapshot(data);
-    setActive(true);
+    if (!active) return undefined;
+    setAnim({ trigger, snapshot: data, playing: true });
     const timer = window.setTimeout(() => {
-      setSnapshot(null);
-      setActive(false);
+      // 播放结束：释放快照，回落到实时数据。
+      setAnim({ trigger, snapshot: null, playing: false });
     }, duration + 500);
     return () => window.clearTimeout(timer);
-    // 只在首屏数据到达时冻结一次；轮询更新不参与入场动画。
+    // 冻结本区间数据；轮询更新不参与入场动画。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, duration]);
-  return { data: snapshot ?? data, active };
+  }, [active, trigger, duration]);
+
+  return { data: shown, active };
 }
 
 /**
@@ -196,11 +207,11 @@ function FlowDiagram() {
       <style>{`
         @keyframes tm-beam {
           0% { left: 0%; opacity: 0; }
-          10% { opacity: 1; }
-          45% { left: 50%; opacity: 1; }
-          55% { left: 50%; opacity: .35; }
-          90% { left: 100%; opacity: 1; }
-          100% { left: 100%; opacity: 0; }
+          4% { opacity: 1; }
+          46% { left: 100%; opacity: 1; }
+          54% { left: 100%; opacity: .55; }
+          96% { left: 0%; opacity: 1; }
+          100% { left: 0%; opacity: 0; }
         }
       `}</style>
       <div className="relative z-10 grid w-full grid-cols-3 items-center gap-2 px-4 text-center">
@@ -232,7 +243,7 @@ function FlowDiagram() {
       >
         <span
           className="absolute -top-1 h-2 w-2 -translate-x-1/2 rounded-full bg-accent shadow-[0_0_10px_3px_rgba(21,128,61,0.35)] motion-reduce:hidden"
-          style={{ animation: "tm-beam 5s cubic-bezier(0.65,0,0.35,1) infinite" }}
+          style={{ animation: "tm-beam 10s cubic-bezier(0.65,0,0.35,1) infinite" }}
         />
       </div>
     </div>
@@ -329,9 +340,9 @@ export function DashboardPage() {
   const usageCacheRate = usageTotals?.billed_prompt
     ? Math.round((usageTotals.billed_cached / usageTotals.billed_prompt) * 1000) / 10
     : 0;
-  const animateTrend = useEntranceChart(trend, trend.length > 0);
-  const animateCredit = useEntranceChart(creditSeries, creditSeries.length > 0);
-  const animateUsage = useEntranceChart(usageSeries, usageSeries.length > 0);
+  const animateTrend = useEntranceChart(trend, trend.length > 0, usageFade.shown);
+  const animateCredit = useEntranceChart(creditSeries, creditSeries.length > 0, creditFade.shown);
+  const animateUsage = useEntranceChart(usageSeries, usageSeries.length > 0, usageTrendFade.shown);
 
   const healthRows = useMemo(
     () => [
@@ -442,7 +453,7 @@ export function DashboardPage() {
             <>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={animateTrend.data} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+                  <AreaChart key={usageFade.shown} data={animateTrend.data} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
                     <defs>
                       <linearGradient id="tm-success" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stopColor="#15803D" stopOpacity={0.28} />
@@ -534,36 +545,40 @@ export function DashboardPage() {
           <FlowDiagram />
           <dl className="mt-4 flex flex-1 flex-col divide-y divide-border/70 text-13">
             {healthRows.map(([label, value]) => (
-              <div
+              <Hint
                 key={label}
-                className={`flex flex-1 justify-between gap-4 py-2.5 ${
-                  label === "服务版本"
-                    ? "items-end pb-1"
-                    : "items-center"
-                }`}
-                title={
+                label={
                   label === "粘性会话"
                     ? "近期绑定到固定账号的会话数（默认 7 天）"
-                    : undefined
+                    : ""
                 }
               >
-                <dt className="text-muted">{label}</dt>
-                <dd className={label === "运行模式" ? "font-medium text-accent" : "text-ink"}>
-                  <span className="inline-flex items-center gap-1.5">
-                    {value}
-                    {label === "服务版本" && update.data?.available ? (
-                      <Link
-                        to="/settings?focus=update#system"
-                        aria-label={`发现新版本 ${update.data.latest}`}
-                        title={`发现新版本 ${update.data.latest}，点击前往更新`}
-                        className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent/10 text-accent transition-colors hover:bg-accent hover:text-white"
-                      >
-                        <ArrowUp className="h-3.5 w-3.5" />
-                      </Link>
-                    ) : null}
-                  </span>
-                </dd>
-              </div>
+                <div
+                  className={`flex flex-1 justify-between gap-4 py-2.5 ${
+                    label === "服务版本"
+                      ? "items-end pb-1"
+                      : "items-center"
+                  }`}
+                >
+                  <dt className="text-muted">{label}</dt>
+                  <dd className={label === "运行模式" ? "font-medium text-accent" : "text-ink"}>
+                    <span className="inline-flex items-center gap-1.5">
+                      {value}
+                      {label === "服务版本" && update.data?.available ? (
+                        <Hint label={`发现新版本 ${update.data.latest}，点击前往更新`}>
+                          <Link
+                            to="/settings?focus=update#system"
+                            aria-label={`发现新版本 ${update.data.latest}`}
+                            className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent/10 text-accent transition-colors hover:bg-accent hover:text-white"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" />
+                          </Link>
+                        </Hint>
+                      ) : null}
+                    </span>
+                  </dd>
+                </div>
+              </Hint>
             ))}
           </dl>
         </SectionCard>
@@ -605,7 +620,7 @@ export function DashboardPage() {
             </div>
             <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={animateUsage.data} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
+                <LineChart key={usageTrendFade.shown} data={animateUsage.data} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E3EBE6" vertical={false} />
                   <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#74807A" }} tickLine={false} axisLine={false} />
                   <YAxis
@@ -667,12 +682,14 @@ export function DashboardPage() {
                   {formatTokenCount(usageTotals?.completion_tokens ?? 0)}
                 </span>
               </span>
-              <span title="只统计账单已回查的请求">
-                缓存命中{" "}
-                <span className="font-medium tabular-nums text-ink">
-                  {usageCacheRate.toFixed(1)}%
+              <Hint label="只统计账单已回查的请求">
+                <span>
+                  缓存命中{" "}
+                  <span className="font-medium tabular-nums text-ink">
+                    {usageCacheRate.toFixed(1)}%
+                  </span>
                 </span>
-              </span>
+              </Hint>
               <span>
                 已结算{" "}
                 <span className="font-medium tabular-nums text-ink">
@@ -722,7 +739,7 @@ export function DashboardPage() {
             </div>
             <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={animateCredit.data} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+                <LineChart key={creditFade.shown} data={animateCredit.data} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E3EBE6" vertical={false} />
                   <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#74807A" }} tickLine={false} axisLine={false} />
                   <YAxis tick={{ fontSize: 11, fill: "#74807A" }} tickLine={false} axisLine={false} />

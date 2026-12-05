@@ -86,6 +86,36 @@ def test_poll_settles_without_next_request() -> None:
     assert seen == [("r1", 80, 0.1)]
 
 
+def test_poll_uses_longer_timeout_for_slow_settlement() -> None:
+    """大上下文的账单要几秒才出来，后台轮询不能被首字那种短超时掐掉。"""
+
+    seen: list[tuple[str, int, float]] = []
+
+    async def slow_fetch(token: str, session_id: str):
+        await asyncio.sleep(0.6)
+        return {"input_tokens": 100, "cached_tokens": 80, "credits": 0.1}
+
+    tracker = NativeBillingTracker(
+        slow_fetch,
+        lambda request_id, cached, credits: seen.append(
+            (request_id, cached, credits)
+        ),
+        poll_interval=0.01,
+        settle_grace=0.01,
+        fetch_timeout=0.1,
+        poll_fetch_timeout=2.0,
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100)
+        await asyncio.sleep(1.2)
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 80, 0.1)]
+
+
 _calls = 0
 
 

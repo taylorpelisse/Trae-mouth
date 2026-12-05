@@ -224,6 +224,53 @@ def test_balance_increase_is_recorded_once(config, env) -> None:
     assert [(row["reason"], row["amount"]) for row in rows] == [("recharge", 100)]
 
 
+def test_settled_spend_lowers_effective_balance_until_refresh(config, env) -> None:
+    account_id = env.add("user-1")
+    accounts = env.app.state.accounts
+    with env.client:
+        setup_admin(env.client)
+        run(env.app.state.maintenance.run("credits", "manual"))
+        assert accounts.account_credit_balance(account_id) == 250
+
+        # 已结算的消耗立刻扣掉有效余额，不必等下一次刷新
+        accounts.add_credit_spent(account_id, 100)
+        assert accounts.account_credit_balance(account_id) == 150
+        cached = maintenance_module.cached_credit(env.app.state.db, account_id)
+        assert cached["balance"] == 150
+
+        # 再次校准：有效余额回到上游真实值，累计消耗清零
+        run(env.app.state.maintenance.run("credits", "manual"))
+        assert accounts.account_credit_balance(account_id) == 250
+        with env.app.state.db.read() as conn:
+            spent = conn.execute(
+                "SELECT spent FROM credit_balance WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()[0]
+        assert spent == 0
+
+
+def test_billing_settlement_deducts_effective_balance_once(config, env) -> None:
+    account_id = env.add("user-1")
+    accounts = env.app.state.accounts
+    api_keys = env.app.state.api_keys
+    with env.client:
+        setup_admin(env.client)
+        run(env.app.state.maintenance.run("credits", "manual"))
+        with env.app.state.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO usage_events(request_id, api_key_id, account_id, model, "
+                "status, prompt_tokens, created_at) VALUES(?,?,?,?,?,?,?)",
+                ("req-credit-1", "", account_id, "test-model", 200, 100, int(time.time())),
+            )
+        api_keys.attach_billing("req-credit-1", cached_tokens=10, credits=40)
+        assert accounts.account_credit_balance(account_id) == 210
+        # 重复回查只补差额，不会重复扣
+        api_keys.attach_billing("req-credit-1", cached_tokens=10, credits=40)
+        assert accounts.account_credit_balance(account_id) == 210
+        api_keys.attach_billing("req-credit-1", cached_tokens=10, credits=55)
+        assert accounts.account_credit_balance(account_id) == 195
+
+
 def test_expiring_credit_packs_are_sorted_within_window(config, env) -> None:
     account_id = env.add("user-1")
     db = env.app.state.db
@@ -488,6 +535,60 @@ def test_manual_refresh_runs_in_background_with_stagger(config, env) -> None:
         assert len(env.upstream.paths(EXCHANGE)) == 3
         assert len(env.upstream.paths(USER_INFO)) == 3
         assert len(env.upstream.paths(ENT_USAGE)) == 6
+
+
+def test_manual_refresh_follows_selected_pool(config, env) -> None:
+    accounts = env.app.state.accounts
+    pools = env.app.state.pools
+    first = env.add("user-0", token_seconds=3600)
+    second = env.add("user-1", token_seconds=3600)
+    third = env.add("user-2", token_seconds=3600)
+    pool = pools.create(name="池 A")
+    accounts.set_pool(second, pool.id)
+    accounts.set_pool(third, pool.id)
+
+    def wait(job: str) -> dict:
+        for _ in range(100):
+            status = env.client.get("/admin/api/maintenance").json()
+            if not status["jobs"][job]["running"]:
+                return status["jobs"][job]["last"]
+            time.sleep(0.05)
+        raise AssertionError(f"{job} still running")
+
+    with env.client:
+        headers = setup_admin(env.client)
+        # 刷新积分：只跑所选池里的账号
+        credits = env.client.get(
+            f"/admin/api/credits?refresh=1&pool_id={pool.id}"
+        ).json()
+        assert credits["started"] is True
+        last = wait("credits")
+        assert (last["ok"], last["total"]) == (2, 2)
+        assert {item["account_id"] for item in last["items"]} == {second, third}
+        assert len(env.upstream.paths(ENT_USAGE)) == 2
+
+        # 选「未分组」：只跑未分组的账号
+        env.client.get("/admin/api/credits?refresh=1&pool_id=none")
+        last = wait("credits")
+        assert {item["account_id"] for item in last["items"]} == {first}
+        assert len(env.upstream.paths(ENT_USAGE)) == 3
+
+        # 池不存在：直接拒绝，不悄悄刷成全部账号
+        missing = env.client.get("/admin/api/credits?refresh=1&pool_id=pool_x")
+        assert missing.status_code == 404
+        assert len(env.upstream.paths(ENT_USAGE)) == 3
+
+        # 刷新令牌同样只跑所选池：令牌、资料、积分各一次
+        refreshed = env.client.post(
+            f"/admin/api/accounts/refresh-all?pool_id={pool.id}", headers=headers
+        ).json()
+        assert refreshed["started"] is True
+        last = wait("sync")
+        assert (last["ok"], last["total"]) == (2, 2)
+        assert {item["account_id"] for item in last["items"]} == {second, third}
+        assert len(env.upstream.paths(EXCHANGE)) == 2
+        assert len(env.upstream.paths(USER_INFO)) == 2
+        assert len(env.upstream.paths(ENT_USAGE)) == 5
 
 
 def test_stagger_order_is_shuffled_and_gap_includes_jitter(config, env) -> None:

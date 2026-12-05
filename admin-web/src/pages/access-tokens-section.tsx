@@ -78,7 +78,7 @@ export function AccessTokensSection() {
   const deleteMutation = useMutation({
     mutationFn: (id: number) => apiDelete(`/access-tokens/${id}`),
     onSuccess: () => {
-      toast.success("已删除");
+      toast.success("访问令牌已删除");
       queryClient.invalidateQueries({ queryKey: ["admin", "access-tokens"] });
     },
     onError: (error: Error) => toast.error(error.message),

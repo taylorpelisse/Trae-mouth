@@ -6,8 +6,10 @@ import {
   CircleAlert,
   Download,
   FolderInput,
+  FolderOutput,
   GripVertical,
   Keyboard,
+  Layers,
   LoaderCircle,
   Pencil,
   Plus,
@@ -20,10 +22,17 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiGet, apiPatch, apiPost, queryString } from "../lib/api";
-import type { Account, CheckinAutoStatus, CreditSummary } from "../lib/types";
+import type {
+  Account,
+  AccountPool,
+  ApiKey,
+  CheckinAutoStatus,
+  CreditSummary,
+} from "../lib/types";
 import {
   daysUntil,
   formatNumber,
+  formatRemaining,
   formatTime,
 } from "../lib/format";
 import { cn } from "../lib/cn";
@@ -41,6 +50,7 @@ import {
   SheetContent,
 } from "../components/ui/dialog";
 import { EmptyState, PageHeader } from "../components/ui/feedback";
+import { Hint } from "../components/ui/hint";
 import { IconAction } from "../components/ui/icon-action";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -69,6 +79,16 @@ import {
 } from "../components/ui/table";
 
 type AccountList = { ok: boolean; accounts: Account[] };
+type PoolList = { ok: boolean; pools: AccountPool[] };
+type KeyList = { ok: boolean; keys: ApiKey[] };
+// 积分接口按账号给出的那一行
+type CreditRow = {
+  account_id: string;
+  balance: number | null;
+  used_today?: number;
+  /** 14 天内会过期的权益包 */
+  expiring?: { name: string; remaining: number; expire_at: number }[];
+};
 type ImportCode = {
   ok: boolean;
   code: string;
@@ -111,6 +131,11 @@ const STATUS_OPTIONS = [
   { value: "attention", label: "注意" },
 ];
 
+// 账号池下拉的三个固定选项；其余选项是各个池，值就是池 id
+const POOL_ALL = "all";
+const POOL_NONE = "none";
+const POOL_NEW = "new";
+
 function accountHealth(account: Account) {
   if (account.status === "disabled") {
     return { key: "attention", label: "已停用", detail: "已停用", tone: "pending" as const };
@@ -145,10 +170,11 @@ function AccountValidity({ account }: { account: Account }) {
   }
   const expired = days <= 0;
   const warning = !expired && days <= 7;
+  const remaining = formatRemaining(account.token_expires_at);
   return (
-    <div className="mx-auto w-28 text-center">
-      <p className={expired ? "text-danger" : warning ? "text-warning" : "text-ink"}>
-        {expired ? "已过期" : `剩余 ${days} 天`}
+    <div className="mx-auto w-28 whitespace-nowrap text-center">
+      <p className={`text-xs ${expired ? "text-danger" : warning ? "text-warning" : "text-ink"}`}>
+        {expired ? "已过期" : remaining}
       </p>
       <Progress
         value={Math.min(100, Math.max(0, (days / 14) * 100))}
@@ -173,6 +199,10 @@ export function AccountsPage() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [poolFilter, setPoolFilter] = useState(POOL_ALL);
+  const [newPoolOpen, setNewPoolOpen] = useState(false);
+  const [poolDataOpen, setPoolDataOpen] = useState(false);
+  const [moving, setMoving] = useState<Account | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [detail, setDetail] = useState<Account | null>(null);
   const [editing, setEditing] = useState<Account | null>(null);
@@ -212,6 +242,11 @@ export function AccountsPage() {
       ),
     refetchInterval: 60_000,
   });
+  const poolsQuery = useQuery({
+    queryKey: ["admin", "pools"],
+    queryFn: () => apiGet<PoolList>("/pools"),
+    refetchInterval: 60_000,
+  });
   const detailQuery = useQuery({
     queryKey: ["admin", "account-detail", detail?.id],
     queryFn: () =>
@@ -225,6 +260,11 @@ export function AccountsPage() {
   });
 
   const accounts = accountsQuery.data?.accounts ?? [];
+  const pools = poolsQuery.data?.pools ?? [];
+  const poolNames = new Map(pools.map((pool) => [pool.id, pool.name]));
+  // 选了具体的池：列表只看这个池，新添加的账号也进这个池
+  const selectedPoolId =
+    poolFilter === POOL_ALL || poolFilter === POOL_NONE ? "" : poolFilter;
   const credits = new Map(
     (creditsQuery.data?.accounts ?? []).map((item) => [item.account_id, item.balance]),
   );
@@ -266,12 +306,18 @@ export function AccountsPage() {
       if (statusFilter !== "all" && accountHealth(account).key !== statusFilter) {
         return false;
       }
+      if (poolFilter === POOL_NONE) {
+        if (account.pool_id) return false;
+      } else if (selectedPoolId && account.pool_id !== selectedPoolId) {
+        return false;
+      }
       return true;
     });
-  }, [accounts, search, statusFilter]);
+  }, [accounts, search, statusFilter, poolFilter, selectedPoolId]);
 
-  // 搜索或状态筛选生效时列表不是完整顺序，不开放拖动
-  const sortable = !search.trim() && statusFilter === "all";
+  // 搜索或筛选生效时列表不是完整顺序，不开放拖动
+  const sortable =
+    !search.trim() && statusFilter === "all" && poolFilter === POOL_ALL;
 
   const reorderAccounts = useMutation({
     mutationFn: (ids: string[]) => apiPost("/accounts/order", { ids }),
@@ -445,18 +491,40 @@ export function AccountsPage() {
   }
 
   // 两个批量刷新都在后台按错峰间隔进行，这里只提示已开始，列表会定时自动刷新
+  // 两个批量刷新跟随左上角选中的池：全部账号、未分组或某个池
+  const refreshScope = poolFilter === POOL_NONE ? "none" : selectedPoolId;
+  const refreshTarget =
+    poolFilter === POOL_NONE
+      ? "未分组账号"
+      : poolNames.get(selectedPoolId)
+        ? `「${poolNames.get(selectedPoolId)}」`
+        : "";
   const refreshCredits = useMutation({
-    mutationFn: () => apiPost("/credits?refresh=1"),
+    mutationFn: () =>
+      apiPost(
+        refreshScope
+          ? `/credits?refresh=1&pool_id=${encodeURIComponent(refreshScope)}`
+          : "/credits?refresh=1",
+      ),
     onSuccess: () => {
-      toast.success("已开始刷新积分，按错峰间隔在后台进行，稍后自动更新");
+      toast.success(
+        `已开始刷新${refreshTarget ? `${refreshTarget}的` : ""}积分，按错峰间隔在后台进行，稍后自动更新`,
+      );
       queryClient.invalidateQueries({ queryKey: ["admin", "credits"] });
     },
     onError: (error: Error) => toast.error(error.message),
   });
   const refreshAll = useMutation({
-    mutationFn: () => apiPost("/accounts/refresh-all"),
+    mutationFn: () =>
+      apiPost(
+        refreshScope
+          ? `/accounts/refresh-all?pool_id=${encodeURIComponent(refreshScope)}`
+          : "/accounts/refresh-all",
+      ),
     onSuccess: () => {
-      toast.success("已开始刷新令牌、资料和积分，按错峰间隔在后台进行");
+      toast.success(
+        `已开始刷新${refreshTarget ? `${refreshTarget}的` : ""}令牌、资料和积分，按错峰间隔在后台进行`,
+      );
       queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
     },
     onError: (error: Error) => toast.error(error.message),
@@ -519,22 +587,30 @@ export function AccountsPage() {
         description="管理 Trae Mouth 使用的 Trae 账号，状态每 30 秒刷新"
         actions={
           <>
-            <Button
-              variant="outline"
-              disabled={refreshCredits.isPending}
-              onClick={() => refreshCredits.mutate()}
-            >
-              <RefreshCw className={cn("h-4 w-4", refreshCredits.isPending && "animate-spin")} />
-              刷新积分
+            <Button variant="outline" onClick={() => setPoolDataOpen(true)}>
+              <Layers className="h-4 w-4" />
+              池子数据
             </Button>
-            <Button
-              variant="outline"
-              disabled={refreshAll.isPending}
-              onClick={() => refreshAll.mutate()}
-            >
-              <RefreshCw className={cn("h-4 w-4", refreshAll.isPending && "animate-spin")} />
-              刷新令牌
-            </Button>
+            <Hint label={refreshTarget ? `只刷新${refreshTarget}` : "刷新全部账号"}>
+              <Button
+                variant="outline"
+                disabled={refreshCredits.isPending}
+                onClick={() => refreshCredits.mutate()}
+              >
+                <RefreshCw className={cn("h-4 w-4", refreshCredits.isPending && "animate-spin")} />
+                刷新积分
+              </Button>
+            </Hint>
+            <Hint label={refreshTarget ? `只刷新${refreshTarget}` : "刷新全部账号"}>
+              <Button
+                variant="outline"
+                disabled={refreshAll.isPending}
+                onClick={() => refreshAll.mutate()}
+              >
+                <RefreshCw className={cn("h-4 w-4", refreshAll.isPending && "animate-spin")} />
+                刷新令牌
+              </Button>
+            </Hint>
             <Button variant="outline" onClick={() => setCheckinOpen(true)}>
               <CheckCircle2 className="h-4 w-4" />
               每日签到
@@ -548,6 +624,40 @@ export function AccountsPage() {
       />
 
       <div className="mb-4 flex flex-wrap items-center gap-3">
+        <Select
+          value={poolFilter}
+          onValueChange={(value) => {
+            // 「新增池子」不是筛选项：选它只弹新建框，当前筛选不变。
+            // 下拉带着 110ms 收起动画，等它收完、焦点回到触发器之后再弹窗，
+            // 否则弹窗会把它当成「点到外面」而立刻关掉
+            if (value === POOL_NEW) {
+              window.setTimeout(() => setNewPoolOpen(true), 250);
+              return;
+            }
+            setPoolFilter(value);
+          }}
+        >
+          <SelectTrigger className="w-40" aria-label="账号池">
+            <SelectValue placeholder="账号池" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={POOL_ALL}>全部账号</SelectItem>
+            <SelectItem value={POOL_NONE}>未分组</SelectItem>
+            {pools.map((pool) => (
+              <SelectItem key={pool.id} value={pool.id}>
+                {pool.name}
+              </SelectItem>
+            ))}
+            {/* 加号放在左侧图标列，和选中项的对勾同一位置。这里的图标会被包进
+                文字层，拿不到 flex 的自动居中，所以要显式居中 */}
+            <SelectItem value={POOL_NEW} className="text-accent">
+              <span className="absolute left-2 top-1/2 flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center">
+                <Plus className="h-3.5 w-3.5" />
+              </span>
+              新增池子
+            </SelectItem>
+          </SelectContent>
+        </Select>
         <div className="relative w-64">
           <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
           <Input
@@ -645,6 +755,11 @@ export function AccountsPage() {
                   >
                     <TableCell className="text-center font-medium text-ink">
                       {account.username || account.label || "未命名"}
+                      {account.pool_id && poolFilter === POOL_ALL ? (
+                        <span className="mt-0.5 block text-xs font-normal text-muted">
+                          {poolNames.get(account.pool_id) ?? ""}
+                        </span>
+                      ) : null}
                     </TableCell>
                     <TableCell className="text-center">
                       {plan ? (
@@ -664,28 +779,27 @@ export function AccountsPage() {
                       {account.user_id || account.id}
                     </TableCell>
                     <TableCell className="text-center">
-                      <span
-                        className="inline-flex items-center gap-1.5"
-                        title={health.detail}
-                      >
-                        <span
-                          className={cn(
-                            "h-1.5 w-1.5 rounded-full",
-                            health.tone === "success"
-                              ? "bg-success"
-                              : health.tone === "warning"
-                                ? "bg-warning"
-                                : health.tone === "danger"
-                                  ? "bg-danger"
-                                  : "bg-muted",
-                          )}
-                        />
-                        {health.label}
-                        {account.status !== "disabled" &&
-                        account.model_requests_enabled === false ? (
-                          <span className="text-muted">·仅签到</span>
-                        ) : null}
-                      </span>
+                      <Hint label={health.detail}>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 rounded-full",
+                              health.tone === "success"
+                                ? "bg-success"
+                                : health.tone === "warning"
+                                  ? "bg-warning"
+                                  : health.tone === "danger"
+                                    ? "bg-danger"
+                                    : "bg-muted",
+                            )}
+                          />
+                          {health.label}
+                          {account.status !== "disabled" &&
+                          account.model_requests_enabled === false ? (
+                            <span className="text-muted">·仅签到</span>
+                          ) : null}
+                        </span>
+                      </Hint>
                     </TableCell>
                     <TableCell className="text-center tabular-nums">
                       {credits.has(account.id) ? (
@@ -764,6 +878,9 @@ export function AccountsPage() {
                         <IconAction label="编辑备注" onClick={() => setEditing(account)}>
                           <Pencil className="h-4 w-4" />
                         </IconAction>
+                        <IconAction label="移动账号池" onClick={() => setMoving(account)}>
+                          <FolderOutput className="h-4 w-4" />
+                        </IconAction>
                         <IconAction
                           label={powerOff ? "启用账号" : "停用账号"}
                           className={
@@ -806,9 +923,40 @@ export function AccountsPage() {
         open={addOpen}
         onOpenChange={setAddOpen}
         accounts={accounts}
+        poolId={selectedPoolId}
+        poolName={poolNames.get(selectedPoolId) ?? ""}
         onAdded={() => {
           queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+          queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
           setAddOpen(false);
+        }}
+      />
+
+      <PoolDataDialog
+        open={poolDataOpen}
+        onOpenChange={setPoolDataOpen}
+        accounts={accounts}
+        pools={pools}
+        credits={(creditsQuery.data?.accounts ?? []) as CreditRow[]}
+      />
+
+      <NewPoolDialog
+        open={newPoolOpen}
+        onOpenChange={setNewPoolOpen}
+        onCreated={(poolId: string) => {
+          setPoolFilter(poolId);
+          queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
+        }}
+      />
+
+      <MovePoolDialog
+        account={moving}
+        pools={pools}
+        onClose={() => setMoving(null)}
+        onSaved={() => {
+          setMoving(null);
+          queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+          queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
         }}
       />
 
@@ -1249,6 +1397,308 @@ function AccountLogsDialog({
   );
 }
 
+type PoolDataRow = {
+  id: string;
+  name: string;
+  accounts: number;
+  active: number;
+  keys: string[];
+  balance: number;
+  // 池里一个余额都没查到时显示「—」，不能当成 0
+  balanceKnown: boolean;
+  usedToday: number;
+  expiring: number;
+};
+
+// 合计行的 id；不会和真实的池 id（pool_ 开头）撞上
+const POOL_TOTAL = "__all";
+
+function PoolDataDialog({
+  open,
+  onOpenChange,
+  accounts,
+  pools,
+  credits,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  accounts: Account[];
+  pools: AccountPool[];
+  credits: CreditRow[];
+}) {
+  const keysQuery = useQuery({
+    queryKey: ["admin", "keys"],
+    queryFn: () => apiGet<KeyList>("/keys"),
+    enabled: open,
+  });
+
+  const rows = useMemo<PoolDataRow[]>(() => {
+    const creditOf = new Map(credits.map((item) => [item.account_id, item]));
+    const keys = keysQuery.data?.keys ?? [];
+    const sum = (values: (number | undefined)[]) =>
+      values.reduce<number>(
+        (total, value) => total + (typeof value === "number" ? value : 0),
+        0,
+      );
+    const build = (id: string, name: string, members: Account[]): PoolDataRow => {
+      const own = members.map((account) => creditOf.get(account.id));
+      // 合计行数的是所有选了池的密钥
+      const bound =
+        id === POOL_TOTAL
+          ? keys.filter((key) => key.pool_id)
+          : keys.filter((key) => key.pool_id === id);
+      return {
+        id,
+        name,
+        accounts: members.length,
+        active: members.filter((account) => account.status === "active").length,
+        keys: bound.map((key) => key.name || "未命名"),
+        balance: sum(own.map((item) => item?.balance ?? undefined)),
+        balanceKnown: own.some((item) => typeof item?.balance === "number"),
+        usedToday: sum(own.map((item) => item?.used_today)),
+        expiring: sum(
+          own.flatMap((item) =>
+            (item?.expiring ?? []).map((pack) => pack.remaining),
+          ),
+        ),
+      };
+    };
+    const list = pools.map((pool) =>
+      build(
+        pool.id,
+        pool.name,
+        accounts.filter((account) => account.pool_id === pool.id),
+      ),
+    );
+    // 未分组有账号时单列一行，这样各行加起来等于合计
+    const loose = accounts.filter((account) => !account.pool_id);
+    if (loose.length) list.push(build("", "未分组", loose));
+    list.push(build(POOL_TOTAL, "合计", accounts));
+    return list;
+  }, [accounts, pools, credits, keysQuery.data]);
+
+  const columns: { label: string; width: string }[] = [
+    { label: "账号池", width: "20%" },
+    { label: "账号（正常 / 全部）", width: "20%" },
+    { label: "绑定密钥", width: "15%" },
+    { label: "积分合计", width: "15%" },
+    { label: "今日消耗", width: "15%" },
+    { label: "14 天内过期", width: "15%" },
+  ];
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>池子数据</DialogTitle>
+          <DialogDescription>
+            各账号池的账号、密钥与积分汇总；未分组的账号单列一行。仪表盘仍统计全部账号。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="overflow-x-auto rounded-card border border-border">
+          <Table className="table-fixed">
+            <TableHeader>
+              <TableRow>
+                {columns.map((column) => (
+                  <TableHead
+                    key={column.label}
+                    className="text-center"
+                    style={{ width: column.width }}
+                  >
+                    {column.label}
+                  </TableHead>
+                ))}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((row) => {
+                const total = row.id === POOL_TOTAL;
+                return (
+                  <TableRow
+                    key={row.id}
+                    className={cn(total && "bg-canvas font-medium text-ink")}
+                  >
+                    <TableCell className="text-center text-ink">{row.name}</TableCell>
+                    <TableCell className="text-center tabular-nums">
+                      {row.active} / {row.accounts}
+                    </TableCell>
+                    <TableCell className="text-center">
+                      {row.keys.length ? `${row.keys.length} 个` : "—"}
+                    </TableCell>
+                    <TableCell className="text-center tabular-nums">
+                      {row.balanceKnown ? formatNumber(row.balance) : "—"}
+                    </TableCell>
+                    <TableCell className="text-center tabular-nums">
+                      {row.usedToday ? formatNumber(row.usedToday) : "—"}
+                    </TableCell>
+                    <TableCell
+                      className={cn(
+                        "text-center tabular-nums",
+                        row.expiring > 0 && "text-warning",
+                      )}
+                    >
+                      {row.expiring > 0 ? formatNumber(row.expiring) : "—"}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function NewPoolDialog({
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: (poolId: string) => void;
+}) {
+  const [name, setName] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!name.trim()) {
+      toast.error("请输入账号池名称");
+      return;
+    }
+    setPending(true);
+    try {
+      const data = await apiPost<{ ok: boolean; pool: AccountPool }>("/pools", {
+        name: name.trim(),
+      });
+      toast.success(`账号池「${data.pool.name}」已创建`);
+      setName("");
+      onOpenChange(false);
+      onCreated(data.pool.id);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "创建失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>新增池子</DialogTitle>
+          <DialogDescription>
+            账号池是一组账号。密钥选定池后只用这个池的账号，各池互不影响。
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submit} className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="pool-name">名称</Label>
+            <Input
+              id="pool-name"
+              maxLength={40}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="如：主力池"
+            />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button type="submit" disabled={pending}>
+              {pending ? "创建中…" : "创建"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function MovePoolDialog({
+  account,
+  pools,
+  onClose,
+  onSaved,
+}: {
+  account: Account | null;
+  pools: AccountPool[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  // 空字符串表示未分组
+  const [target, setTarget] = useState("");
+  const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    setTarget(account?.pool_id ?? "");
+  }, [account]);
+
+  async function save() {
+    if (!account) return;
+    setPending(true);
+    try {
+      await apiPatch(`/accounts/${account.id}`, { pool_id: target });
+      toast.success(
+        target
+          ? `已移动到「${pools.find((pool) => pool.id === target)?.name ?? ""}」`
+          : "已移到未分组",
+      );
+      onSaved();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "移动失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(account)} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>移动账号池</DialogTitle>
+          <DialogDescription>
+            把「{account?.username || account?.label || account?.id || ""}」移到另一个账号池。
+            正在用它的密钥会按新池重新判断可用账号。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="account-pool">账号池</Label>
+          <Select value={target || POOL_NONE} onValueChange={(value) => setTarget(value === POOL_NONE ? "" : value)}>
+            <SelectTrigger id="account-pool" aria-label="账号池">
+              <SelectValue placeholder="选择账号池" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={POOL_NONE}>未分组</SelectItem>
+              {pools.map((pool) => (
+                <SelectItem key={pool.id} value={pool.id}>
+                  {pool.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button disabled={pending || target === (account?.pool_id ?? "")} onClick={save}>
+            {pending ? "移动中…" : "移动"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function EditAccountDialog({
   account,
   onClose,
@@ -1320,11 +1770,16 @@ function AddAccountDialog({
   open,
   onOpenChange,
   accounts,
+  poolId,
+  poolName,
   onAdded,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   accounts: Account[];
+  // 账号页当前选中的池：新账号进这个池；空表示未分组
+  poolId: string;
+  poolName: string;
   onAdded: () => void;
 }) {
   const [mode, setMode] = useState<"assistant" | "manual" | "local">("assistant");
@@ -1358,10 +1813,16 @@ function AddAccountDialog({
             本机导入
           </Button>
         </div>
+        {poolId ? (
+          <p className="rounded-tile border border-border bg-canvas px-3 py-2 text-xs text-ink">
+            新账号将加入账号池「{poolName || poolId}」
+          </p>
+        ) : null}
         {mode === "assistant" ? (
           <TicketPanel
             accounts={accounts}
             startNonce={assistantNonce}
+            poolId={poolId}
             onDone={() => {
               onAdded();
               onOpenChange(false);
@@ -1369,6 +1830,7 @@ function AddAccountDialog({
           />
         ) : mode === "manual" ? (
           <ManualPanel
+            poolId={poolId}
             onDone={() => {
               onAdded();
               onOpenChange(false);
@@ -1376,6 +1838,7 @@ function AddAccountDialog({
           />
         ) : (
           <LocalPanel
+            poolId={poolId}
             onDone={() => {
               onAdded();
               onOpenChange(false);
@@ -1390,10 +1853,12 @@ function AddAccountDialog({
 function TicketPanel({
   accounts,
   startNonce,
+  poolId,
   onDone,
 }: {
   accounts: Account[];
   startNonce: number;
+  poolId: string;
   onDone: () => void;
 }) {
   const [ticket, setTicket] = useState<ImportCode | null>(null);
@@ -1428,7 +1893,10 @@ function TicketPanel({
     setTicket(null);
     try {
       baseline.current = new Set(accounts.map((account) => account.id));
-      const data = await apiPost<ImportCode>("/accounts/import/code", {});
+      // 池记在登录码上：助手回传的账号直接进这个池
+      const data = await apiPost<ImportCode>("/accounts/import/code", {
+        pool_id: poolId || undefined,
+      });
       setTicket(data);
       setWatching(true);
       const link = document.createElement("a");
@@ -1494,7 +1962,13 @@ function TicketPanel({
   );
 }
 
-function ManualPanel({ onDone }: { onDone: () => void }) {
+function ManualPanel({
+  poolId,
+  onDone,
+}: {
+  poolId: string;
+  onDone: () => void;
+}) {
   const [form, setForm] = useState({
     user_id: "",
     token: "",
@@ -1520,6 +1994,7 @@ function ManualPanel({ onDone }: { onDone: () => void }) {
         token: form.token.trim(),
         refresh_token: form.refresh_token.trim() || undefined,
         host: form.host.trim() || undefined,
+        pool_id: poolId || undefined,
       });
       toast.success("账号已导入");
       onDone();
@@ -1590,7 +2065,13 @@ function ManualPanel({ onDone }: { onDone: () => void }) {
   );
 }
 
-function LocalPanel({ onDone }: { onDone: () => void }) {
+function LocalPanel({
+  poolId,
+  onDone,
+}: {
+  poolId: string;
+  onDone: () => void;
+}) {
   const [path, setPath] = useState("");
   const [pending, setPending] = useState(false);
 
@@ -1600,7 +2081,7 @@ function LocalPanel({ onDone }: { onDone: () => void }) {
     try {
       const data = await apiPost<{ created: number; updated: number }>(
         "/accounts/import/local",
-        { path: path.trim() },
+        { path: path.trim(), pool_id: poolId || undefined },
       );
       toast.success(
         `已导入：新增 ${data.created} 个，更新 ${data.updated} 个`,
@@ -1771,12 +2252,11 @@ function CheckinDialog({
                       {account.username || account.label || account.id}
                     </p>
                     {result?.detail ? (
-                      <p
-                        className="mt-0.5 truncate text-xs text-muted"
-                        title={result.detail}
-                      >
-                        {result.detail}
-                      </p>
+                      <Hint label={result.detail}>
+                        <p className="mt-0.5 truncate text-xs text-muted">
+                          {result.detail}
+                        </p>
+                      </Hint>
                     ) : null}
                   </div>
                   <span

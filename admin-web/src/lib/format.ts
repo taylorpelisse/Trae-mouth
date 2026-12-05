@@ -71,6 +71,22 @@ export function daysUntil(seconds: unknown): number | null {
   return Math.ceil((value * 1000 - Date.now()) / 86_400_000);
 }
 
+/** 距到期剩余时间：14天2小时。 */
+export function formatRemaining(seconds: unknown): string {
+  const value = asNumber(seconds);
+  if (!value) return "—";
+  const remaining = value * 1000 - Date.now();
+  if (remaining <= 0) return "已过期";
+  const totalMinutes = Math.floor(remaining / 60_000);
+  if (totalMinutes < 1) return "<1分钟";
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days) return `${days}天${hours}小时`;
+  if (hours) return `${hours}小时${minutes ? `${minutes}分` : ""}`;
+  return `${minutes}分钟`;
+}
+
 export function formatRelative(seconds: unknown): string {
   const value = asNumber(seconds);
   if (!value) return "—";

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { X } from "lucide-react";
 
 export function EmptyState({
   title,
@@ -14,7 +15,8 @@ export function EmptyState({
   return (
     <div className="flex flex-col items-center justify-center gap-3 rounded-card border border-dashed border-border bg-card px-6 py-12 text-center">
       <div className="flex h-10 w-10 items-center justify-center rounded-chip bg-canvas text-muted">
-        {icon ?? <span className="text-lg">·</span>}
+        {/* 「没有内容」统一用叉号，各页面不传图标时都用它 */}
+        {icon ?? <X className="h-5 w-5" />}
       </div>
       <div>
         <p className="text-13 font-medium text-ink">{title}</p>

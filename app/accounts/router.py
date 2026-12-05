@@ -40,7 +40,8 @@ class AccountRouter:
         self.expiring_window = max(0, int(expiring_window))
         self._lock = threading.Lock()
         self._inflight: dict[str, int] = {}
-        self._cursor = 0
+        # 轮转游标按候选账号集合分开记：两个账号池各自轮转，互不拨动对方的顺序
+        self._cursors: dict[str, int] = {}
 
     def active(self, allowed: Optional[Iterable[str]] = None) -> list[AccountRecord]:
         """可用账号；传 allowed 时只返回白名单内的账号。
@@ -121,7 +122,8 @@ class AccountRouter:
 
         with self._lock:
             inflight = dict(self._inflight)
-            cursor = self._cursor
+            scope = ",".join(sorted(record.id for record in records))
+            cursor = self._cursors.get(scope, 0)
         capacities = {
             record.id: max(
                 1,
@@ -154,7 +156,7 @@ class AccountRouter:
         )
         index = records.index(chosen)
         with self._lock:
-            self._cursor = (index + 1) % max(1, len(records))
+            self._cursors[scope] = (index + 1) % max(1, len(records))
         return chosen
 
     def affinity(self, conversation_key: str) -> Optional[str]:
@@ -188,13 +190,16 @@ class AccountRouter:
             idle = now_ts() - updated_at
             if idle > self.rotation_idle_seconds:
                 return None
+        # 余额已经见底：不再保持粘性，交给选号换一个还有额度的账号，
+        # 否则缓存里的余额还没刷新时会一直撞在一个耗尽的账号上。
+        balance = self.store.account_credit_balance(account_id)
+        if balance is not None and balance <= 0:
+            return None
         if self.rotation_credit_share > 0:
             used = self.store.conversation_credits(conversation_key, account_id)
-            if used > 0:
-                balance = self.store.account_credit_balance(account_id)
-                if balance is not None and balance > 0:
-                    if used >= balance * self.rotation_credit_share:
-                        return None
+            if used > 0 and balance is not None:
+                if used >= balance * self.rotation_credit_share:
+                    return None
         return account_id
 
     def bind(self, conversation_key: str, account_id: str) -> None:

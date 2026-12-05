@@ -1051,61 +1051,53 @@ function MaintenanceStatusLines({ status }: { status?: MaintenanceStatus }) {
         </div>
       ) : null}
       <div className="overflow-hidden rounded-tile border border-border">
-        <table className="w-full table-fixed text-xs">
-          <colgroup>
-            <col className="w-[26%]" />
-            <col className="w-[24%]" />
-            <col className="w-[50%]" />
-          </colgroup>
-          <thead>
-            <tr className="bg-canvas text-muted">
-              <th className="px-3 py-1.5 text-center font-medium">任务</th>
-              <th className="px-3 py-1.5 text-center font-medium">下次</th>
-              <th className="px-3 py-1.5 text-center font-medium">上次结果</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(({ label, job, idle }) => {
-              const result = describeResult(job);
-              return (
-                <tr key={label} className="border-t border-border">
-                  <td className="px-3 py-1.5 text-center text-ink">{label}</td>
-                  <td className="px-3 py-1.5 text-center text-muted">
-                    {describeNext(job, idle)}
-                  </td>
-                  <td className="px-3 py-1.5">
-                    <div className="mx-auto grid w-[21rem] grid-cols-[7.5rem_4.5rem_4.5rem_4.5rem] items-center">
-                      <span className="text-center tabular-nums text-muted">
-                        {result.time}
-                      </span>
-                      <span className="text-center tabular-nums text-muted">
-                        成功 {result.ok}
-                      </span>
-                      <span
-                        className={`text-center tabular-nums ${
-                          result.failedCount > 0 ? "text-danger" : "text-muted"
-                        }`}
-                      >
-                        失败 {result.failed}
-                      </span>
-                      <span className="text-center tabular-nums text-muted">
-                        跳过 {result.skipped}
-                      </span>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        {/* 一行放两件任务，五个任务加底部说明正好三行 */}
+        <div className="grid lg:grid-cols-2">
+          {rows.map(({ label, job, idle }, index) => {
+            const result = describeResult(job);
+            return (
+              <div
+                key={label}
+                className={`flex items-center gap-3 px-4 py-2.5 ${
+                  index >= 2 ? "border-t border-border" : ""
+                } ${index % 2 === 0 ? "lg:border-r lg:border-border" : ""}`}
+              >
+                <span className="w-20 shrink-0 text-xs font-medium text-ink">
+                  {label}
+                </span>
+                <span className="min-w-0 flex-1 text-xs text-muted tabular-nums">
+                  <span className="block truncate">
+                    下次 {describeNext(job, idle)}
+                  </span>
+                  <span className="block truncate">上次 {result.time}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-2.5 text-xs tabular-nums">
+                  <span className={result.ok !== "0" ? "text-success" : "text-muted"}>
+                    成功 {result.ok}
+                  </span>
+                  <span
+                    className={
+                      result.failedCount > 0 ? "text-danger" : "text-muted"
+                    }
+                  >
+                    失败 {result.failed}
+                  </span>
+                  <span className="text-muted">跳过 {result.skipped}</span>
+                </span>
+              </div>
+            );
+          })}
+          <div className="flex items-center px-4 py-2.5 text-xs text-muted border-t border-border lg:border-t">
+            <span className="min-w-0 leading-relaxed">
+              {status.catalog_account
+                ? `模型目录由 ${status.catalog_account.label} 拉取；`
+                : ""}
+              令牌刷新接口 {endpoints.native} 原生 · {endpoints.legacy} 旧接口 ·{" "}
+              {endpoints.unknown} 待判断
+            </span>
+          </div>
+        </div>
       </div>
-      <p className="mt-2 text-xs text-muted">
-        {status.catalog_account
-          ? `模型目录下次由 ${status.catalog_account.label} 拉取；`
-          : ""}
-        令牌刷新接口：{endpoints.native} 原生 · {endpoints.legacy} 旧接口 ·{" "}
-        {endpoints.unknown} 待判断
-      </p>
     </div>
   );
 }

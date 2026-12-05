@@ -32,6 +32,21 @@ export type Account = {
   model_requests_enabled: boolean;
   note?: string;
   credits?: number | null;
+  /** 所属账号池；空字符串表示未分组 */
+  pool_id: string;
+};
+
+export type AccountPool = {
+  id: string;
+  name: string;
+  note: string;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+  /** 池里的账号数（含未启用的） */
+  account_count: number;
+  /** 选了这个池的密钥数；不为 0 时池不能删 */
+  key_count: number;
 };
 
 export type ApiKey = {
@@ -43,6 +58,8 @@ export type ApiKey = {
   allowed_ips: string;
   /** Key 级账号绑定：空数组表示全部账号，非空时只在这些账号里挑号 */
   allowed_accounts: string[];
+  /** 服务账号池：非空时该 Key 只用这个池里的账号，优先于 allowed_accounts */
+  pool_id: string;
   quota_tokens: number;
   quota_requests: number;
   used_tokens: number;

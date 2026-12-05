@@ -198,6 +198,7 @@ TRAE_MOUTH_GLOBAL_IDE=1
 TRAE_MOUTH_NATIVE_TOOLS=1            # 原生工具通道，默认开启
 TRAE_MOUTH_NATIVE_INTERVAL=0         # 单账号两次原生请求的最小间隔（秒），默认 0 不等待
 TRAE_MOUTH_NATIVE_SERVER_HISTORY=0   # 服务端历史续聊（实验）：同一会话只发增量消息，历史由服务端 ID 引用
+TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY=1 # 工具结果后夹带用户输入时引用服务端历史续接，不整段重放（依赖上一项）
 ```
 
 </details>

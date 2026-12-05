@@ -1900,6 +1900,14 @@ def test_account_can_stop_serving_models(config) -> None:
         assert app.state.accounts.get(account_id).status == "active"
 
 
+def test_credits_exhausted_detection() -> None:
+    from app.api.openai_routes import _credits_exhausted
+
+    assert _credits_exhausted(Exception("Your requests have exceeded the quota."))
+    assert _credits_exhausted(Exception("积分不足，请充值"))
+    assert not _credits_exhausted(Exception("rate limited"))
+
+
 def test_api_key_account_binding_is_enforced(config) -> None:
     from tests.test_api import setup_admin
 
@@ -1957,6 +1965,144 @@ def test_api_key_account_binding_is_enforced(config) -> None:
             json={"allowed_accounts": []},
         )
         assert cleared.json()["key"]["allowed_accounts"] == []
+
+
+def test_api_key_pool_isolates_accounts(config) -> None:
+    from tests.test_api import setup_admin
+
+    content = sse(("output", {"response": "hi"}), ("done", {"finish_reason": "stop"}))
+    app, client = make_client(config, content, [])
+    with client:
+        admin_headers = setup_admin(client)
+        first = prepare(app, client)
+        other, _ = app.state.accounts.add_manual(
+            token=make_jwt({"data": {"id": "user-2"}, "exp": 4102444800}),
+            user_id="user-2",
+            refresh_token="refresh-2",
+            token_expires_at=int(time.time()) + 86400,
+            device=build_device(),
+        )
+        second = other.id
+        pools = app.state.pools
+
+        # 管理接口：建池、改名、查列表
+        pool_a = client.post(
+            "/admin/api/pools", headers=admin_headers, json={"name": "池 A"}
+        ).json()["pool"]
+        assert client.post(
+            "/admin/api/pools", headers=admin_headers, json={"name": "池 A"}
+        ).status_code == 400
+        pool_b = client.post(
+            "/admin/api/pools", headers=admin_headers, json={"name": "池 B"}
+        ).json()["pool"]
+        client.patch(
+            f"/admin/api/accounts/{first}", headers=admin_headers, json={"pool_id": pool_a["id"]}
+        )
+        client.patch(
+            f"/admin/api/accounts/{second}", headers=admin_headers, json={"pool_id": pool_b["id"]}
+        )
+        assert client.patch(
+            f"/admin/api/accounts/{first}",
+            headers=admin_headers,
+            json={"pool_id": "pool_missing"},
+        ).status_code == 404
+        listed = {item["id"]: item for item in client.get("/admin/api/pools").json()["pools"]}
+        assert (listed[pool_a["id"]]["account_count"], listed[pool_b["id"]]["account_count"]) == (1, 1)
+        accounts_now = {
+            item["id"]: item["pool_id"]
+            for item in client.get("/admin/api/accounts").json()["accounts"]
+        }
+        assert accounts_now == {first: pool_a["id"], second: pool_b["id"]}
+
+        # 密钥选池：不存在的池直接拒绝
+        rejected = client.post(
+            "/admin/api/keys", headers=admin_headers, json={"name": "bad", "pool_id": "pool_x"}
+        )
+        assert rejected.status_code == 404
+        key_a = client.post(
+            "/admin/api/keys", headers=admin_headers, json={"name": "a", "pool_id": pool_a["id"]}
+        ).json()
+        key_b = client.post(
+            "/admin/api/keys", headers=admin_headers, json={"name": "b", "pool_id": pool_b["id"]}
+        ).json()
+        assert key_a["key"]["pool_id"] == pool_a["id"]
+
+        def served(key_id: str) -> list[str]:
+            with app.state.db.read() as conn:
+                rows = conn.execute(
+                    "SELECT account_id FROM usage_events WHERE api_key_id = ? "
+                    "AND status = 200 ORDER BY id",
+                    (key_id,),
+                ).fetchall()
+            return [row["account_id"] for row in rows]
+
+        payload = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+        headers_a = {"Authorization": f"Bearer {key_a['token']}"}
+        headers_b = {"Authorization": f"Bearer {key_b['token']}"}
+        for index in range(3):
+            assert client.post(
+                "/v1/chat/completions",
+                headers={**headers_a, "X-Conversation-Id": f"conv-a-{index}"},
+                json=payload,
+            ).status_code == 200
+            assert client.post(
+                "/v1/chat/completions",
+                headers={**headers_b, "X-Conversation-Id": f"conv-b-{index}"},
+                json=payload,
+            ).status_code == 200
+        # 各自只用自己池里的账号，多个对话也不会串到另一个池
+        assert served(key_a["key"]["id"]) == [first] * 3
+        assert served(key_b["key"]["id"]) == [second] * 3
+
+        # 池 A 的账号停用：密钥 A 严格 503，不借池 B 的账号；密钥 B 不受影响
+        client.post(f"/admin/api/accounts/{first}/disable", headers=admin_headers)
+        blocked = client.post("/v1/chat/completions", headers=headers_a, json=payload)
+        assert blocked.status_code == 503, blocked.text
+        assert "no allowed account" in blocked.text
+        assert client.post("/v1/chat/completions", headers=headers_b, json=payload).status_code == 200
+        client.post(f"/admin/api/accounts/{first}/enable", headers=admin_headers)
+
+        # 账号移到别的池：原池空了就 503，新池的密钥两个账号都能用
+        client.patch(
+            f"/admin/api/accounts/{first}", headers=admin_headers, json={"pool_id": pool_b["id"]}
+        )
+        assert client.post("/v1/chat/completions", headers=headers_a, json=payload).status_code == 503
+        seen_b = set()
+        for index in range(4):
+            client.post(
+                "/v1/chat/completions",
+                headers={**headers_b, "X-Conversation-Id": f"conv-c-{index}"},
+                json=payload,
+            )
+            seen_b.update(served(key_b["key"]["id"]))
+        assert seen_b == {first, second}
+
+        # 还有密钥在用的池不能删
+        assert client.delete(
+            f"/admin/api/pools/{pool_a['id']}", headers=admin_headers
+        ).status_code == 409
+        # 密钥改回全部账号后可删；池里的账号回到未分组
+        cleared = client.patch(
+            f"/admin/api/keys/{key_a['key']['id']}", headers=admin_headers, json={"pool_id": ""}
+        )
+        assert cleared.json()["key"]["pool_id"] == ""
+        removed = client.delete(f"/admin/api/pools/{pool_a['id']}", headers=admin_headers)
+        assert removed.status_code == 200 and removed.json()["moved"] == 0
+        # 密钥 B 改选池 A 失败：池已不存在
+        assert client.patch(
+            f"/admin/api/keys/{key_b['key']['id']}",
+            headers=admin_headers,
+            json={"pool_id": pool_a["id"]},
+        ).status_code == 404
+        still_used = client.delete(f"/admin/api/pools/{pool_b['id']}", headers=admin_headers)
+        assert still_used.status_code == 409
+        client.patch(
+            f"/admin/api/keys/{key_b['key']['id']}", headers=admin_headers, json={"pool_id": ""}
+        )
+        removed_b = client.delete(f"/admin/api/pools/{pool_b['id']}", headers=admin_headers)
+        assert removed_b.json()["moved"] == 2
+        assert app.state.accounts.get(first).pool_id == ""
+        assert pools.list() == []
 
 
 def test_v1_invalid_json_uses_openai_error_shape(config) -> None:

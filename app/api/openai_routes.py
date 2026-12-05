@@ -61,6 +61,8 @@ class ApiAuth:
     scopes: tuple[str, ...] = ("chat", "models")
     # Key 级账号绑定：空表示全部账号；非空时只在这些账号里挑号
     allowed_accounts: tuple[str, ...] = ()
+    # 服务账号池：非空时只在这个池的账号里挑号，优先于 allowed_accounts
+    pool_id: str = ""
     static: bool = True
 
     def allows(self, scope: str) -> bool:
@@ -181,6 +183,27 @@ def _nearest_reasoning_level(
 
 def _should_failover_status(status_code: int) -> bool:
     return status_code in {0, 401, 403, 429} or status_code >= 500
+
+
+def _credits_exhausted(exc: BaseException) -> bool:
+    """上游是否明确表示这个账号已经没额度了。
+
+    命中时把本地有效余额直接压到 0，选号立刻跳过它；等下次积分校准
+    再从上游拿真实余额，不必等到定时刷新才发现。
+    """
+
+    text = str(exc).lower()
+    return any(
+        part in text
+        for part in (
+            "exceeded the quota",
+            "quota exceeded",
+            "insufficient credit",
+            "no credit",
+            "积分不足",
+            "额度不足",
+        )
+    )
 
 
 def _as_uuid(value: str) -> str:
@@ -1339,6 +1362,7 @@ def create_openai_router(
                         for item in record.allowed_accounts.split(",")
                         if item.strip()
                     ),
+                    pool_id=record.pool_id,
                     static=False,
                 )
             if "quota" in error:
@@ -1355,6 +1379,16 @@ def create_openai_router(
             status_code=403,
             detail="TRAE_MOUTH_API_KEY is not configured; remote access denied",
         )
+
+    def allowed_scope(auth: ApiAuth) -> Optional[set[str]]:
+        """这个 Key 能用的账号范围；None 表示不限。
+
+        选了服务账号池就只认池里的账号。池是空的也算限定：严格 503，不回落
+        到其他账号，否则两个池就没法互不影响。
+        """
+        if auth.pool_id:
+            return accounts.pool_account_ids(auth.pool_id)
+        return set(auth.allowed_accounts) or None
 
     def prepare_account(record: Any) -> tuple[Any, Any, Any]:
         secrets = accounts.get_secrets(record.id)
@@ -1533,7 +1567,7 @@ def create_openai_router(
         if not auth.allows("models"):
             raise HTTPException(status_code=403, detail="api key scope denied")
         # Key 级账号绑定：只列绑定账号的目录，避免列出这个 Key 调不通的模型
-        allowed = set(auth.allowed_accounts) or None
+        allowed = allowed_scope(auth)
         if account_id:
             if allowed is not None and account_id not in allowed:
                 raise HTTPException(
@@ -1690,7 +1724,7 @@ def create_openai_router(
         session_id: str,
         request_id: str,
         prompt_tokens: int = 0,
-        attempts: int = 3,
+        attempts: int = 5,
     ) -> None:
         """延迟回查真实账单，结算延迟时退避重试。
 
@@ -1702,7 +1736,9 @@ def create_openai_router(
         下游把这条记录当成"结算中"，不会把未知的缓存与积分伪装成 0。
         """
 
-        delays = (6.0, 18.0, 36.0)
+        # 上下文越大，上游结算越慢：大 prompt 请求常常要几十秒才出账单。
+        # 多等几轮，宁可晚点补上，也不要一直记成未结算。
+        delays = (6.0, 15.0, 30.0, 45.0, 60.0)
         for attempt in range(max(1, attempts)):
             try:
                 await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
@@ -1817,6 +1853,10 @@ def create_openai_router(
         """打开原生工具通道；不可用时抛 NativeUnavailable 交给文本通道。"""
 
         server_history = bool(getattr(config, "native_server_history", False))
+        # 工具结果后夹带用户输入：引用服务端历史续接同一会话，而不是整段重放
+        followup_history = server_history and bool(
+            getattr(config, "native_followup_history", True)
+        )
         history_images = image_store.list(
             image_key,
             ttl=int(getattr(config, "image_history_ttl", 0) or 0),
@@ -1853,12 +1893,20 @@ def create_openai_router(
         matched, contents = native_agent.pending_for_messages(
             session, payload.messages
         )
+        # 诊断：记下这一轮为什么没走续接。只用于日志，不改变判定。
+        replay_reason = ""
+        followup = None
         if session is not None and native_agent.has_followup_instruction(
             session, payload.messages
         ):
-            # commit 只能回灌工具结果，接不住同一请求里追加的用户指令或图片；
-            # 放弃续接、清掉旧会话，改用整段历史重开一个原生任务，避免新内容
-            # 被静默丢弃。
+            # commit 只能回灌工具结果，接不住同一请求里追加的用户指令或图片：
+            # 这个任务不能续。开着服务端历史时由下面的 followup 方案引用历史
+            # 在同一会话里续接；否则整段历史重开一个原生任务。两条路都不会
+            # 丢掉新内容。
+            replay_reason = "followup_instruction"
+            # 内置 Task 的调用结果只能按整段历史回放，见下面的 builtin_subagent
+            if not native_agent.builtin_subagent_pending(session.pending):
+                followup = session
             native_store.clear(conversation_key)
             session = None
             matched, contents = [], {}
@@ -1868,6 +1916,7 @@ def create_openai_router(
             # 内置 Task 是上游的服务端子代理：commit 它的结果会让上游另起一个
             # 子代理（subagent_create，描述为空），父任务收不到结果。这类轮次
             # 放弃续接，按整段历史重建，工具结果作为已执行记录回放。
+            replay_reason = "builtin_subagent"
             native_store.clear(conversation_key)
             session = None
             matched, contents = [], {}
@@ -1875,6 +1924,17 @@ def create_openai_router(
             session and matched and record.id == session.account_id
         )
         if continuation:
+            # 诊断：上游续接通道实测只保留工具结果的前约 2 万字符，记下每次的体积。只用于日志。
+            _sizes = sorted(
+                (len(value) if isinstance(value, str) else len(str(value)) for value in contents.values()),
+                reverse=True,
+            )
+            logger.info(
+                "native commit: results=%d max_chars=%d over20k=%d",
+                len(contents),
+                _sizes[0] if _sizes else 0,
+                sum(1 for size in _sizes if size > 20000),
+            )
             body = native_agent.build_commit_body(
                 conversation_id=session.conversation_id,
                 task_id=session.task_id,
@@ -1897,15 +1957,24 @@ def create_openai_router(
             session_id = ""
             history_ids: list[str] = []
             replay_messages: Any = payload.messages
+            plan: Any = None
+            plan_reason = ""
             if server_history:
                 # 服务端历史续聊：上一轮留有历史、且这次的消息是在其基础上
                 # 顺延的，就只发新输入；否则换新会话、整段重放。
+                state = history_store.get(conversation_key)
                 plan = native_agent.plan_history_turn(
-                    history_store.get(conversation_key),
+                    state,
                     payload.messages,
                     record.id,
                 )
-                if plan.mode in {"incremental", "anchor"}:
+                if plan.mode == "replay" and followup is not None and followup_history:
+                    # 工具结果后夹带的用户输入让增量续接对不上；历史其实都在
+                    # 服务端，引用它、只发工具结果和追加输入。
+                    plan = native_agent.plan_followup_turn(
+                        state, followup, payload.messages, record.id
+                    )
+                if plan.mode in {"incremental", "anchor", "followup"}:
                     # 两种续接都依赖服务端仍留着那些历史条目；缺了就退回重放。
                     missing = await native_agent.query_history(
                         config,
@@ -1923,7 +1992,8 @@ def create_openai_router(
                             "unknown" if missing is None else len(missing),
                         )
                         plan = native_agent.HistoryPlan()
-                if plan.mode == "incremental" or plan.mode == "anchor":
+                        plan_reason = "server_missing_history"
+                if plan.mode in {"incremental", "anchor", "followup"}:
                     conversation_id = plan.conversation_id
                     session_id = uuid.uuid4().hex[:24]
                     history_ids = plan.history_ids
@@ -1937,6 +2007,12 @@ def create_openai_router(
                         )
                 else:
                     history_store.clear(conversation_key)
+                    if not plan_reason:
+                        plan_reason = native_agent.history_plan_reason(
+                            state, payload.messages, record.id
+                        )
+            else:
+                plan_reason = "server_history_disabled"
             prompt = native_agent.render_messages(
                 replay_messages,
                 int(getattr(config, "native_history_chars", 0) or 0),
@@ -2027,6 +2103,28 @@ def create_openai_router(
                 conversation_id=conversation_id,
                 session_id=session_id or conversation_id,
                 request_seq=1,
+            )
+            # 诊断日志：这一轮为什么新建任务而不是续接、重放了多少内容。
+            if not replay_reason:
+                if session is None:
+                    replay_reason = "no_session"
+                elif not matched:
+                    replay_reason = "pending_mismatch"
+                elif record.id != session.account_id:
+                    replay_reason = "account_changed"
+            mode = plan.mode if plan is not None else "replay"
+            logger.info(
+                "native turn plan: mode=%s reason=%s%s msgs=%d pending=%d "
+                "history_ids=%d prompt_chars=%d truncated=%s limit=%d",
+                mode,
+                replay_reason,
+                "" if mode != "replay" else "/" + plan_reason,
+                len(payload.messages),
+                len(session.pending) if session is not None else 0,
+                len(history_ids),
+                len(prompt),
+                "...[history truncated]..." in prompt,
+                int(getattr(config, "native_history_chars", 0) or 0),
             )
 
         # 本轮的原生状态。空响应重试时每次重新构造，避免上一轮的
@@ -2469,7 +2567,7 @@ def create_openai_router(
         requested_effort = str(payload.reasoning_effort or "").strip()
         # Key 级账号绑定：空表示全部账号；非空时只在这些账号里挑号。
         # 绑定的账号全不可用时严格 503，不回落其他账号，否则绑定等于没绑。
-        allowed = set(auth.allowed_accounts) or None
+        allowed = allowed_scope(auth)
         # 显式指定账号优先；否则用对话绑定，但空闲太久或已吃掉该账号
         # 两成额度时会放弃绑定，交给下面的选号重新分配
         preferred = (
@@ -2567,6 +2665,23 @@ def create_openai_router(
                 return False
             exclude.discard(record.id)
             return True
+
+        def note_failure(
+            record: Any, status_code: int, detail: str, exc: Optional[BaseException] = None
+        ) -> None:
+            """记录账号故障；额度不足时同时把本地有效余额压到 0。"""
+
+            if exc is not None and _credits_exhausted(exc):
+                try:
+                    accounts.mark_credits_spent(record.id)
+                    logger.info(
+                        "account %s reported quota exhausted; effective credits set to 0",
+                        record.id,
+                    )
+                except Exception:
+                    logger.debug("failed to mark credits spent", exc_info=True)
+            account_router.mark_failure(record, status_code, detail)
+
 
         while attempts < allowed_attempts:
             record = account_router.choose(
@@ -2686,8 +2801,8 @@ def create_openai_router(
                                 attempts -= 1
                                 continue
                             if exc.account_fault:
-                                account_router.mark_failure(
-                                    record, exc.status_code, str(exc)
+                                note_failure(
+                                    record, exc.status_code, str(exc), exc
                                 )
                             continue
                         raise
@@ -2810,8 +2925,8 @@ def create_openai_router(
                             # A bad model output is not the account's fault:
                             # retry elsewhere, but leave the account available.
                             if exc.account_fault:
-                                account_router.mark_failure(
-                                    record, exc.status_code, str(exc)
+                                note_failure(
+                                    record, exc.status_code, str(exc), exc
                                 )
                             continue
                         _record_usage(
@@ -2884,9 +2999,7 @@ def create_openai_router(
                             continue
                         # 模型/套餐类错误（如 1005）不是账号故障，别把健康账号打进冷却
                         if exc.account_fault:
-                            account_router.mark_failure(
-                                record, exc.status_code, str(exc)
-                            )
+                            note_failure(record, exc.status_code, str(exc), exc)
                         continue
                     _record_usage(
                         request_id=request_id,
@@ -2946,9 +3059,7 @@ def create_openai_router(
                         status_code = exc.status_code
                         error_text = str(exc)
                         if exc.account_fault:
-                            account_router.mark_failure(
-                                record, exc.status_code, str(exc)
-                            )
+                            note_failure(record, exc.status_code, str(exc), exc)
                         yield _sse(
                             {
                                 "error": {

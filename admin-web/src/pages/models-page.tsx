@@ -9,6 +9,7 @@ import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { CopyButton } from "../components/ui/copy-button";
 import { EmptyState, PageHeader, StatCard } from "../components/ui/feedback";
+import { Hint } from "../components/ui/hint";
 import { Input } from "../components/ui/input";
 import {
   Select,
@@ -46,6 +47,40 @@ const SERIES_ORDER = [
   "自定义",
 ];
 
+// 目录里的 series 字段实际是通道名（ide/web），厂商按模型 ID 前缀归类。
+const VENDOR_RULES: [RegExp, string][] = [
+  [/deepseek/, "DeepSeek"],
+  [/qwen/, "qwen"],
+  [/doubao|seed/, "Doubao"],
+  [/glm/, "glm"],
+  [/kimi/, "kimi"],
+  [/mimo/, "mimo"],
+  [/minimax/, "minimax"],
+  [/hunyuan|^hy[-_.\d]/, "Hunyuan"],
+  [/ernie/, "ERNIE"],
+  [/claude/, "Claude"],
+  [/gemini/, "Gemini"],
+  [/gpt|openai/, "GPT"],
+  [/^step/, "step"],
+];
+
+const VENDOR_ORDER = [
+  "DeepSeek",
+  "qwen",
+  "Doubao",
+  "glm",
+  "kimi",
+  "mimo",
+  "minimax",
+  "Hunyuan",
+  "ERNIE",
+  "Claude",
+  "Gemini",
+  "GPT",
+  "step",
+  "其他",
+];
+
 function seriesOf(model: AdminModel): string {
   const source = (model.series || model.id).toLowerCase();
   const rules: [RegExp, string][] = [
@@ -66,6 +101,11 @@ function seriesOf(model: AdminModel): string {
   return rules.find(([regex]) => regex.test(source))?.[1] || model.series || "其他";
 }
 
+function vendorOf(model: AdminModel): string {
+  const source = `${model.id} ${model.name} ${model.series}`.toLowerCase();
+  return VENDOR_RULES.find(([regex]) => regex.test(source))?.[1] ?? "其他";
+}
+
 function contextOf(model: AdminModel): number {
   return Math.max(model.context_window ?? 0, model.max_context ?? 0);
 }
@@ -73,6 +113,7 @@ function contextOf(model: AdminModel): number {
 export function ModelsPage() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
+  const [vendor, setVendor] = useState("all");
   const [series, setSeries] = useState("all");
   const [capability, setCapability] = useState("all");
   const [sort, setSort] = useState("name");
@@ -96,6 +137,15 @@ export function ModelsPage() {
   const health = healthQuery.data?.items ?? {};
   const healthEnabled = Boolean(healthQuery.data?.enabled);
 
+  const vendorOptions = useMemo(() => {
+    const found = new Set(models.map(vendorOf));
+    return [...found].sort((left, right) => {
+      const li = VENDOR_ORDER.indexOf(left);
+      const ri = VENDOR_ORDER.indexOf(right);
+      return (li < 0 ? 99 : li) - (ri < 0 ? 99 : ri);
+    });
+  }, [models]);
+
   const seriesOptions = useMemo(() => {
     const found = new Set(models.map(seriesOf));
     return [...found].sort((left, right) => {
@@ -111,6 +161,7 @@ export function ModelsPage() {
       if (term && !`${model.id} ${model.name}`.toLowerCase().includes(term)) {
         return false;
       }
+      if (vendor !== "all" && vendorOf(model) !== vendor) return false;
       if (series !== "all" && seriesOf(model) !== series) return false;
       if (capability === "reasoning" && model.reasoning_levels.length === 0) return false;
       if (capability === "vision" && !model.multimodal) return false;
@@ -123,7 +174,7 @@ export function ModelsPage() {
       if (sort === "output") return (right.max_output ?? 0) - (left.max_output ?? 0);
       return left.id.localeCompare(right.id);
     });
-  }, [models, search, series, capability, sort]);
+  }, [models, search, vendor, series, capability, sort]);
 
   const maxContext = models.reduce((max, model) => Math.max(max, contextOf(model)), 0);
 
@@ -200,6 +251,19 @@ export function ModelsPage() {
             className="pl-9"
           />
         </div>
+        <Select value={vendor} onValueChange={setVendor}>
+          <SelectTrigger className="w-40" aria-label="厂商筛选">
+            <SelectValue placeholder="全部厂商" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部厂商</SelectItem>
+            {vendorOptions.map((item) => (
+              <SelectItem key={item} value={item}>
+                {item}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Select value={series} onValueChange={setSeries}>
           <SelectTrigger className="w-44" aria-label="系列筛选">
             <SelectValue placeholder="全部系列" />
@@ -273,9 +337,11 @@ export function ModelsPage() {
                   <TableRow key={model.id}>
                     <TableCell className="font-mono text-xs">
                       <div className="flex items-center gap-1.5">
-                        <span className="min-w-0 truncate" title={model.id}>
-                          {model.id}
-                        </span>
+                        <Hint label={model.id}>
+                          <span className="min-w-0 truncate">
+                            {model.id}
+                          </span>
+                        </Hint>
                         <CopyButton
                           value={model.id}
                           tooltip="复制模型名称"
@@ -289,12 +355,11 @@ export function ModelsPage() {
                     </TableCell>
                     <TableCell className="text-center">
                       {!healthEnabled ? (
-                        <span
-                          className="text-muted"
-                          title="在功能页开启「拥堵探针」后显示"
-                        >
-                          —
-                        </span>
+                        <Hint label="在功能页开启「拥堵探针」后显示">
+                          <span className="text-muted">
+                            —
+                          </span>
+                        </Hint>
                       ) : (
                         (() => {
                           const item = health[model.id.toLowerCase()];
@@ -331,9 +396,11 @@ export function ModelsPage() {
                             .filter(Boolean)
                             .join(" · ");
                           return (
-                            <span className={tone} title={detail || label}>
-                              {label}
-                            </span>
+                            <Hint label={detail || label}>
+                              <span className={tone}>
+                                {label}
+                              </span>
+                            </Hint>
                           );
                         })()
                       )}
@@ -369,7 +436,14 @@ export function ModelsPage() {
                       {model.max_mode ? <Badge variant="accent">1M</Badge> : "—"}
                     </TableCell>
                     <TableCell className="text-center tabular-nums">
-                      {model.usage_cost ? `×${model.usage_cost}` : "—"}
+                      {model.usage_cost ? (
+                        <span className="inline-flex items-center justify-center gap-1">
+                          <span className="-translate-y-[1.5px]">x</span>
+                          <span>{model.usage_cost}</span>
+                        </span>
+                      ) : (
+                        "—"
+                      )}
                     </TableCell>
                   </TableRow>
                 );
