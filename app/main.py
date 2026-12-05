@@ -78,7 +78,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -468,6 +468,8 @@ PERSISTED_SETTING_KEYS = (
     "native_retries",
     "account_rotation_credit_share",
     "first_token_timeout",
+    "billing_window_seconds",
+    "billing_scan_seconds",
     "model_catalog_ttl",
     "refresh_interval",
     "reasoning_as_content",
@@ -1712,6 +1714,8 @@ def create_app(
             "native_interval": config.native_interval,
             "native_retries": config.native_retries,
             "first_token_timeout": config.first_token_timeout,
+            "billing_window_seconds": config.billing_window_seconds,
+            "billing_scan_seconds": config.billing_scan_seconds,
             "model_catalog_ttl": config.model_catalog_ttl,
             "reasoning_as_content": config.reasoning_as_content,
             "strict_tool_args": config.strict_tool_args,

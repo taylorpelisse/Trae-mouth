@@ -5,8 +5,11 @@ export function asNumber(value: unknown, fallback = 0): number {
 
 // 积分、请求数这类数量级小的数据完整显示，不做万/亿缩写。
 // Token 与模型属性另有 M/K 写法，见 formatTokenCount / formatContext。
+// 末尾统一定为最多两位小数：上游账单和估算都会给出更多位。
 export function formatNumber(value: unknown): string {
-  return asNumber(value).toLocaleString("zh-CN");
+  return asNumber(value).toLocaleString("zh-CN", {
+    maximumFractionDigits: 2,
+  });
 }
 
 export function formatFullNumber(value: unknown): string {

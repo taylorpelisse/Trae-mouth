@@ -47,6 +47,7 @@ const PAGE_SIZES = [10, 20, 50, 100, 200] as const;
 
 const BILLING_LABELS: Record<string, string> = {
   bill: "真实账单",
+  estimated: "估算",
   observed: "观测扣费",
   unmetered: "未计费",
   unknown: "未知",
@@ -339,12 +340,26 @@ export function LogsPage() {
                   <TableCell className="text-center text-xs">
                     {log.credits === null || log.credits === undefined
                       ? "—"
-                      : formatNumber(log.credits)}
+                      : `${log.billing_type === "estimated" ? "≈ " : ""}${formatNumber(log.credits)}`}
                   </TableCell>
-                  <TableCell className="text-center text-xs text-muted">
-                    {log.cached_tokens && log.prompt_tokens
-                      ? `${((log.cached_tokens / log.prompt_tokens) * 100).toFixed(1)}%`
-                      : "—"}
+                  <TableCell className="text-center text-xs">
+                    {(() => {
+                      const estimated = log.billing_type === "estimated";
+                      if (!log.cached_tokens || !log.prompt_tokens) {
+                        return <span className="text-muted">—</span>;
+                      }
+                      const rate = (log.cached_tokens / log.prompt_tokens) * 100;
+                      return (
+                        <span
+                          className={
+                            rate < 90 ? "text-warning" : "text-muted"
+                          }
+                        >
+                          {estimated ? "≈ " : ""}
+                          {rate.toFixed(1)}%
+                        </span>
+                      );
+                    })()}
                   </TableCell>
                   <TableCell className="text-center text-xs">
                     {formatTokenCount(log.prompt_tokens)} /{" "}
@@ -446,7 +461,7 @@ export function LogsPage() {
                   [
                     "缓存命中率",
                     selectedLog.cached_tokens && selectedLog.prompt_tokens
-                      ? `${(
+                      ? `${selectedLog.billing_type === "estimated" ? "≈ " : ""}${(
                           (selectedLog.cached_tokens / selectedLog.prompt_tokens) *
                           100
                         ).toFixed(1)}%`
@@ -457,7 +472,7 @@ export function LogsPage() {
                     selectedLog.credits === null ||
                     selectedLog.credits === undefined
                       ? "—"
-                      : formatNumber(selectedLog.credits),
+                      : `${selectedLog.billing_type === "estimated" ? "≈ " : ""}${formatNumber(selectedLog.credits)}`,
                   ],
                   ["错误", selectedLog.error_code || "—"],
                 ]}

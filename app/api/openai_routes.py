@@ -1323,8 +1323,16 @@ def create_openai_router(
 
     native_billing_tracker = native_billing.NativeBillingTracker(
         fetch=_native_bill_fetch,
-        inject=lambda request_id, cached, credits: api_keys.attach_billing(
-            request_id, cached_tokens=cached, credits=credits
+        inject=lambda request_id, cached, credits, estimated=False: api_keys.attach_billing(
+            request_id, cached_tokens=cached, credits=credits, estimated=estimated
+        ),
+        # 上游对超大会话不再给按轮增量时，按「模型倍率 × token」估算，日志里标 ≈
+        estimate=lambda account_id, prompt, model: api_keys.estimate_credits(
+            account_id, prompt, model=model
+        ),
+        # 窗口秒数跟随「通用 → 账单结算」的设置，改了立即生效
+        timeout_provider=lambda: float(
+            getattr(config, "billing_window_seconds", 90) or 90
         ),
     )
 
@@ -1724,7 +1732,8 @@ def create_openai_router(
         session_id: str,
         request_id: str,
         prompt_tokens: int = 0,
-        attempts: int = 5,
+        account_id: str = "",
+        attempts: int = 4,
     ) -> None:
         """延迟回查真实账单，结算延迟时退避重试。
 
@@ -1736,9 +1745,11 @@ def create_openai_router(
         下游把这条记录当成"结算中"，不会把未知的缓存与积分伪装成 0。
         """
 
-        # 上下文越大，上游结算越慢：大 prompt 请求常常要几十秒才出账单。
-        # 多等几轮，宁可晚点补上，也不要一直记成未结算。
-        delays = (6.0, 15.0, 30.0, 45.0, 60.0)
+        # 总窗口跟随设置；间隔递增，最后一次补齐到窗口上限
+        window = max(30.0, float(getattr(config, "billing_window_seconds", 90) or 90))
+        fractions = (1 / 12, 1 / 6, 1 / 4, 1 / 2)
+        delays = tuple(max(1.0, round(window * fraction, 1)) for fraction in fractions)
+        attempts = len(delays)
         for attempt in range(max(1, attempts)):
             try:
                 await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
@@ -1778,9 +1789,23 @@ def create_openai_router(
                 return
             except Exception:
                 logger.debug("billing lookup failed", exc_info=True)
+        # 60 秒窗口内一直没拿到账单：按账号最近单价估算，避免文本通道留空
+        if prompt_tokens > 0 and account_id:
+            cached, credits = api_keys.estimate_credits(account_id, prompt_tokens)
+            if credits > 0:
+                api_keys.attach_billing(
+                    request_id,
+                    cached_tokens=min(cached, prompt_tokens),
+                    credits=credits,
+                    estimated=True,
+                )
 
     def _schedule_billing(
-        token: str, session_id: str, request_id: str, prompt_tokens: int = 0
+        token: str,
+        session_id: str,
+        request_id: str,
+        prompt_tokens: int = 0,
+        account_id: str = "",
     ) -> None:
         """后台补查账单；只在有会话 id 的成功请求上做。"""
 
@@ -1788,7 +1813,7 @@ def create_openai_router(
             return
         try:
             asyncio.get_running_loop().create_task(
-                _lookup_billing(token, session_id, request_id, prompt_tokens)
+                _lookup_billing(token, session_id, request_id, prompt_tokens, account_id)
             )
         except RuntimeError:
             pass
@@ -2130,6 +2155,14 @@ def create_openai_router(
         # 本轮的原生状态。空响应重试时每次重新构造，避免上一轮的
         # task_id / history_ids / pending 混进新一轮。
         turn = native_agent.NativeTurn(**turn_args)
+        # 诊断：这一轮账单按哪个 id 查，出问题时可据此直接问上游
+        logger.info(
+            "native billing target: usage=%s conversation=%s session=%s path=%s",
+            turn.usage_id,
+            turn.conversation_id,
+            turn.session_id,
+            path,
+        )
 
         # 账单基线查询与账号节流并行，基本不增加请求延迟。
         gate_state = {"entered": False}
@@ -2143,7 +2176,7 @@ def create_openai_router(
             await asyncio.gather(
                 enter_gate(),
                 native_billing_tracker.before(
-                    turn.usage_id, secrets.token, request_id
+                    turn.usage_id, secrets.token, request_id, record.id, payload.model
                 ),
             )
         except BaseException:
@@ -2984,6 +3017,7 @@ def create_openai_router(
                                 (result.get("usage") or {}).get("prompt_tokens")
                                 or 0
                             ),
+                            record.id,
                         )
                     return JSONResponse(result, headers={"X-Request-Id": request_id})
 
@@ -3134,6 +3168,7 @@ def create_openai_router(
                                         )
                                         or 0
                                     ),
+                                    record.id,
                                 )
 
                 headers = {

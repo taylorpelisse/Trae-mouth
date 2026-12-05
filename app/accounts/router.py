@@ -131,30 +131,42 @@ class AccountRouter:
             )
             for record in records
         }
-        available = [
-            record
-            for record in records
-            if inflight.get(record.id, 0) < capacities[record.id]
-        ]
-        pool = available or records
-        # 临期优先：只在需要重新选号时生效，粘性与工具续轮在上面已经返回，
-        # 因此不会为了先花临期积分而打断已绑定会话的缓存。
-        if self.prefer_expiring:
-            expiring = self.store.expiring_accounts(self.expiring_window)
-            soon = [
-                (expiring[record.id], record)
-                for record in pool
-                if record.id in expiring
-            ]
-            if soon:
-                soonest = min(expire for expire, _record in soon)
-                pool = [record for expire, record in soon if expire == soonest]
-        minimum = min(inflight.get(record.id, 0) for record in pool)
-        ordered = pool[cursor % len(pool) :] + pool[: cursor % len(pool)]
-        chosen = next(
-            record for record in ordered if inflight.get(record.id, 0) == minimum
+        balances = self.store.credit_balances()
+        expiring = (
+            self.store.expiring_accounts(self.expiring_window)
+            if self.prefer_expiring
+            else {}
         )
-        index = records.index(chosen)
+        index_of = {record.id: index for index, record in enumerate(records)}
+        total = len(records)
+
+        def rank(record: AccountRecord) -> tuple:
+            """新对话的选号优先级：临期最近 → 积分最多 → 并发最少 → 轮转顺序。"""
+
+            expire_at = expiring.get(record.id)
+            # 有临期积分的账号排前面，到期越早越优先；没有临期包的排后面
+            expiry_key = (0, expire_at) if expire_at else (1, 0)
+            balance = balances.get(record.id)
+            # 积分越多越优先；没有余额记录的按 0 处理
+            credit_key = -(float(balance) if balance is not None else 0.0)
+            load_key = inflight.get(record.id, 0)
+            # 前三项都相同时按游标顺序，避免每次都落在同一批账号上
+            offset = (index_of[record.id] - cursor) % total if total else 0
+            return (expiry_key, credit_key, load_key, offset)
+
+        ordered = sorted(records, key=rank)
+        # 并发已满的账号直接排除；全都满时退回当前最空闲的账号，避免整站无号可用
+        chosen = next(
+            (
+                record
+                for record in ordered
+                if inflight.get(record.id, 0) < capacities[record.id]
+            ),
+            None,
+        )
+        if chosen is None:
+            chosen = min(ordered, key=lambda record: inflight.get(record.id, 0))
+        index = index_of[chosen.id]
         with self._lock:
             self._cursors[scope] = (index + 1) % max(1, len(records))
         return chosen

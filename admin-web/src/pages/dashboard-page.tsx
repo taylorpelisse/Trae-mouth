@@ -476,6 +476,7 @@ export function DashboardPage() {
                       contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
                       labelStyle={CHART_TOOLTIP_LABEL_STYLE}
                       itemStyle={CHART_TOOLTIP_ITEM_STYLE}
+                      formatter={(value) => formatNumber(value)}
                     />
                     <Area
                       type="monotone"
@@ -643,6 +644,7 @@ export function DashboardPage() {
                     contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
                     labelStyle={CHART_TOOLTIP_LABEL_STYLE}
                     itemStyle={CHART_TOOLTIP_ITEM_STYLE}
+                    formatter={(value) => formatNumber(value)}
                   />
                   <Line
                     yAxisId="tokens"
@@ -685,7 +687,13 @@ export function DashboardPage() {
               <Hint label="只统计账单已回查的请求">
                 <span>
                   缓存命中{" "}
-                  <span className="font-medium tabular-nums text-ink">
+                  <span
+                    className={
+                      usageCacheRate < 90
+                        ? "font-medium tabular-nums text-warning"
+                        : "font-medium tabular-nums text-ink"
+                    }
+                  >
                     {usageCacheRate.toFixed(1)}%
                   </span>
                 </span>
@@ -747,6 +755,7 @@ export function DashboardPage() {
                     contentStyle={CHART_TOOLTIP_CONTENT_STYLE}
                     labelStyle={CHART_TOOLTIP_LABEL_STYLE}
                     itemStyle={CHART_TOOLTIP_ITEM_STYLE}
+                    formatter={(value) => formatNumber(value)}
                   />
                   <Line
                     type="monotone"

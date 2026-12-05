@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import datetime as dt
 import ipaddress
+import json
+import math
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -9,7 +12,13 @@ from .db import Database
 from .security import hash_token, new_token, now_ts
 
 # 调用日志只保留最近这么多条
-USAGE_EVENT_LIMIT = 2000
+USAGE_EVENT_LIMIT = 10000
+
+# 估算公式：积分 = 倍率 × (未缓存输入×a + 缓存输入×b + 输出×c) × 1e-6
+# 初值来自实测：deepseek-v4-flash 未缓存约 570 积分/百万 token/每倍倍率；
+# 缓存约为未缓存的 2–3%；输出按输入的约 3 倍。后台会按真实账单校准。
+ESTIMATE_DEFAULTS = {"a": 570.0, "b": 14.0, "c": 1600.0}
+_COST_CACHE: dict[str, Any] = {"at": 0.0, "path": "", "map": {}}
 
 
 @dataclass
@@ -132,6 +141,272 @@ def _normalize_accounts(value: Any) -> str:
         if account_id and account_id not in seen:
             seen.append(account_id)
     return ",".join(seen)
+
+
+def _model_costs(db: Any, ttl: float = 600.0) -> dict[str, float]:
+    """模型目录里的计费倍率（usage_cost），带短期缓存。"""
+
+    path = str(getattr(db, "path", ""))
+    if (
+        _COST_CACHE["map"]
+        and _COST_CACHE["path"] == path
+        and time.time() - float(_COST_CACHE["at"] or 0.0) < ttl
+    ):
+        return _COST_CACHE["map"]
+    costs: dict[str, float] = {}
+    try:
+        with db.read() as conn:
+            row = conn.execute(
+                "SELECT payload FROM model_catalog_snapshot WHERE scope = 'ide'"
+            ).fetchone()
+        payload = json.loads(row["payload"]) if row and row["payload"] else {}
+        for group in (payload.get("groups") or {}).values():
+            for model in group.get("models") or []:
+                name = str(model.get("config_name") or "").lower()
+                value = model.get("usage_cost")
+                if name and isinstance(value, (int, float)):
+                    costs[name] = max(costs.get(name, 0.0), float(value))
+    except Exception:
+        costs = {}
+    _COST_CACHE.update({"at": time.time(), "path": path, "map": costs})
+    return costs
+
+
+def estimate_coefficients(db: Any) -> dict[str, float]:
+    """当前使用的估算系数；没有校准过就用实测初值。"""
+
+    result = dict(ESTIMATE_DEFAULTS)
+    try:
+        raw = db.get_setting("billing:estimate_coef")
+        data = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        for key in result:
+            value = data.get(key)
+            if isinstance(value, (int, float)) and float(value) >= 0:
+                result[key] = float(value)
+    return result
+
+
+def _account_cache_ratio(db: Any, account_id: str) -> float:
+    """账号最近的缓存命中比例，用来估缓存 token 数。"""
+
+    with db.read() as conn:
+        row = conn.execute(
+            "SELECT SUM(cached_tokens) AS cached, SUM(prompt_tokens) AS prompt "
+            "FROM (SELECT cached_tokens, prompt_tokens FROM usage_events "
+            "WHERE account_id = ? AND billing_ok = 1 AND billing_type = 'bill' "
+            "AND prompt_tokens > 0 ORDER BY id DESC LIMIT 200)",
+            (account_id,),
+        ).fetchone()
+    total = float(row["prompt"] or 0)
+    if total <= 0:
+        return 0.0
+    return min(1.0, max(0.0, float(row["cached"] or 0.0) / total))
+
+
+def estimate_credits_for(
+    db: Any,
+    account_id: str,
+    prompt_tokens: int,
+    *,
+    model: str = "",
+    completion_tokens: int = 0,
+    cached_tokens: Optional[int] = None,
+) -> tuple[int, float]:
+    """估算积分与缓存 token。
+
+    优先用「模型倍率 ×（未缓存输入/缓存输入/输出）」线性公式；模型不在目录
+    或没有倍率时退回按账号最近真实账单的平均单价。
+    """
+
+    prompt = max(0, int(prompt_tokens or 0))
+    if prompt <= 0:
+        return 0, 0.0
+    ratio = _account_cache_ratio(db, account_id)
+    cached = (
+        min(prompt, max(0, int(cached_tokens)))
+        if cached_tokens is not None
+        else min(prompt, int(round(prompt * ratio)))
+    )
+    cost = _model_costs(db).get(str(model or "").strip().lower())
+    if cost and cost > 0:
+        coef = estimate_coefficients(db)
+        uncached = max(0.0, prompt - cached)
+        credits = cost * (
+            coef["a"] * uncached
+            + coef["b"] * cached
+            + coef["c"] * max(0, int(completion_tokens or 0))
+        ) * 1e-6
+        if credits > 0:
+            return cached, round(credits, 4)
+
+    def rates(conn: Any, where: str, args: tuple) -> tuple[float, float]:
+        row = conn.execute(
+            f"SELECT SUM(credits) AS credits, SUM(cached_tokens) AS cached, "
+            f"SUM(prompt_tokens) AS prompt FROM (SELECT credits, cached_tokens, "
+            f"prompt_tokens FROM usage_events WHERE {where} AND billing_ok = 1 "
+            f"AND billing_type = 'bill' AND prompt_tokens > 0 ORDER BY id DESC LIMIT 200)",
+            args,
+        ).fetchone()
+        total = float(row["prompt"] or 0)
+        if total <= 0:
+            return 0.0, 0.0
+        return (
+            max(0.0, float(row["credits"] or 0.0)) / total,
+            min(1.0, max(0.0, float(row["cached"] or 0.0)) / total),
+        )
+
+    with db.read() as conn:
+        credit_rate, cache_rate = rates(conn, "account_id = ?", (account_id,))
+        if credit_rate <= 0:
+            credit_rate, cache_rate = rates(conn, "1 = 1", ())
+    if credit_rate <= 0:
+        return 0, 0.0
+    cached = min(prompt, int(round(prompt * cache_rate)))
+    return cached, round(prompt * credit_rate, 4)
+
+
+def calibrate_estimate_coefficients(
+    db: Any, *, min_rows: int = 30, lookback: int = 500
+) -> dict[str, Any]:
+    """用文本通道的真实账单拟合 a/b/c，结果写入 settings 供估算使用。
+
+    只取 prompt ≥ 5000 的行：小额请求的积分被上游四舍五入到 0.01，
+    用来拟合会把系数带偏。
+    """
+
+    costs = _model_costs(db, ttl=0.0)
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT model, prompt_tokens, cached_tokens, completion_tokens, credits "
+            "FROM usage_events WHERE billing_type = 'bill' AND billing_ok = 1 "
+            "AND transport IN ('', 'raw') AND prompt_tokens >= 5000 AND credits > 0 "
+            "ORDER BY id DESC LIMIT ?",
+            (int(lookback),),
+        ).fetchall()
+    samples = []
+    for row in rows:
+        factor = costs.get(str(row["model"] or "").lower())
+        if not factor:
+            continue
+        prompt = float(row["prompt_tokens"])
+        cached = min(prompt, float(row["cached_tokens"] or 0))
+        output = float(row["completion_tokens"] or 0)
+        samples.append(
+            (
+                factor * (prompt - cached),
+                factor * cached,
+                factor * output,
+                float(row["credits"]) * 1e6,
+            )
+        )
+    if len(samples) < min_rows:
+        return {"updated": False, "rows": len(samples), "reason": "样本不足"}
+
+    # 正规方程 3x3：min Σ(a·x1 + b·x2 + c·x3 - y)²
+    matrix = [[0.0] * 3 for _ in range(3)]
+    vector = [0.0] * 3
+    for x1, x2, x3, y in samples:
+        x = (x1, x2, x3)
+        for i in range(3):
+            vector[i] += x[i] * y
+            for j in range(3):
+                matrix[i][j] += x[i] * x[j]
+    aug = [matrix[i][:] + [vector[i]] for i in range(3)]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[pivot] = aug[pivot], aug[col]
+        if abs(aug[col][col]) < 1e-9:
+            return {"updated": False, "rows": len(samples), "reason": "样本不具区分度"}
+        for r in range(3):
+            if r == col:
+                continue
+            f = aug[r][col] / aug[col][col]
+            for c in range(col, 4):
+                aug[r][c] -= f * aug[col][c]
+    a, b, c = (aug[i][3] / aug[i][i] for i in range(3))
+    # 夹到合理范围：未缓存单价 50–5000、缓存不高于未缓存、输出不高于 20 倍输入
+    a = min(5000.0, max(50.0, a))
+    b = min(a, max(0.0, b))
+    c = min(a * 20, max(0.0, c))
+    coef = {"a": round(a, 4), "b": round(b, 4), "c": round(c, 4)}
+    db.set_setting("billing:estimate_coef", json.dumps(coef))
+
+    errors = []
+    for x1, x2, x3, y in samples:
+        predicted = (coef["a"] * x1 + coef["b"] * x2 + coef["c"] * x3) / 1e6
+        actual = y / 1e6
+        if actual > 0 and predicted > 0:
+            errors.append(abs(predicted - actual) / actual)
+    errors.sort()
+    median = errors[len(errors) // 2] if errors else 0.0
+    within20 = sum(1 for e in errors if e <= 0.2) / len(errors) if errors else 0.0
+    return {
+        "updated": True,
+        "rows": len(samples),
+        "coef": coef,
+        "median_error": round(median * 100, 1),
+        "within_20pct": round(within20 * 100, 1),
+    }
+
+
+def estimate_stale_credits(db: Any, *, older_than: int = 90, limit: int = 500) -> int:
+    """兜底：把超过 ``older_than`` 秒仍未结算的成功请求按估算补上。"""
+
+    cutoff = now_ts() - max(0, int(older_than))
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT id, request_id, account_id, model, prompt_tokens, cached_tokens, "
+            "completion_tokens, date(created_at, 'unixepoch', 'localtime') AS day "
+            "FROM usage_events WHERE billing_type = 'unknown' AND status = 200 "
+            "AND prompt_tokens > 0 AND created_at <= ? ORDER BY id LIMIT ?",
+            (cutoff, int(limit)),
+        ).fetchall()
+    if not rows:
+        return 0
+    cache: dict[tuple, tuple[int, float]] = {}
+    updates = []
+    for row in rows:
+        account_id = str(row["account_id"] or "")
+        prompt = int(row["prompt_tokens"] or 0)
+        stored_cached = int(row["cached_tokens"] or 0)
+        key = (account_id, prompt, str(row["model"] or ""), int(row["completion_tokens"] or 0),
+               stored_cached or None)
+        if key not in cache:
+            cache[key] = estimate_credits_for(
+                db,
+                account_id,
+                prompt,
+                model=str(row["model"] or ""),
+                completion_tokens=int(row["completion_tokens"] or 0),
+                cached_tokens=stored_cached or None,
+            )
+        cached, credits = cache[key]
+        if credits <= 0:
+            continue
+        updates.append((cached, credits, int(row["id"]), str(row["day"])))
+    if not updates:
+        return 0
+    now = now_ts()
+    with db.tx() as conn:
+        for cached, credits, row_id, day in updates:
+            conn.execute(
+                "UPDATE usage_events SET cached_tokens = ?, credits = ?, "
+                "billing_type = 'estimated' WHERE id = ?",
+                (cached, credits, row_id),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO usage_daily(day, updated_at) VALUES(?, ?)",
+                (day, now),
+            )
+            conn.execute(
+                "UPDATE usage_daily SET credits = credits + ?, "
+                "cached_tokens = cached_tokens + ? WHERE day = ?",
+                (credits, cached, day),
+            )
+    return len(updates)
 
 
 class ApiKeyStore:
@@ -399,14 +674,40 @@ class ApiKeyStore:
                 (USAGE_EVENT_LIMIT,),
             )
 
+    def estimate_credits(
+        self,
+        account_id: str,
+        prompt_tokens: int,
+        *,
+        model: str = "",
+        completion_tokens: int = 0,
+        cached_tokens: Optional[int] = None,
+    ) -> tuple[int, float]:
+        """上游不给按轮账单时的估算值；实现见模块级 estimate_credits_for。"""
+
+        return estimate_credits_for(
+            self.db,
+            account_id,
+            prompt_tokens,
+            model=model,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+        )
+
     def attach_billing(
-        self, request_id: str, *, cached_tokens: int = 0, credits: float = 0.0
+        self,
+        request_id: str,
+        *,
+        cached_tokens: int = 0,
+        credits: float = 0.0,
+        estimated: bool = False,
     ) -> None:
         """把账单回查的结果补到已记录的那条用量上。
 
         同时标记 billing_ok：命中率统计只算查到的行，否则"查不到"会被
         当成"没命中"，把整体命中率拉低。每日汇总按增量同步修正，
-        重复回查也不会重复计数。
+        重复回查也不会重复计数。``estimated`` 表示上游没给出按轮账单、
+        按账号最近单价折算出来的值：记为 estimated，不计入命中率分母。
         """
 
         if not request_id:
@@ -429,13 +730,19 @@ class ApiKeyStore:
             was_billed = bool(int(row["billing_ok"] or 0))
             conn.execute(
                 "UPDATE usage_events SET cached_tokens = ?, credits = ?, "
-                "billing_ok = 1, billing_type = 'bill' WHERE request_id = ?",
-                (new_cached, new_credits, request_id),
+                "billing_ok = ?, billing_type = ? WHERE request_id = ?",
+                (
+                    new_cached,
+                    new_credits,
+                    0 if estimated else 1,
+                    "estimated" if estimated else "bill",
+                    request_id,
+                ),
             )
             billed_cached = 0
             billed_prompt = 0
             billed_count = 0
-            if prompt > 0:
+            if prompt > 0 and not estimated:
                 if was_billed:
                     # 已经计过一次，只补差额
                     billed_cached = delta_cached

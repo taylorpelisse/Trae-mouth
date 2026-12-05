@@ -4,7 +4,7 @@ import { Boxes, RefreshCw, Search } from "lucide-react";
 import { toast } from "sonner";
 import { apiGet } from "../lib/api";
 import type { AdminModel, MaintenanceStatus, ModelHealthState } from "../lib/types";
-import { formatContext } from "../lib/format";
+import { formatContext, formatFullNumber } from "../lib/format";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { CopyButton } from "../components/ui/copy-button";
@@ -439,7 +439,7 @@ export function ModelsPage() {
                       {model.usage_cost ? (
                         <span className="inline-flex items-center justify-center gap-1">
                           <span className="-translate-y-[1.5px]">x</span>
-                          <span>{model.usage_cost}</span>
+                          <span>{formatFullNumber(model.usage_cost)}</span>
                         </span>
                       ) : (
                         "—"

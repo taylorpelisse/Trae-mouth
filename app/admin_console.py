@@ -172,6 +172,8 @@ def create_admin_console_router(
             # 原生通道瞬时故障（连接失败、5xx、4011）的重试次数，0 表示不重试
             "native_retries": config.native_retries,
             "first_token_timeout": config.first_token_timeout,
+            "billing_window_seconds": config.billing_window_seconds,
+            "billing_scan_seconds": config.billing_scan_seconds,
             "session_sticky_ttl": config.conversation_affinity_ttl,
             "token_refresh_enabled": True,
             "token_refresh_margin": config.refresh_window,
@@ -999,6 +1001,8 @@ def create_admin_console_router(
             "native_interval",
             "native_retries",
             "first_token_timeout",
+            "billing_window_seconds",
+            "billing_scan_seconds",
             "model_catalog_ttl",
             "refresh_interval",
             "reasoning_as_content",
@@ -1036,6 +1040,8 @@ def create_admin_console_router(
             "account_cooldown_seconds",
             "account_failover_limit",
             "first_token_timeout",
+            "billing_window_seconds",
+            "billing_scan_seconds",
             "model_catalog_ttl",
             "refresh_interval",
             "max_request_bytes",
@@ -1134,6 +1140,14 @@ def create_admin_console_router(
             elif key == "first_token_timeout":
                 config.first_token_timeout = max(10, min(600, int(value)))
                 values[key] = config.first_token_timeout
+            elif key == "billing_window_seconds":
+                # 账单结算窗口：原生轮询与文本补查的总等待秒数
+                config.billing_window_seconds = max(30, min(900, int(value)))
+                values[key] = config.billing_window_seconds
+            elif key == "billing_scan_seconds":
+                # 兜底扫描间隔：多久扫一次长期未结算的成功请求
+                config.billing_scan_seconds = max(15, min(600, int(value)))
+                values[key] = config.billing_scan_seconds
             elif key == "model_catalog_ttl":
                 number = max(10, int(value))
                 config.model_catalog_ttl = number
@@ -1243,6 +1257,8 @@ def create_admin_console_router(
             "native_retries",
             "account_rotation_credit_share",
             "first_token_timeout",
+            "billing_window_seconds",
+            "billing_scan_seconds",
             "model_catalog_ttl",
             "refresh_interval",
             "reasoning_as_content",

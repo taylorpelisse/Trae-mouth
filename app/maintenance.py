@@ -583,6 +583,29 @@ class AccountMaintenance:
         """定时调用：到点的任务跑一轮。返回这次启动了哪些任务。"""
         now = now or dt.datetime.now()
         self.refresher.clear_expired_cooldowns()
+        # 按设置扫描长期未结算的成功请求：默认每 60 秒一次，超过结算窗口就估算
+        try:
+            scan_seconds = int(getattr(self.config, "billing_scan_seconds", 60) or 60)
+            window_seconds = int(getattr(self.config, "billing_window_seconds", 90) or 90)
+            if now.timestamp() - float(getattr(self, "_last_billing_scan", 0.0)) >= scan_seconds:
+                self._last_billing_scan = now.timestamp()
+                from .api_keys import estimate_stale_credits
+
+                count = estimate_stale_credits(self.db, older_than=window_seconds)
+                if count:
+                    logger.info("estimated credits for %s stale request(s)", count)
+        except Exception:
+            logger.debug("estimate stale credits failed", exc_info=True)
+        # 每小时用真实账单校准一次估算系数（样本不足时自动跳过）
+        try:
+            if now.timestamp() - float(getattr(self, "_last_coef_fit", 0.0)) >= 3600:
+                self._last_coef_fit = now.timestamp()
+                from .api_keys import calibrate_estimate_coefficients
+
+                result = calibrate_estimate_coefficients(self.db)
+                logger.info("estimate coefficients: %s", result)
+        except Exception:
+            logger.debug("estimate calibration failed", exc_info=True)
         state = self._today_state(now)
         started: list[str] = []
         for job in SCHEDULED_JOBS:

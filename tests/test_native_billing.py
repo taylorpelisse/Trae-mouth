@@ -15,7 +15,7 @@ def make_tracker(totals: list[dict | None], seen: list[tuple[str, int, float]]):
 
     tracker = NativeBillingTracker(
         fetch,
-        lambda request_id, cached, credits: seen.append(
+        lambda request_id, cached, credits, estimated=False: seen.append(
             (request_id, cached, credits)
         ),
         poll_interval=999,
@@ -69,7 +69,7 @@ def test_poll_settles_without_next_request() -> None:
     seen: list[tuple[str, int, float]] = []
     tracker = NativeBillingTracker(
         _poll_fetch,
-        lambda request_id, cached, credits: seen.append(
+        lambda request_id, cached, credits, estimated=False: seen.append(
             (request_id, cached, credits)
         ),
         poll_interval=0.01,
@@ -97,7 +97,7 @@ def test_poll_uses_longer_timeout_for_slow_settlement() -> None:
 
     tracker = NativeBillingTracker(
         slow_fetch,
-        lambda request_id, cached, credits: seen.append(
+        lambda request_id, cached, credits, estimated=False: seen.append(
             (request_id, cached, credits)
         ),
         poll_interval=0.01,
@@ -114,6 +114,34 @@ def test_poll_uses_longer_timeout_for_slow_settlement() -> None:
 
     asyncio.run(run())
     assert seen == [("r1", 80, 0.1)]
+
+
+def test_timeout_falls_back_to_estimate() -> None:
+    """上游一直不给增量时，按估算值落账并标记 estimated。"""
+
+    seen: list[tuple[str, int, float, bool]] = []
+
+    async def flat_fetch(token: str, session_id: str):
+        return {"input_tokens": 0, "cached_tokens": 0, "credits": 0.0}
+
+    tracker = NativeBillingTracker(
+        flat_fetch,
+        lambda request_id, cached, credits, estimated=False: seen.append(
+            (request_id, cached, credits, estimated)
+        ),
+        poll_interval=0.01,
+        poll_timeout=0.05,
+        estimate=lambda account_id, prompt, model: (int(prompt * 0.9), round(prompt * 0.001, 4)),
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1", "account-1")
+        await tracker.after("session", "r1", 1000)
+        await asyncio.sleep(0.2)
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 900, 1.0, True)]
 
 
 _calls = 0

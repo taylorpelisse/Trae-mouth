@@ -181,6 +181,45 @@ def test_extract_plan_and_balance() -> None:
     assert maintenance_module.read_balance({"total_balance": True}) is None
 
 
+def test_estimate_uses_model_multiplier(config, env) -> None:
+    """估算优先用模型倍率 ×（未缓存/缓存/输出），模型没有倍率才退回账号均价。"""
+
+    import json
+
+    from app import api_keys as ak
+
+    db = env.app.state.db
+    payload = {
+        "groups": {
+            "ide": {
+                "models": [
+                    {"config_name": "test-m", "usage_cost": 0.2},
+                    {"config_name": "no-cost"},
+                ]
+            }
+        }
+    }
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO model_catalog_snapshot(scope, payload, fetched_at) "
+            "VALUES('ide', ?, 0)",
+            (json.dumps(payload),),
+        )
+    ak._COST_CACHE.update({"at": 0.0, "path": "", "map": {}})
+    cached, credits = ak.estimate_credits_for(
+        db, "acc-1", 1_000_000, model="test-m", cached_tokens=0
+    )
+    assert (cached, credits) == (0, 114.0)
+    # 缓存按低单价折算：50 万缓存 + 50 万未缓存
+    cached, credits = ak.estimate_credits_for(
+        db, "acc-1", 1_000_000, model="test-m", cached_tokens=500_000
+    )
+    assert cached == 500_000
+    assert abs(credits - 58.4) < 0.01
+    # 没有倍率的模型走账号均价兜底；账号没有样本时返回 0
+    assert ak.estimate_credits_for(db, "acc-1", 1_000_000, model="no-cost") == (0, 0.0)
+
+
 def test_credit_job_updates_cache_and_plan(config, env) -> None:
     account_id = env.add("user-1")
     env.app.state.accounts.update_profile(account_id, plan="Free")

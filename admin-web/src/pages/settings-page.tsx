@@ -650,6 +650,26 @@ export function SettingsPage() {
               />
             </div>
           </SectionCard>
+
+          <SectionCard
+            title="账单结算"
+            description="上游多久没给账单就按模型倍率估算；两项都按秒填"
+          >
+            <div className="grid grid-cols-2 gap-3">
+              <NumberField
+                label="结算窗口（秒）"
+                hint="原生轮询与文本补查的总等待，超过后按估算落账并标 ≈"
+                value={values.billing_window_seconds}
+                onChange={(value) => setField("billing_window_seconds", value)}
+              />
+              <NumberField
+                label="估算扫描间隔（秒）"
+                hint="后台多久扫一次超过窗口仍未结算的成功请求"
+                value={values.billing_scan_seconds}
+                onChange={(value) => setField("billing_scan_seconds", value)}
+              />
+            </div>
+          </SectionCard>
           </>
           ) : null}
 

@@ -285,7 +285,7 @@ class AccountStore:
         with self.db.read() as conn:
             rows = conn.execute(
                 "SELECT account_id, MIN(expire_at) AS expire_at FROM credit_packs "
-                "WHERE expire_at > ? AND expire_at <= ? "
+                "WHERE expire_at > ? AND expire_at <= ? AND remaining > 0 "
                 "GROUP BY account_id",
                 (now, now + max(0, int(window))),
             ).fetchall()

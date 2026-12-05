@@ -19,7 +19,10 @@ logger = logging.getLogger(__name__)
 ZERO = {"input_tokens": 0, "cached_tokens": 0, "credits": 0.0}
 
 Fetch = Callable[[str, str], Awaitable[Optional[dict[str, Any]]]]
-Inject = Callable[[str, int, float], None]
+# 回调参数：request_id、缓存 token、积分、是否估算
+Inject = Callable[[str, int, float, bool], None]
+# 上游不再给出增量时的估算：账号 + 本轮 prompt + 模型 → (缓存 token, 积分)
+Estimate = Callable[[str, int, str], tuple[int, float]]
 
 
 @dataclass
@@ -33,6 +36,8 @@ class Round:
 class State:
     session_id: str
     token: str
+    account_id: str = ""
+    model: str = ""
     rounds: list[Round] = field(default_factory=list)
     floor: dict[str, Any] = field(default_factory=lambda: dict(ZERO))
     updated_at: float = field(default_factory=time.time)
@@ -47,17 +52,25 @@ class NativeBillingTracker:
         fetch: Fetch,
         inject: Inject,
         *,
-        poll_interval: float = 1.2,
+        poll_interval: float = 1.5,
         settle_grace: float = 12.0,
-        poll_timeout: float = 60.0,
+        # 正常结算几十秒内到账；超大会话是上游封顶、等再久也没有增量，
+        # 60 秒后仍无增量就按估算落账，别白等也别一直显示「—」。
+        poll_timeout: float = 90.0,
         # 基线查询挡在每轮请求前面，只给很短的时间：查不到就用上次轮询
         # 的总量当基线，差量留给后台 _poll 补，不能拖慢首字。
         fetch_timeout: float = 0.8,
         # 后台轮询不受首字影响，给足时间：大上下文（几十万 token）的账单
         # 往往要几秒才出来，按首字那种短超时会一直查不到、最后记成未结算。
         poll_fetch_timeout: float = 10.0,
+        # 上游对超大会话不再给出按轮增量时，用账号最近单价折算；不需要估算可不传
+        estimate: Optional[Estimate] = None,
+        # 窗口秒数可在运行时由设置改变；不传就用 poll_timeout
+        timeout_provider: Optional[Callable[[], float]] = None,
     ) -> None:
         self.fetch = fetch
+        self.estimate = estimate
+        self.timeout_provider = timeout_provider
         self.inject = inject
         self.poll_interval = poll_interval
         self.settle_grace = settle_grace
@@ -69,12 +82,20 @@ class NativeBillingTracker:
 
     # -- state ---------------------------------------------------------
 
-    def _state(self, session_id: str, token: str) -> State:
+    def _state(
+        self, session_id: str, token: str, account_id: str = "", model: str = ""
+    ) -> State:
         state = self._states.get(session_id)
         if state is None:
-            state = State(session_id=session_id, token=token)
+            state = State(
+                session_id=session_id, token=token, account_id=account_id, model=model
+            )
             self._states[session_id] = state
         state.token = token
+        if account_id:
+            state.account_id = account_id
+        if model:
+            state.model = model
         state.updated_at = time.time()
         return state
 
@@ -106,12 +127,19 @@ class NativeBillingTracker:
 
     # -- public --------------------------------------------------------
 
-    async def before(self, session_id: str, token: str, request_id: str) -> None:
+    async def before(
+        self,
+        session_id: str,
+        token: str,
+        request_id: str,
+        account_id: str = "",
+        model: str = "",
+    ) -> None:
         """请求发出前记录基线，并结算已经能确认的上一轮。"""
 
         if not session_id or not token:
             return
-        state = self._state(session_id, token)
+        state = self._state(session_id, token, account_id, model)
         async with self._lock(session_id):
             # 失败/中断的轮次没有 prompt，留着会阻塞后续结算
             state.rounds = [
@@ -134,6 +162,11 @@ class NativeBillingTracker:
             return
         state = self._states.get(session_id)
         if state is None:
+            logger.warning(
+                "native billing round lost: usage=%s request=%s (no baseline state)",
+                session_id,
+                request_id,
+            )
             return
         found = False
         async with self._lock(session_id):
@@ -144,6 +177,12 @@ class NativeBillingTracker:
                     break
         if found:
             self._ensure_poll(state)
+        else:
+            logger.warning(
+                "native billing round lost: usage=%s request=%s (round not registered)",
+                session_id,
+                request_id,
+            )
 
     async def close(self) -> None:
         for state in self._states.values():
@@ -197,6 +236,7 @@ class NativeBillingTracker:
                 item.request_id,
                 cached,
                 round(delta_credits * item.prompt_tokens / weight_total, 4),
+                False,
             )
         settled = {item.request_id for item in rounds}
         state.rounds = [
@@ -215,11 +255,13 @@ class NativeBillingTracker:
 
     async def _poll(self, state: State) -> None:
         started = time.monotonic()
+        last_totals: Optional[dict[str, Any]] = None
         while True:
             await asyncio.sleep(self.poll_interval)
             totals = await self._totals(state, self.poll_fetch_timeout)
             elapsed = time.monotonic() - started
             if totals:
+                last_totals = totals
                 async with self._lock(state.session_id):
                     expected = sum(
                         item.prompt_tokens for item in state.rounds
@@ -232,5 +274,34 @@ class NativeBillingTracker:
                         self._settle(state, totals, force=True)
                     if not state.rounds:
                         return
-            if elapsed >= self.poll_timeout:
+            window = self.poll_timeout
+            if self.timeout_provider is not None:
+                try:
+                    window = float(self.timeout_provider())
+                except Exception:
+                    window = self.poll_timeout
+            if elapsed >= window:
+                if state.rounds:
+                    # 上游对超大会话不再给出按轮增量：按账号最近单价估算，
+                    # 并在日志里标注，避免一直显示「—」。
+                    if self.estimate is not None and state.account_id:
+                        pending = [item for item in state.rounds if item.prompt_tokens > 0]
+                        for item in pending:
+                            cached, credits = self.estimate(
+                                state.account_id, item.prompt_tokens, state.model
+                            )
+                            self.inject(item.request_id, cached, credits, True)
+                        state.rounds = [
+                            item for item in state.rounds
+                            if item.prompt_tokens <= 0
+                        ]
+                    logger.info(
+                        "native billing unsettled: usage=%s rounds=%d prompt=%d "
+                        "delta_input=%s delta_credits=%s",
+                        state.session_id,
+                        len(state.rounds),
+                        sum(item.prompt_tokens for item in state.rounds),
+                        (last_totals or {}).get("input_tokens", 0) - state.floor["input_tokens"],
+                        (last_totals or {}).get("credits", 0.0) - state.floor["credits"],
+                    )
                 return

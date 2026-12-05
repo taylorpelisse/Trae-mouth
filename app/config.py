@@ -161,6 +161,10 @@ class Config:
     # 「工具结果 + 追加输入」。依赖 native_server_history；关掉即恢复整段重放。
     native_followup_history: bool = True
     first_token_timeout: int = 60
+    # 账单结算窗口：原生轮询与文本补查的总等待秒数，超过仍无账单就按估算落账
+    billing_window_seconds: int = 90
+    # 后台扫描间隔：多久扫一次长期未结算的成功请求并估算
+    billing_scan_seconds: int = 60
     stream_heartbeat: int = 15
     conversation_affinity_ttl: int = 7 * 86400
     account_failover_limit: int = 2
@@ -274,6 +278,8 @@ class Config:
                 "TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY", True
             ),
             first_token_timeout=_env_int("TRAE_MOUTH_FIRST_TOKEN_TIMEOUT", 60),
+            billing_window_seconds=_env_int("TRAE_MOUTH_BILLING_WINDOW", 90),
+            billing_scan_seconds=_env_int("TRAE_MOUTH_BILLING_SCAN", 60),
             stream_heartbeat=_env_int("TRAE_MOUTH_STREAM_HEARTBEAT", 15),
             conversation_affinity_ttl=_env_int(
                 "TRAE_MOUTH_CONVERSATION_AFFINITY_TTL", 7 * 86400

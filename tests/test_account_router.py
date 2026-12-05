@@ -173,6 +173,53 @@ def test_router_drops_stickiness_when_balance_exhausted(tmp_path) -> None:
     assert [router.choose().id for _ in range(3)] == [second] * 3
 
 
+def test_router_orders_expiry_then_credits_then_load(tmp_path) -> None:
+    store, first, second = make_store(tmp_path)
+    third, _ = store.add_manual(
+        token=make_jwt({"data": {"id": "user-3"}, "exp": 4102444800}),
+        user_id="user-3",
+        refresh_token="r3",
+        token_expires_at=int(time.time()) + 86400,
+        device=build_device(),
+    )
+    now = int(time.time())
+    with store.db.tx() as conn:
+        for account_id, balance in ((first, 500), (second, 900), (third.id, 300)):
+            conn.execute(
+                "INSERT INTO credit_balance(account_id, balance, updated_at) "
+                "VALUES(?,?,?)",
+                (account_id, balance, now),
+            )
+        # second 两天后到期、third 一天后到期；first 没有临期积分
+        conn.execute(
+            "INSERT INTO credit_packs(account_id, pack_id, name, remaining, "
+            "expire_at, updated_at) VALUES(?,?,?,?,?,?)",
+            (second, "p2", "签到奖励", 100, now + 2 * 86400, now),
+        )
+        conn.execute(
+            "INSERT INTO credit_packs(account_id, pack_id, name, remaining, "
+            "expire_at, updated_at) VALUES(?,?,?,?,?,?)",
+            (third.id, "p3", "签到奖励", 50, now + 86400, now),
+        )
+    router = AccountRouter(store, affinity_ttl=3600, cooldown=60, min_credits=100)
+
+    # 第一步看临期：third 最早到期，优先于积分更多的 second
+    assert router.choose().id == third.id
+    # third 并发占满后排除，选临期次早且积分最多的 second
+    router.acquire(third.id)
+    router.acquire(third.id)
+    assert router.choose().id == second
+
+    # 没有临期约束时按积分最多选；积分最多但并发满了也要让位
+    router.release(third.id)
+    router.release(third.id)
+    router.prefer_expiring = False
+    assert router.choose().id == second
+    router.acquire(second)
+    router.acquire(second)
+    assert router.choose().id == first
+
+
 def test_router_prefers_expiring_credits(tmp_path) -> None:
     store, first, second = make_store(tmp_path)
     router = AccountRouter(store, affinity_ttl=3600, cooldown=60)
