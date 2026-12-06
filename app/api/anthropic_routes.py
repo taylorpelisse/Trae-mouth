@@ -370,15 +370,42 @@ def estimate_tokens(body: Mapping[str, Any]) -> int:
 
 def _usage_payload(raw: Any) -> dict[str, Any]:
     usage = raw if isinstance(raw, Mapping) else {}
-    payload: dict[str, Any] = {
-        "input_tokens": int(usage.get("prompt_tokens") or 0),
-        "output_tokens": int(usage.get("completion_tokens") or 0),
-    }
+    prompt = int(usage.get("prompt_tokens") or 0)
+    cached = 0
+    for key in ("cache_read_input_tokens", "prompt_cache_hit_tokens"):
+        value = usage.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value > 0
+        ):
+            cached = max(cached, int(value))
     details = usage.get("prompt_tokens_details")
     if isinstance(details, Mapping):
-        cached = int(details.get("cached_tokens") or 0)
-        if cached > 0:
-            payload["cache_read_input_tokens"] = cached
+        value = details.get("cached_tokens")
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value > 0
+        ):
+            cached = max(cached, int(value))
+    cached = min(prompt, cached)
+    payload: dict[str, Any] = {
+        # Anthropic 的 input_tokens 只算未命中缓存的部分：
+        # 总输入 = input_tokens + cache_creation_input_tokens + cache_read_input_tokens
+        "input_tokens": max(0, prompt - cached),
+        "output_tokens": int(usage.get("completion_tokens") or 0),
+        "cache_creation_input_tokens": int(
+            usage.get("cache_creation_input_tokens") or 0
+        ),
+        "cache_read_input_tokens": cached,
+        "service_tier": "standard",
+    }
+    completion_details = usage.get("completion_tokens_details")
+    if isinstance(completion_details, Mapping):
+        thinking = completion_details.get("reasoning_tokens")
+        if isinstance(thinking, (int, float)) and thinking > 0:
+            payload["output_tokens_details"] = {"thinking_tokens": int(thinking)}
     return payload
 
 
@@ -432,7 +459,13 @@ class AnthropicStreamEncoder:
                         "content": [],
                         "stop_reason": None,
                         "stop_sequence": None,
-                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "service_tier": "standard",
+                        },
                     },
                 },
             )

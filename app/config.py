@@ -153,7 +153,9 @@ class Config:
     # 原生通道参数生成期间先下发调用头（工具名 + 空参数），避免客户端在
     # 这段时间完全空白。默认关闭：参数被截断时客户端会拿到一次空参调用。
     native_early_tool_header: bool = False
-    native_history_chars: int = 1200000
+    # 原生历史字符上限。0 = 按模型上下文自动推算（99.5% 折算成字符）；
+    # 显式设置时作为硬顶，用于临时压回旧行为。
+    native_history_chars: int = 0
     # 原生通道的服务端历史续聊：会话 id 固定、下一轮只发新消息 + history_id_list。
     # 默认关闭；实测通过前不要默认开启。
     native_server_history: bool = False
@@ -271,7 +273,7 @@ class Config:
                 "TRAE_MOUTH_NATIVE_EARLY_TOOL_HEADER", False
             ),
             native_history_chars=_env_int(
-                "TRAE_MOUTH_NATIVE_HISTORY_CHARS", 1200000
+                "TRAE_MOUTH_NATIVE_HISTORY_CHARS", 0
             ),
             native_server_history=_env_bool("TRAE_MOUTH_NATIVE_SERVER_HISTORY", False),
             native_followup_history=_env_bool(

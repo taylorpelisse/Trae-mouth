@@ -228,6 +228,7 @@ def render_messages(
     messages: Iterable[Mapping[str, Any]],
     limit: int = 0,
     image_refs: Optional[list[dict[str, Any]]] = None,
+    stats: Optional[dict[str, Any]] = None,
 ) -> str:
     """把 OpenAI 消息渲染成一段纯文本对话记录。
 
@@ -283,8 +284,14 @@ def render_messages(
         blocks.append(f"[{role}]\n{text}")
     kept = [block for block in blocks if block.strip()]
     joined = "\n\n".join(kept)
-    if limit > 0 and len(joined) > limit:
+    before = len(joined)
+    truncated = False
+    if limit > 0 and before > limit:
         joined = _truncate_blocks(kept, limit)
+        truncated = True
+    if stats is not None:
+        # 诊断用：裁剪前后的字符数，调用方据此记录是哪类会话在硬撑。
+        stats.update({"before": before, "after": len(joined), "truncated": truncated})
     return joined
 
 

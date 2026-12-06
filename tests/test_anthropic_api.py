@@ -323,7 +323,34 @@ def test_encoder_emits_anthropic_event_sequence() -> None:
         "partial_json": '{"city":"北京"}',
     }
     assert events[7][1]["delta"]["stop_reason"] == "tool_use"
-    assert events[7][1]["usage"] == {"input_tokens": 10, "output_tokens": 5}
+    assert events[7][1]["usage"] == {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "service_tier": "standard",
+    }
+
+
+def test_usage_payload_matches_anthropic_contract() -> None:
+    usage = anthropic_routes._usage_payload(
+        {
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 50,
+            "completion_tokens_details": {"reasoning_tokens": 120},
+        }
+    )
+    assert usage == {
+        # Anthropic 的输入只算未命中的部分，三层相加才等于总输入
+        "input_tokens": 200,
+        "output_tokens": 200,
+        "cache_creation_input_tokens": 50,
+        "cache_read_input_tokens": 800,
+        "service_tier": "standard",
+        "output_tokens_details": {"thinking_tokens": 120},
+    }
 
 
 def test_encoder_emits_error_event_and_stops() -> None:

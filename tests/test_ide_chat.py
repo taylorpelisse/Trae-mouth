@@ -1140,10 +1140,26 @@ def test_map_usage_recognizes_cached_aliases(raw, expected) -> None:
     # 上游各家的缓存字段名不统一，全部归一成 OpenAI 的
     # prompt_tokens_details.cached_tokens
     usage = ide_chat.map_usage(raw)
-    if expected:
-        assert usage["prompt_tokens_details"] == {"cached_tokens": expected}
-    else:
-        assert "prompt_tokens_details" not in usage
+    assert usage["prompt_tokens_details"] == {"cached_tokens": expected}
+    assert usage["prompt_cache_hit_tokens"] == expected
+    assert usage["prompt_cache_miss_tokens"] == 100 - expected
+
+
+def test_map_usage_passes_upstream_cache_fields_through() -> None:
+    """上游的缓存原始字段不再被白名单丢掉，值和名字都保留。"""
+
+    usage = ide_chat.map_usage(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "cache_read_input_tokens": 60,
+            "cache_creation_input_tokens": 5,
+        }
+    )
+    assert usage["cache_read_input_tokens"] == 60
+    assert usage["cache_creation_input_tokens"] == 5
+    assert usage["prompt_cache_hit_tokens"] == 60
+    assert usage["prompt_cache_miss_tokens"] == 40
 
 
 def test_stream_raw_converts_read_error_to_upstream_error() -> None:

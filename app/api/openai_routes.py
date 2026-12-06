@@ -341,6 +341,77 @@ def _requested_account_id(payload: ChatRequest, request: Request) -> str:
     return ""
 
 
+def _system_fingerprint(model: str) -> str:
+    """稳定的后端指纹：同一模型固定，客户端据此判断后端有没有换。"""
+
+    material = "trae-mouth:" + str(model or "").strip().lower()
+    return hashlib.sha1(material.encode("utf-8")).hexdigest()[:16]
+
+
+# 原生历史预算：目标线是模型输入上限的 99.5%，再按这条会话实测的「渲染
+# 字符 / prompt_tokens」换算成字符。正常由客户端先压缩，网关只在客户端
+# 没压、真的碰到硬上限时才兜底裁一次。
+_HISTORY_CONTEXT_SHARE = 0.995
+_HISTORY_RATIO_DEFAULT = 1.6
+_HISTORY_RATIO_MIN = 1.2
+_HISTORY_RATIO_MAX = 4.0
+_HISTORY_CHARS_CEILING = 4_000_000
+_HISTORY_DEFAULT_CONTEXT = 1_000_000
+# conversation_key -> (ratio, 更新时间)；只放内存，重启后回落到保守值
+_HISTORY_RATIOS: dict[str, tuple[float, float]] = {}
+# conversation_key -> (渲染字符数, 计划模式)，用于回填上面的比例
+_LAST_RENDER: dict[str, tuple[int, str]] = {}
+
+
+def _history_ratio(conversation_key: str) -> tuple[float, str]:
+    entry = _HISTORY_RATIOS.get(conversation_key)
+    if entry is not None:
+        ratio, updated = entry
+        if time.time() - updated <= 6 * 3600:
+            return ratio, "measured"
+    return _HISTORY_RATIO_DEFAULT, "default"
+
+
+def remember_history_ratio(
+    conversation_key: str, prompt_chars: int, prompt_tokens: int
+) -> None:
+    """用一轮整段重放的实测数据更新字符/token 比例。"""
+
+    if not conversation_key or prompt_chars <= 0 or prompt_tokens <= 0:
+        return
+    ratio = prompt_chars / prompt_tokens
+    ratio = min(_HISTORY_RATIO_MAX, max(_HISTORY_RATIO_MIN, ratio))
+    _HISTORY_RATIOS[conversation_key] = (ratio, time.time())
+
+
+def _history_char_budget(
+    config: Any, conversation_key: str, resolved: Any
+) -> tuple[int, float, str, int]:
+    """返回（字符预算、换算比例、比例来源、模型输入上限）。"""
+
+    entry: Mapping[str, Any] = {}
+    if isinstance(resolved, Mapping):
+        candidate = resolved.get("entry")
+        if isinstance(candidate, Mapping):
+            entry = candidate
+    context = int(
+        entry.get("prompt_max_tokens")
+        or entry.get("max_context")
+        or entry.get("context_window")
+        or 0
+    )
+    if context <= 0:
+        context = _HISTORY_DEFAULT_CONTEXT
+    ratio, source = _history_ratio(conversation_key)
+    budget = int(context * _HISTORY_CONTEXT_SHARE * ratio)
+    # 显式设置的环境变量当硬顶；默认 0 表示按上面的动态预算
+    configured = int(getattr(config, "native_history_chars", 0) or 0)
+    if configured > 0:
+        budget = min(budget, configured)
+    budget = max(4096, min(budget, _HISTORY_CHARS_CEILING))
+    return budget, ratio, source, context
+
+
 class OpenAIStreamTranslator:
     def __init__(
         self,
@@ -437,11 +508,13 @@ class OpenAIStreamTranslator:
             "object": "chat.completion.chunk",
             "created": self.created,
             "model": self.model,
+            "system_fingerprint": _system_fingerprint(self.model),
             "choices": [
                 {
                     "index": 0,
                     "delta": dict(delta),
                     "finish_reason": finish_reason,
+                    "logprobs": None,
                 }
             ],
         }
@@ -1153,11 +1226,13 @@ class OpenAIStreamTranslator:
             "object": "chat.completion",
             "created": self.created,
             "model": self.model,
+            "system_fingerprint": _system_fingerprint(self.model),
             "choices": [
                 {
                     "index": 0,
                     "message": self.message(),
                     "finish_reason": finish,
+                    "logprobs": None,
                 }
             ],
             "usage": self.usage,
@@ -1682,6 +1757,10 @@ def create_openai_router(
     ) -> None:
         payload = usage if isinstance(usage, Mapping) else {}
         prompt_tokens = int(payload.get("prompt_tokens") or 0)
+        # 下一轮起用这条会话真实的字符/token 比例算历史预算；只认整段重放
+        last_render = _LAST_RENDER.pop(conversation_key, None)
+        if last_render is not None and last_render[1] == "replay":
+            remember_history_ratio(conversation_key, last_render[0], prompt_tokens)
         completion_tokens = int(payload.get("completion_tokens") or 0)
         total_tokens = int(
             payload.get("total_tokens") or prompt_tokens + completion_tokens
@@ -2038,10 +2117,15 @@ def create_openai_router(
                         )
             else:
                 plan_reason = "server_history_disabled"
+            history_budget, history_ratio, history_source, history_context = (
+                _history_char_budget(config, conversation_key, resolved)
+            )
+            render_stats: dict[str, Any] = {}
             prompt = native_agent.render_messages(
                 replay_messages,
-                int(getattr(config, "native_history_chars", 0) or 0),
+                history_budget,
                 image_refs=history_images,
+                stats=render_stats,
             )
             # 历史图片的查看方式写在 view_image 的工具描述里，不再在 prompt 末尾
             # 追加说明段落：它紧贴用户消息，会被当成用户本轮输入的一部分。
@@ -2149,8 +2233,25 @@ def create_openai_router(
                 len(history_ids),
                 len(prompt),
                 "...[history truncated]..." in prompt,
-                int(getattr(config, "native_history_chars", 0) or 0),
+                history_budget,
             )
+            if render_stats.get("truncated"):
+                # 只在真的兜底裁剪时记一行：会话、预算、比例来源、裁前裁后
+                logger.info(
+                    "history trim: conv=%s model=%s context=%d budget=%d "
+                    "ratio=%.2f source=%s before=%d kept=%d msgs=%d",
+                    conversation_key[:8],
+                    payload.model,
+                    history_context,
+                    history_budget,
+                    history_ratio,
+                    history_source,
+                    render_stats.get("before", 0),
+                    render_stats.get("after", 0),
+                    len(payload.messages),
+                )
+            # 整段重放时的字符/token 比例可以回填；增量/锚点只发了尾巴，不能用
+            _LAST_RENDER[conversation_key] = (len(prompt), mode)
 
         # 本轮的原生状态。空响应重试时每次重新构造，避免上一轮的
         # task_id / history_ids / pending 混进新一轮。

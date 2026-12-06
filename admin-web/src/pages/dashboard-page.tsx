@@ -196,7 +196,8 @@ function healthQuery() {
         mode?: string;
       };
     },
-    refetchInterval: 5000,
+    refetchInterval: 2000,
+    refetchIntervalInBackground: true,
     staleTime: 0,
   };
 }
@@ -259,21 +260,23 @@ export function DashboardPage() {
   const usageTrendFade = useFadedValue(usageTrendRange);
   const creditFade = useFadedValue(creditRange);
 
+  // 仪表盘要实时：后台标签页也继续轮询，切回来时立刻补一次，不依赖窗口焦点
+  const LIVE = { refetchInterval: 2_000, refetchIntervalInBackground: true, staleTime: 0 } as const;
   const metrics = useQuery({
     queryKey: ["admin", "metrics", usageFade.shown],
     queryFn: () =>
       apiGet<DashboardMetrics>(`/metrics?range=${usageFade.shown}`, { silent: true }),
-    refetchInterval: 30_000,
+    ...LIVE,
   });
   const accounts = useQuery({
     queryKey: ["admin", "accounts"],
     queryFn: () => apiGet<{ ok: boolean; accounts: Account[] }>("/accounts"),
-    refetchInterval: 15_000,
+    ...LIVE,
   });
   const credits = useQuery({
     queryKey: ["admin", "credits"],
     queryFn: () => apiGet<CreditSummary>("/credits", { silent: true }),
-    refetchInterval: 60_000,
+    ...LIVE,
   });
   const creditHistory = useQuery({
     queryKey: ["admin", "credits", "history", creditFade.shown],
@@ -365,7 +368,7 @@ export function DashboardPage() {
     <>
       <PageHeader
         title="仪表盘"
-        description="账号健康与调用概览，0.5 秒自动刷新"
+        description="账号健康与调用概览，每 2 秒自动刷新"
         actions={
           <Button variant="outline" asChild>
             <Link to="/accounts">

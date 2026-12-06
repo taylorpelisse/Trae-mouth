@@ -2449,3 +2449,21 @@ def test_gateway_stops_replying_after_round_limit(config) -> None:
         # 代答两轮后模型还在调，不再继续，退回代答之前的行为
         assert len(payloads(seen, "commit")) == native_agent.MAX_AUTO_ROUNDS
         assert not response.json()["choices"][0]["message"].get("tool_calls")
+
+
+def test_render_messages_reports_trim_stats() -> None:
+    messages = [
+        {"role": "user", "content": "甲" * 200},
+        {"role": "assistant", "content": "乙" * 200},
+        {"role": "user", "content": "丙" * 200},
+    ]
+    stats: dict = {}
+    text = native_agent.render_messages(messages, 120, stats=stats)
+    assert stats["truncated"] is True
+    assert stats["before"] > stats["after"] == len(text)
+    assert "...[history truncated]..." in text
+
+    stats = {}
+    full = native_agent.render_messages(messages, 10_000, stats=stats)
+    assert stats["truncated"] is False
+    assert stats["before"] == stats["after"] == len(full)

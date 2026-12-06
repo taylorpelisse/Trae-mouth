@@ -11,7 +11,8 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       retry: 1,
-      refetchOnWindowFocus: false,
+      // 切回标签页立刻补一次，不等下一轮定时刷新
+      refetchOnWindowFocus: true,
       staleTime: 10_000,
     },
   },

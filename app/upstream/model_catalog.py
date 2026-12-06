@@ -109,6 +109,9 @@ def to_openai_model(
         "owned_by": "trae",
         "name": str(model.get("display_name") or model_id),
         "context_length": context,
+        # DeepSeek 系的客户端直接读这两个顶层字段（OpenRouter 用的是 context_length）
+        "context_window": context,
+        "max_output_tokens": _int(model.get("max_output")),
         "architecture": {
             "input_modalities": ["text", "image"] if model.get("multimodal") else ["text"],
             "output_modalities": ["text"],

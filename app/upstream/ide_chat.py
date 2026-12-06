@@ -2933,6 +2933,14 @@ def map_usage(raw: Any) -> Optional[dict[str, Any]]:
                 and value > 0
             ):
                 cached = max(cached, int(value))
-    if cached > 0:
+    # 上游的原始缓存字段原样带出：值不改，只是不再被白名单丢掉。
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        value = usage.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            result[key] = int(value)
+    if prompt > 0:
+        # 命中为 0 也要带上这两个键：DeepSeek 的响应始终给，缺键会被当成未知。
         result["prompt_tokens_details"] = {"cached_tokens": cached}
+        result["prompt_cache_hit_tokens"] = cached
+        result["prompt_cache_miss_tokens"] = max(0, prompt - cached)
     return result

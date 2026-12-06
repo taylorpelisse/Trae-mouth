@@ -49,6 +49,8 @@ export async function apiRequest<T = unknown>(
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
       credentials: "same-origin",
+      // 管理接口要拿实时数据：不让浏览器或中间层拿缓存顶替
+      cache: "no-store",
     });
   } catch (error) {
     if ((error as Error).name === "AbortError") throw error;

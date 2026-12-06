@@ -338,6 +338,8 @@ def test_to_openai_model_follows_common_gateway_fields() -> None:
         "owned_by": "trae",
         "name": "GLM",
         "context_length": 1000000,
+        "context_window": 1000000,
+        "max_output_tokens": 64000,
         "architecture": {
             "input_modalities": ["text", "image"],
             "output_modalities": ["text"],
@@ -382,6 +384,8 @@ def test_to_openai_model_without_reasoning_or_tools() -> None:
     assert "reasoning" not in entry
     assert entry["supported_parameters"] == []
     assert entry["context_length"] == 32000
+    assert entry["context_window"] == 32000
+    assert entry["max_output_tokens"] is None
     assert entry["top_provider"]["max_completion_tokens"] is None
     assert entry["architecture"]["input_modalities"] == ["text"]
     # 没有展示名时用模型 id

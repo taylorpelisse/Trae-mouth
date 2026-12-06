@@ -122,6 +122,8 @@ def test_models_endpoint_returns_openai_compatible_fields(config) -> None:
             "owned_by",
             "name",
             "context_length",
+            "context_window",
+            "max_output_tokens",
             "architecture",
             "top_provider",
             "supported_parameters",
@@ -579,6 +581,25 @@ def test_translator_streams_thinking_phase_and_thought_event() -> None:
                 content += delta["content"]
     assert reasoning == "plan more"
     assert content == "answer"
+
+
+def test_translator_result_carries_fingerprint_and_logprobs() -> None:
+    translator = OpenAIStreamTranslator("test-model")
+    translator.feed({"event": "output", "data": {"response": "hi"}})
+    translator.feed({"event": "done", "data": {"finish_reason": "stop"}})
+    result = translator.result()
+    fingerprint = result["system_fingerprint"]
+    assert isinstance(fingerprint, str) and len(fingerprint) == 16
+    assert result["choices"][0]["logprobs"] is None
+
+    payloads = [
+        json.loads(chunk[6:].strip())
+        for chunk in translator.finalize()
+        if chunk.startswith("data: {")
+    ]
+    assert payloads
+    assert all(item["system_fingerprint"] == fingerprint for item in payloads)
+    assert all(item["choices"][0]["logprobs"] is None for item in payloads)
 
 
 def test_translator_mirrors_reasoning_when_answer_is_empty() -> None:
@@ -2283,3 +2304,46 @@ def test_responses_result_respects_max_output_tokens() -> None:
     assert result["incomplete_details"] == {"reason": "max_output_tokens"}
     text = result["output"][0]["content"][0]["text"]
     assert len(text) <= 5
+
+
+def test_history_budget_uses_model_context_and_measured_ratio() -> None:
+    from app.api import openai_routes
+
+    class _Config:
+        def __init__(self, value: int = 0) -> None:
+            self.native_history_chars = value
+
+    openai_routes._HISTORY_RATIOS.clear()
+    resolved = {"entry": {"max_context": 1_000_000}}
+
+    budget, ratio, source, context = openai_routes._history_char_budget(
+        _Config(), "conv-a", resolved
+    )
+    assert (context, ratio, source) == (1_000_000, 1.6, "default")
+    assert budget == int(1_000_000 * 0.995 * 1.6)
+
+    openai_routes.remember_history_ratio("conv-a", 290_000, 100_000)
+    budget, ratio, source, _ = openai_routes._history_char_budget(
+        _Config(), "conv-a", resolved
+    )
+    assert (ratio, source) == (2.9, "measured")
+    assert budget == int(1_000_000 * 0.995 * 2.9)
+
+    # 显式设置的环境变量当硬顶
+    capped = openai_routes._history_char_budget(_Config(1_200_000), "conv-a", resolved)
+    assert capped[0] == 1_200_000
+    # 目录里没有上下文时按 100 万算
+    _, _, _, context = openai_routes._history_char_budget(_Config(), "conv-b", {})
+    assert context == 1_000_000
+    openai_routes._HISTORY_RATIOS.clear()
+
+
+def test_history_ratio_is_clamped() -> None:
+    from app.api import openai_routes
+
+    openai_routes._HISTORY_RATIOS.clear()
+    openai_routes.remember_history_ratio("c", 10, 100)
+    assert openai_routes._HISTORY_RATIOS["c"][0] == 1.2
+    openai_routes.remember_history_ratio("c", 1000, 100)
+    assert openai_routes._HISTORY_RATIOS["c"][0] == 4.0
+    openai_routes._HISTORY_RATIOS.clear()
