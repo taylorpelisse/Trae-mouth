@@ -277,27 +277,32 @@ CREATE TABLE IF NOT EXISTS model_catalog_snapshot (
     account_id TEXT NOT NULL DEFAULT ''
 );
 
--- 原生 agent 通道的工具轮次状态：下游回灌工具结果时按这张表续接
+-- 原生 agent 通道的工具轮次状态：下游回灌工具结果时按这张表续接。
+-- 主键带 conversation_id：同一个 conversation_key 下可能存在多条并行分支
+-- （分叉会话、并行子代理），各自的上游会话必须分别保存，不能互相覆盖。
 CREATE TABLE IF NOT EXISTS native_sessions (
-    conversation_key TEXT PRIMARY KEY,
+    conversation_key TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
     agent_run_id TEXT NOT NULL DEFAULT '',
     account_id TEXT NOT NULL DEFAULT '',
     request_seq INTEGER NOT NULL DEFAULT 1,
     pending TEXT NOT NULL DEFAULT '[]',
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (conversation_key, conversation_id)
 );
 
 -- 原生通道的服务端历史续聊：会话 id、已收到的 history_id、以及这些历史
--- 覆盖到下游消息的哪一条（指纹），下一轮据此判断能否只发增量
+-- 覆盖到下游消息的哪一条（指纹），下一轮据此判断能否只发增量。
+-- 同样按上游会话分行，续接时选前缀匹配最长的那一条。
 CREATE TABLE IF NOT EXISTS native_history (
-    conversation_key TEXT PRIMARY KEY,
+    conversation_key TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     account_id TEXT NOT NULL DEFAULT '',
     history_ids TEXT NOT NULL DEFAULT '[]',
     covered TEXT NOT NULL DEFAULT '[]',
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (conversation_key, conversation_id)
 );
 
 -- 账单接口按会话累计返回，这里记住上一次的累计值，用来算每次请求的增量
@@ -492,10 +497,54 @@ class Database:
         finally:
             conn.close()
 
+    @staticmethod
+    def _rebuild_native_slots(conn: sqlite3.Connection) -> None:
+        """旧版 native_* 单槽表改成按上游会话分行。
+
+        单槽表的主键只有 conversation_key，并发的分支会互相覆盖；新表用
+        (conversation_key, conversation_id) 复合主键。SQLite 不能改主键，
+        这里改名旧表、按 SCHEMA 重建、再把行搬过去。
+        """
+
+        stale = []
+        for table in ("native_sessions", "native_history"):
+            info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+            if not info:
+                continue
+            pk = [row["name"] for row in info if row["pk"]]
+            if pk != ["conversation_key", "conversation_id"]:
+                stale.append(table)
+        if not stale:
+            return
+        for table in stale:
+            conn.execute(f"DROP TABLE IF EXISTS {table}_single")
+            conn.execute(f"ALTER TABLE {table} RENAME TO {table}_single")
+        conn.executescript(SCHEMA)
+        for table, columns in (
+            (
+                "native_sessions",
+                "conversation_key, conversation_id, task_id, agent_run_id, "
+                "account_id, request_seq, pending, updated_at",
+            ),
+            (
+                "native_history",
+                "conversation_key, conversation_id, account_id, history_ids, "
+                "covered, updated_at",
+            ),
+        ):
+            if table not in stale:
+                continue
+            conn.execute(
+                f"INSERT OR REPLACE INTO {table}({columns}) "
+                f"SELECT {columns} FROM {table}_single"
+            )
+            conn.execute(f"DROP TABLE {table}_single")
+
     def migrate(self) -> None:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA)
+            self._rebuild_native_slots(conn)
             existing = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(account_devices)").fetchall()

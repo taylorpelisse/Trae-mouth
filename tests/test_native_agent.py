@@ -2093,12 +2093,15 @@ def test_native_server_history_replays_when_history_changes(config) -> None:
         assert "雨 10 度" in text and "上海呢" in text
         # 对不上就不去问服务端
         assert payloads(seen, "query") == []
-        # 改写后的这一轮成为新会话的历史起点
+        # 改写后的这一轮成为新会话的历史起点，旧会话作为另一条分支保留
         with app.state.accounts.db.read() as conn:
-            rows = conn.execute("SELECT * FROM native_history").fetchall()
-        assert len(rows) == 1
-        assert json.loads(rows[0]["history_ids"]) == ["h5", "h6"]
-        assert rows[0]["conversation_id"] == creates[1]["conversation_id"]
+            rows = conn.execute(
+                "SELECT * FROM native_history ORDER BY rowid"
+            ).fetchall()
+        assert len(rows) == 2
+        assert rows[0]["conversation_id"] == creates[0]["conversation_id"]
+        assert json.loads(rows[1]["history_ids"]) == ["h5", "h6"]
+        assert rows[1]["conversation_id"] == creates[1]["conversation_id"]
 
 
 def test_native_server_history_replays_when_server_reports_missing(config) -> None:
@@ -2374,10 +2377,15 @@ def test_native_history_store_records_and_clears(config) -> None:
     state = store.get("k")
     assert state.history_ids == ["h1", "h2", "h3"]
     assert len(state.covered) == 3
-    # 换了会话：历史从这轮重新起算
+    # 换了会话：新会话从这轮重新起算，旧会话作为另一条分支保留
     store.record("k", "c2", "a2", ["h9"], second)
-    state = store.get("k")
-    assert state.conversation_id == "c2" and state.history_ids == ["h9"]
+    state = store.get("k", "c2")
+    assert state is not None and state.history_ids == ["h9"]
+    assert store.get("k").conversation_id == "c2"
+    assert store.get("k", "c1").history_ids == ["h1", "h2", "h3"]
+    store.clear("k", "c1")
+    assert store.get("k", "c1") is None
+    assert store.get("k", "c2") is not None
     store.clear("k")
     assert store.get("k") is None
 

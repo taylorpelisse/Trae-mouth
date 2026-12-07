@@ -1548,20 +1548,19 @@ class NativeSession:
 
 
 class NativeSessionStore:
-    """工具轮次之间的原生任务状态；只保存有未回灌工具调用的会话。"""
+    """工具轮次之间的原生任务状态；只保存有未回灌工具调用的会话。
+
+    同一个 conversation_key 下可能有多个上游会话（并行分支），按
+    conversation_id 分行保存；取用时挑与本次工具结果匹配的那一条。
+    """
+
+    # 每个 key 最多留几条分支状态，超出的按最后更新时间淘汰
+    SLOT_LIMIT = 6
 
     def __init__(self, db: Any) -> None:
         self.db = db
 
-    def get(self, key: str) -> Optional[NativeSession]:
-        if not key:
-            return None
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM native_sessions WHERE conversation_key = ?", (key,)
-            ).fetchone()
-        if row is None:
-            return None
+    def _row(self, row: Any) -> NativeSession:
         try:
             pending = json.loads(row["pending"] or "[]")
         except ValueError:
@@ -1577,13 +1576,44 @@ class NativeSessionStore:
             updated_at=int(row["updated_at"] or 0),
         )
 
+    def get(
+        self, key: str, conversation_id: str = ""
+    ) -> Optional[NativeSession]:
+        if not key:
+            return None
+        with self.db.read() as conn:
+            if conversation_id:
+                row = conn.execute(
+                    "SELECT * FROM native_sessions WHERE conversation_key = ? "
+                    "AND conversation_id = ?",
+                    (key, conversation_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM native_sessions WHERE conversation_key = ? "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+        return self._row(row) if row is not None else None
+
+    def list(self, key: str) -> list[NativeSession]:
+        if not key:
+            return []
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM native_sessions WHERE conversation_key = ? "
+                "ORDER BY updated_at DESC, rowid DESC",
+                (key,),
+            ).fetchall()
+        return [self._row(row) for row in rows]
+
     def save(self, session: NativeSession) -> None:
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO native_sessions(conversation_key, conversation_id, "
                 "task_id, agent_run_id, account_id, request_seq, pending, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(conversation_key) DO UPDATE SET "
-                "conversation_id=excluded.conversation_id, task_id=excluded.task_id, "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(conversation_key, conversation_id) "
+                "DO UPDATE SET task_id=excluded.task_id, "
                 "agent_run_id=excluded.agent_run_id, account_id=excluded.account_id, "
                 "request_seq=excluded.request_seq, pending=excluded.pending, "
                 "updated_at=excluded.updated_at",
@@ -1598,14 +1628,28 @@ class NativeSessionStore:
                     int(time.time()),
                 ),
             )
+            # 分支数有上限：只留最近用过的几条，避免并发的短请求把表撑大
+            conn.execute(
+                "DELETE FROM native_sessions WHERE conversation_key = ? AND "
+                "conversation_id NOT IN (SELECT conversation_id FROM native_sessions "
+                "WHERE conversation_key = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+                (session.conversation_key, session.conversation_key, self.SLOT_LIMIT),
+            )
 
-    def clear(self, key: str) -> None:
+    def clear(self, key: str, conversation_id: str = "") -> None:
         if not key:
             return
         with self.db.tx() as conn:
-            conn.execute(
-                "DELETE FROM native_sessions WHERE conversation_key = ?", (key,)
-            )
+            if conversation_id:
+                conn.execute(
+                    "DELETE FROM native_sessions WHERE conversation_key = ? "
+                    "AND conversation_id = ?",
+                    (key, conversation_id),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM native_sessions WHERE conversation_key = ?", (key,)
+                )
 
     def prune(self, ttl: int = 7 * 86400) -> None:
         with self.db.tx() as conn:
@@ -1712,6 +1756,8 @@ def incremental_tail(
 class HistoryPlan:
     # replay：整段重放、换新会话；incremental：历史原样顺延，只发增量；
     # anchor：客户端把历史压缩或改写过了，改用服务端历史 + 最后一条新提问续接；
+    # bridge：客户端只发来一小段视图（问答复述、压缩摘要），把这段当尾巴挂到
+    #         服务端历史后面续接；
     # followup：工具结果之后夹带了用户输入，用服务端历史 + 工具结果和追加输入续接
     mode: str = "replay"
     conversation_id: str = ""
@@ -1794,6 +1840,125 @@ def plan_history_turn(
             "anchor", state.conversation_id, list(state.history_ids), anchored
         )
     return HistoryPlan()
+
+
+# 客户端只回传一小段视图时（问答复述、客户端压缩后的摘要），续接规则通常
+# 对不上；这一段直接当尾巴挂到服务端历史后面，比整段重放便宜两个数量级。
+BRIDGE_MAX_CHARS = 32000
+# 服务端会话至少要比这段视图大这么多倍，才值得桥接过去
+BRIDGE_MIN_SLOT_RATIO = 4
+
+
+def bridge_tail(
+    state: NativeHistory,
+    messages: Iterable[Mapping[str, Any]],
+    payload_chars: int,
+) -> Optional[list[Mapping[str, Any]]]:
+    """把一小段客户端视图接到已有的服务端历史上。
+
+    只用于「同一条会话、客户端这次只发了很短的一截」：整段重放会丢掉前面
+    的任务（实测出现模型只看见最后一段代码），而这条会话的历史其实还在。
+    历史重放过、或这段视图本身很长时都不桥接，交给原逻辑。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    covered = [item for item in state.covered if isinstance(item, Mapping)]
+    if not items or payload_chars <= 0 or payload_chars > BRIDGE_MAX_CHARS:
+        return None
+    if not covered or len(covered) < max(2, len(items) * BRIDGE_MIN_SLOT_RATIO):
+        return None
+    marks = [message_fingerprint(message) for message in items]
+    # 最后一条已经进过历史：客户端在重试同一问，交给增量/anchor 判定
+    if marks[-1] in covered:
+        return None
+    # 必须像同一条会话的另一截视图：首条与历史首条一致，或至少一半消息
+    # 能在历史里找到。首条不同、内容也基本不重合的，是另一段对话。
+    overlap = sum(1 for mark in marks if mark in covered)
+    if marks[0] != covered[0] and overlap * 2 < len(marks):
+        return None
+    return items
+
+
+def plan_history_turn_multi(
+    states: Iterable[Optional[NativeHistory]],
+    messages: Iterable[Mapping[str, Any]],
+    account_id: str,
+    payload_chars: int = 0,
+) -> tuple[HistoryPlan, Optional[NativeHistory]]:
+    """在同一个 key 的多个上游会话里挑一条能续接的。
+
+    优先级：前缀顺延（增量）> 压缩后锚定 > 短片桥接。同一档里取历史覆盖
+    最长的那条。history_id 超过上限的会话不再续接（上游会裁掉早期内容），
+    让调用方新建一条重新起算。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    usable = [
+        state
+        for state in states
+        if state is not None
+        and state.history_ids
+        and state.account_id == account_id
+        and len(state.history_ids) <= HISTORY_ID_LIMIT
+    ]
+    if not items or not usable:
+        return HistoryPlan(), None
+    best: Optional[NativeHistory] = None
+    best_tail: Optional[list[Mapping[str, Any]]] = None
+    for state in usable:
+        tail = incremental_tail(state.covered, items)
+        if tail is None:
+            continue
+        if best is None or len(state.covered) > len(best.covered):
+            best, best_tail = state, tail
+    if best is not None and best_tail is not None:
+        return (
+            HistoryPlan(
+                "incremental", best.conversation_id, list(best.history_ids), best_tail
+            ),
+            best,
+        )
+    ordered = sorted(usable, key=lambda state: len(state.covered), reverse=True)
+    for state in ordered:
+        anchored = anchor_tail(state.covered, items)
+        if anchored is not None:
+            return (
+                HistoryPlan(
+                    "anchor", state.conversation_id, list(state.history_ids), anchored
+                ),
+                state,
+            )
+    chars = int(payload_chars or 0)
+    if chars <= 0 and len(items) <= 64:
+        chars = sum(len(_text_of(message.get("content"))) + 24 for message in items)
+    if 0 < chars <= BRIDGE_MAX_CHARS:
+        for state in ordered:
+            bridged = bridge_tail(state, items, chars)
+            if bridged is not None:
+                return (
+                    HistoryPlan(
+                        "bridge",
+                        state.conversation_id,
+                        list(state.history_ids),
+                        bridged,
+                    ),
+                    state,
+                )
+    return HistoryPlan(), None
+
+
+def history_plan_reason_multi(
+    states: Iterable[Optional[NativeHistory]],
+    messages: Iterable[Mapping[str, Any]],
+    account_id: str,
+) -> str:
+    """诊断用：多槽位都续不上时，说明最接近的那条为什么不行。"""
+
+    rows = [state for state in states if state is not None]
+    if not rows:
+        return "no_history_state"
+    best = max(rows, key=lambda state: len(state.covered))
+    return history_plan_reason(best, messages, account_id)
 
 
 def followup_tail(
@@ -1906,7 +2071,9 @@ class NativeHistory:
 
 class NativeHistoryStore:
     """每个会话的服务端历史：固定的 conversation_id、已收到的 history_id、
-    这些历史覆盖到下游消息的哪一条。"""
+    这些历史覆盖到下游消息的哪一条。同一 key 允许多行（并行分支）。"""
+
+    SLOT_LIMIT = 6
 
     def __init__(self, db: Any) -> None:
         self.db = db
@@ -1919,15 +2086,7 @@ class NativeHistoryStore:
             return default
         return value if isinstance(value, type(default)) else default
 
-    def get(self, key: str) -> Optional[NativeHistory]:
-        if not key:
-            return None
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT * FROM native_history WHERE conversation_key = ?", (key,)
-            ).fetchone()
-        if row is None:
-            return None
+    def _row(self, row: Any) -> NativeHistory:
         return NativeHistory(
             conversation_key=row["conversation_key"],
             conversation_id=row["conversation_id"],
@@ -1937,6 +2096,39 @@ class NativeHistoryStore:
             updated_at=int(row["updated_at"] or 0),
         )
 
+    def get(
+        self, key: str, conversation_id: str = ""
+    ) -> Optional[NativeHistory]:
+        if not key:
+            return None
+        with self.db.read() as conn:
+            if conversation_id:
+                row = conn.execute(
+                    "SELECT * FROM native_history WHERE conversation_key = ? "
+                    "AND conversation_id = ?",
+                    (key, conversation_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM native_history WHERE conversation_key = ? "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+        return self._row(row) if row is not None else None
+
+    def list(self, key: str) -> list[NativeHistory]:
+        """同一 key 下的所有上游会话，最近更新的在前。"""
+
+        if not key:
+            return []
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM native_history WHERE conversation_key = ? "
+                "ORDER BY updated_at DESC, rowid DESC",
+                (key,),
+            ).fetchall()
+        return [self._row(row) for row in rows]
+
     def record(
         self,
         key: str,
@@ -1945,21 +2137,18 @@ class NativeHistoryStore:
         history_ids: Iterable[str],
         messages: Iterable[Mapping[str, Any]],
     ) -> None:
-        """轮次成功后更新。conversation_id 变了说明换了会话，历史从这轮重新起算。"""
+        """轮次成功后更新这一条上游会话；其它分支的行原样保留。"""
 
         if not key or not conversation_id:
             return
         added = [str(item) for item in history_ids if item]
         with self.db.tx() as conn:
             row = conn.execute(
-                "SELECT conversation_id, history_ids FROM native_history "
-                "WHERE conversation_key = ?",
-                (key,),
+                "SELECT history_ids FROM native_history WHERE conversation_key = ? "
+                "AND conversation_id = ?",
+                (key, conversation_id),
             ).fetchone()
-            if row is not None and row["conversation_id"] == conversation_id:
-                ids = self._loads(row["history_ids"], [])
-            else:
-                ids = []
+            ids = self._loads(row["history_ids"], []) if row is not None else []
             for item in added:
                 if item not in ids:
                     ids.append(item)
@@ -1971,9 +2160,8 @@ class NativeHistoryStore:
             conn.execute(
                 "INSERT INTO native_history(conversation_key, conversation_id, "
                 "account_id, history_ids, covered, updated_at) "
-                "VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_key) DO UPDATE SET "
-                "conversation_id=excluded.conversation_id, "
-                "account_id=excluded.account_id, "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_key, conversation_id) "
+                "DO UPDATE SET account_id=excluded.account_id, "
                 "history_ids=excluded.history_ids, covered=excluded.covered, "
                 "updated_at=excluded.updated_at",
                 (
@@ -1985,14 +2173,27 @@ class NativeHistoryStore:
                     int(time.time()),
                 ),
             )
+            conn.execute(
+                "DELETE FROM native_history WHERE conversation_key = ? AND "
+                "conversation_id NOT IN (SELECT conversation_id FROM native_history "
+                "WHERE conversation_key = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+                (key, key, self.SLOT_LIMIT),
+            )
 
-    def clear(self, key: str) -> None:
+    def clear(self, key: str, conversation_id: str = "") -> None:
         if not key:
             return
         with self.db.tx() as conn:
-            conn.execute(
-                "DELETE FROM native_history WHERE conversation_key = ?", (key,)
-            )
+            if conversation_id:
+                conn.execute(
+                    "DELETE FROM native_history WHERE conversation_key = ? "
+                    "AND conversation_id = ?",
+                    (key, conversation_id),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM native_history WHERE conversation_key = ?", (key,)
+                )
 
     def prune(self, ttl: int = 7 * 86400) -> None:
         with self.db.tx() as conn:
