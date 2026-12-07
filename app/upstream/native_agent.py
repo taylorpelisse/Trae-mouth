@@ -1815,6 +1815,88 @@ def anchor_tail(
     return [last]
 
 
+# 客户端整段回传历史、末尾是新工具结果时，能当文本重发的最大条数。正常
+# 工具轮只有 1–3 条；超过这个数说明历史被改写或整体换了，必须整段重放。
+CONTINUATION_TAIL_LIMIT = 8
+
+
+def continuation_tail(
+    covered: Iterable[Mapping[str, Any]],
+    messages: Iterable[Mapping[str, Any]],
+) -> Optional[list[Mapping[str, Any]]]:
+    """历史对得上、但末尾多了新内容时，可以只发的新增部分。
+
+    agent 客户端常见的形态是整段回传历史、最后跟一条工具结果。以前只有
+    「末尾是新用户提问」才算续接，其余一律整段重放——会话长到几十万字符
+    时，每个工具轮都要重放一遍，单价是续接的五倍以上。
+
+    这里把规则放宽到工具轮：前面已发生的消息必须能在服务端历史里按顺序
+    找到（压缩只丢、不改），新增的尾巴只允许工具结果、用户消息和带工具
+    调用的助手消息，且不超过 ``CONTINUATION_TAIL_LIMIT`` 条。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    known = [message for message in covered if isinstance(message, Mapping)]
+    if not items or not known:
+        return None
+
+    def mark(value: Mapping[str, Any]) -> str:
+        return json.dumps(dict(value), sort_keys=True, ensure_ascii=False)
+
+    known_marks = [mark(item) for item in known]
+    known_set = set(known_marks)
+    cursor = 0
+    split = -1
+    for index, item in enumerate(items):
+        target = mark(message_fingerprint(item))
+        scan = cursor
+        while scan < len(known_marks) and known_marks[scan] != target:
+            scan += 1
+        if scan >= len(known_marks):
+            split = index
+            break
+        cursor = scan + 1
+    # 首条就是新的（不是同一段历史）或全部都在历史里（重试/纯压缩）
+    if split <= 0:
+        return None
+    tail = items[split:]
+    if len(tail) > CONTINUATION_TAIL_LIMIT:
+        return None
+    # 最近一轮助手调用必须收齐结果：只回灌一部分就追加用户输入时，续接会让
+    # 模型看到一个永远没有结果的服务端调用，交回整段重放。客户端没有回传
+    # 发起调用的那条 assistant 消息时（调用本身在服务端历史里）不做此判断。
+    call_ids: set[str] = set()
+    for message in items:
+        if str(message.get("role") or "").lower() != "assistant":
+            continue
+        calls = message.get("tool_calls")
+        if isinstance(calls, list) and calls:
+            call_ids = {
+                str(call.get("id") or "")
+                for call in calls
+                if isinstance(call, Mapping)
+            }
+    tail_results = {
+        str(message.get("tool_call_id") or "")
+        for message in tail
+        if str(message.get("role") or "").lower() == "tool"
+    }
+    if tail_results and call_ids and tail_results != call_ids:
+        return None
+    for message in tail:
+        target = mark(message_fingerprint(message))
+        # 尾巴里混进了历史已有的内容：是压缩视图或改写过的历史，不续接
+        if target in known_set:
+            return None
+        role = str(message.get("role") or "").lower()
+        if role in {"tool", "user"}:
+            continue
+        if role == "assistant" and message.get("tool_calls"):
+            continue
+        return None
+    return tail
+
+
 def plan_history_turn(
     state: Optional[NativeHistory],
     messages: Iterable[Mapping[str, Any]],
@@ -1884,6 +1966,7 @@ def plan_history_turn_multi(
     messages: Iterable[Mapping[str, Any]],
     account_id: str,
     payload_chars: int = 0,
+    allow_tool_tail: bool = True,
 ) -> tuple[HistoryPlan, Optional[NativeHistory]]:
     """在同一个 key 的多个上游会话里挑一条能续接的。
 
@@ -1919,6 +2002,18 @@ def plan_history_turn_multi(
             best,
         )
     ordered = sorted(usable, key=lambda state: len(state.covered), reverse=True)
+    # 历史对得上、末尾是新工具结果：只发新增的尾巴（正常工具轮）。
+    # 关掉「工具结果续聊」时退回整段重放，保持开关语义。
+    if allow_tool_tail:
+        for state in ordered:
+            led = continuation_tail(state.covered, items)
+            if led is not None:
+                return (
+                    HistoryPlan(
+                        "anchor", state.conversation_id, list(state.history_ids), led
+                    ),
+                    state,
+                )
     for state in ordered:
         anchored = anchor_tail(state.covered, items)
         if anchored is not None:

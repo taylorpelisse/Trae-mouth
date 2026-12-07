@@ -2227,6 +2227,7 @@ def create_openai_router(
                     states,
                     payload.messages,
                     record.id,
+                    allow_tool_tail=followup_history,
                 )
                 if plan.mode == "replay" and followup is not None and followup_history:
                     # 工具结果后夹带的用户输入让增量续接对不上；历史其实都在
@@ -2267,11 +2268,9 @@ def create_openai_router(
                     history_ids = plan.history_ids
                     replay_messages = plan.tail
                     if plan.mode == "anchor":
-                        # 客户端压缩过历史：不重放整段，用服务端历史加这一条
-                        # 新提问续接，输入只有一句话，成本和首字都降下来。
+                        # 客户端历史与服务端对得上：只发新增的尾巴，不重放整段
                         logger.info(
-                            "native history rewritten by client; continuing "
-                            "with server history anchor"
+                            "native continuing with server history (tail only)"
                         )
                     elif plan.mode == "bridge":
                         # 客户端只发来一小段视图（问答复述、压缩摘要），续接规则

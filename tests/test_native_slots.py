@@ -42,17 +42,45 @@ def long_history() -> list[dict]:
     ]
 
 
+def test_short_view_with_one_new_tool_result_continues_with_tail() -> None:
+    base = long_history()
+    state = history("c-long", fingerprint(base), ["h1", "h2", "h3", "h4"])
+    result = {"role": "tool", "tool_call_id": "c9", "content": "新结果"}
+    view = [base[0], base[1], result]
+    plan, picked = native_agent.plan_history_turn_multi([state], view, "acc")
+    assert plan.mode == "anchor"
+    assert plan.tail == [result]
+    assert picked is state
+
+
 def test_bridge_attaches_short_view_to_existing_conversation() -> None:
-    long = long_history()
-    state = history("c-long", fingerprint(long), ["h1", "h2", "h3", "h4"])
-    plan, picked = native_agent.plan_history_turn_multi(
-        [state], short_view(), "acc"
-    )
-    # 客户端只发来 3 条视图：既不是前缀顺延，也不是结尾新提问，必须桥接
+    base = [{"role": "user", "content": "把模拟数据写进本地实例"}] + [
+        {"role": "tool", "tool_call_id": f"t{index}", "content": f"结果 {index}"}
+        for index in range(19)
+    ]
+    state = history("c-long", fingerprint(base), ["h1", "h2", "h3", "h4"])
+    # 一段以工具结果结尾、结果又不齐全的短片视图：续接规则都接不住
+    call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": f"n{index}",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }
+            for index in range(4)
+        ],
+    }
+    view = [base[0], call] + [
+        {"role": "tool", "tool_call_id": f"n{index}", "content": "新结果"}
+        for index in range(3)
+    ]
+    plan, picked = native_agent.plan_history_turn_multi([state], view, "acc")
     assert plan.mode == "bridge"
     assert picked is state
     assert plan.conversation_id == "c-long"
-    assert len(plan.tail) == 3
+    assert plan.tail == view
 
 
 def test_bridge_rejects_unrelated_short_conversation() -> None:
@@ -99,6 +127,52 @@ def test_branch_over_history_id_limit_is_replayed() -> None:
     )
     assert plan.mode == "replay"
     assert picked is None
+
+
+def test_continuation_tail_keeps_only_new_tool_result() -> None:
+    base = long_history()
+    covered = fingerprint(base)
+    call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_new",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }
+        ],
+    }
+    result = {"role": "tool", "tool_call_id": "call_new", "content": "新结果"}
+    # 整段历史 + 新的工具结果：只把最后这条结果当文本发
+    assert native_agent.continuation_tail(covered, base + [call, result]) == [
+        call,
+        result,
+    ]
+    # 末尾是历史里已有的内容（重试）：不续接
+    assert native_agent.continuation_tail(covered, base) is None
+    # 历史被改写：对不上且尾巴很长，交回整段重放
+    edited = list(base)
+    edited[2] = {"role": "tool", "tool_call_id": "c0", "content": "改过的结果"}
+    assert native_agent.continuation_tail(covered, edited) is None
+    # 新增内容超过上限：说明不是正常工具轮
+    noisy = base + [
+        {"role": "tool", "tool_call_id": f"x{i}", "content": str(i)}
+        for i in range(native_agent.CONTINUATION_TAIL_LIMIT + 1)
+    ]
+    assert native_agent.continuation_tail(covered, noisy) is None
+
+
+def test_continuation_tail_reaches_plan_on_tool_round() -> None:
+    base = long_history()
+    state = history("c-long", fingerprint(base), ["h1", "h2", "h3"])
+    result = {"role": "tool", "tool_call_id": "c6", "content": "新工具结果"}
+    plan, picked = native_agent.plan_history_turn_multi(
+        [state], base + [result], "acc"
+    )
+    assert plan.mode == "anchor"
+    assert plan.tail == [result]
+    assert picked is state
 
 
 def test_sessions_coexist_and_are_picked_by_pending(config) -> None:
