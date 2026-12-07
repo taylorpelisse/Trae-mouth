@@ -160,6 +160,9 @@ class ModelEntry:
     context_window: Optional[int] = None
     max_context: Optional[int] = None
     max_output: Optional[int] = None
+    # 目录里变体的 prompt_max_tokens：已经是 max_context 扣掉输出预留后的
+    # 真实输入上限，历史预算优先按它算。
+    prompt_max_tokens: Optional[int] = None
     multimodal: bool = False
     reasoning_supported: bool = False
     reasoning_levels: list[str] = field(default_factory=list)
@@ -182,6 +185,7 @@ class ModelEntry:
             "context_window": self.context_window,
             "max_context": self.max_context,
             "max_output": self.max_output,
+            "prompt_max_tokens": self.prompt_max_tokens,
             "multimodal": self.multimodal,
             "reasoning": {
                 "supported": self.reasoning_supported,
@@ -210,7 +214,12 @@ class ModelEntry:
                 for existing in self.variants
             ):
                 self.variants.append(variant)
-        for attr in ("context_window", "max_context", "max_output"):
+        for attr in (
+            "context_window",
+            "max_context",
+            "max_output",
+            "prompt_max_tokens",
+        ):
             left = getattr(self, attr)
             right = getattr(other, attr)
             if right is not None and (left is None or right > left):
@@ -263,6 +272,7 @@ def _web_entry(
         context_window=context,
         max_context=max_context,
         max_output=None,
+        prompt_max_tokens=_int(raw.get("prompt_max_tokens")),
         multimodal=bool(raw.get("multimodal")),
         reasoning_supported=bool(reasoning.get("support_thinking")),
         reasoning_levels=levels,
@@ -353,6 +363,7 @@ def _ide_entry(raw: dict[str, Any], function: str, endpoint: str) -> Optional[Mo
         context_window=context,
         max_context=max_context,
         max_output=max_output,
+        prompt_max_tokens=prompt_max,
         multimodal=bool(display.get("multimodal")),
         reasoning_supported=reasoning_supported,
         reasoning_levels=reasoning_levels,

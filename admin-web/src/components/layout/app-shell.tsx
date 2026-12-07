@@ -133,27 +133,27 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
               </TooltipTrigger>
               <TooltipContent>反馈</TooltipContent>
             </Tooltip>
-            {update.data?.available ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Link
-                    to="/settings?focus=update#system"
-                    aria-label={`发现新版本 ${update.data.latest}`}
-                    className="flex h-8 items-center gap-1 rounded-control bg-accent/10 px-2 text-xs font-medium text-accent transition-colors hover:bg-accent hover:text-white"
-                  >
-                    <ArrowUp className="h-3.5 w-3.5" />
-                    {update.data.latest}
-                  </Link>
-                </TooltipTrigger>
-                <TooltipContent>
-                  发现新版本 {update.data.latest}，点击前往更新
-                </TooltipContent>
-              </Tooltip>
-            ) : null}
           </div>
         </div>
 
         <div className="flex items-center gap-2">
+          {update.data?.available ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Link
+                  to="/settings?focus=update#system"
+                  aria-label={`发现新版本 ${update.data.latest}`}
+                  className="flex h-9 shrink-0 items-center gap-1 rounded-field border border-border bg-accent/10 px-2.5 text-xs font-medium text-accent transition-colors hover:border-accent hover:bg-accent hover:text-white"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                  {update.data.latest}
+                </Link>
+              </TooltipTrigger>
+              <TooltipContent>
+                发现新版本 {update.data.latest}，点击前往更新
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
           <button
             type="button"
             onClick={onSearch}

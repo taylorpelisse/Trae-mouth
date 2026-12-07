@@ -2206,6 +2206,52 @@ def _drop_history_images(
     ]
 
 
+_IMAGE_BLOCK_TYPES = {"image_url", "image", "input_image"}
+
+
+def _strip_history_images(
+    messages: list[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """预算测量前先丢掉历史轮次的图片。
+
+    历史图片按每张 4000 字符计入预算，转换阶段却会被整块丢掉；不先剔除
+    就会按"含图"的大小提前裁正文，白丢历史。最后一条用户消息的图保留。
+    """
+
+    last_user = -1
+    for index, message in enumerate(messages):
+        if isinstance(message, Mapping) and str(
+            message.get("role") or ""
+        ).lower() == "user":
+            last_user = index
+    if last_user < 0:
+        return list(messages)
+    stripped: list[Mapping[str, Any]] = []
+    for index, message in enumerate(messages):
+        if index == last_user or not isinstance(message, Mapping):
+            stripped.append(message)
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            stripped.append(message)
+            continue
+        kept = [
+            part
+            for part in content
+            if not (
+                isinstance(part, Mapping)
+                and str(part.get("type") or "").lower() in _IMAGE_BLOCK_TYPES
+            )
+        ]
+        if len(kept) == len(content):
+            stripped.append(message)
+            continue
+        copy = dict(message)
+        copy["content"] = kept
+        stripped.append(copy)
+    return stripped
+
+
 def convert_messages(
     messages: list[Mapping[str, Any]],
     tools: Any = None,
@@ -2218,6 +2264,8 @@ def convert_messages(
     include_completed_calls: bool = True,
 ) -> list[dict[str, Any]]:
     messages = _prepare_history(messages, max_tool_result_chars)
+    # 预算测量前先剔除历史图片：它们稍后会被丢弃，不能占预算
+    messages = _strip_history_images(messages)
     tool_prompt = build_tool_prompt(tools, tool_choice, parallel_tool_calls)
     # Reserve the stable tool block plus room for the tail reminder.
     reserved_tokens = _estimate_tokens(tool_prompt) + (

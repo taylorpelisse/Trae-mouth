@@ -78,7 +78,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -480,6 +480,8 @@ PERSISTED_SETTING_KEYS = (
     "tool_result_max_chars",
     "history_max_chars",
     "history_max_messages",
+    "native_history_ratio",
+    "text_history_ratio",
     "model_gateway",
     "web_api_base",
     "checkin_auto",
@@ -504,6 +506,12 @@ def _apply_persisted_settings(config: Config, db: Database) -> None:
             continue
         if hasattr(config, key):
             setattr(config, key, value)
+    # 旧默认 120 万字符会让 1M 上下文的会话在约 40 万 token 就被裁。恰好
+    # 等于旧默认的值视为未设置，迁到 0（只按模型上下文算）；显式设置过
+    # 其它值的不动。
+    if int(getattr(config, "history_max_chars", 0) or 0) == 1200000:
+        config.history_max_chars = 0
+        db.set_setting("config:history_max_chars", json.dumps(0))
     # 提前量按小时设置，刷新器用的是秒。只有在没有显式配置
     # TRAE_MOUTH_REFRESH_WINDOW、或数据库里存过提前量时才重算，
     # 否则环境变量会永远失效。
@@ -1727,6 +1735,8 @@ def create_app(
             "tool_result_max_chars": config.tool_result_max_chars,
             "history_max_chars": config.history_max_chars,
             "history_max_messages": config.history_max_messages,
+            "native_history_ratio": config.native_history_ratio,
+            "text_history_ratio": config.text_history_ratio,
             "allow_local_import": config.allow_local_import,
             "client_id": config.trae_client_id,
             "checkin_auto": config.checkin_auto,

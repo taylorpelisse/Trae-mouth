@@ -138,7 +138,8 @@ class Config:
     # 时的兜底，真正的硬顶是上下文窗口（max_prompt_tokens）。预算压低会让裁剪
     # 提前触发、前缀缓存频繁断开，单轮成本反而成倍上升。
     tool_result_max_chars: int = 30000
-    history_max_chars: int = 1200000
+    # 0 = 只按模型上下文自动计算；显式设置时作为硬顶（旧默认 1200000 已迁移到 0）
+    history_max_chars: int = 0
     history_max_messages: int = 0
     global_ide: bool = True
     # 原生工具通道默认开启；原生不可用时自动回退提示词桥接
@@ -151,10 +152,14 @@ class Config:
     # 只重试还没向下游产出任何内容的那一段，避免重复生成。
     native_retries: int = 3
     # 原生通道参数生成期间先下发调用头（工具名 + 空参数），避免客户端在
-    # 这段时间完全空白。默认关闭：参数被截断时客户端会拿到一次空参调用。
-    native_early_tool_header: bool = False
-    # 原生历史字符上限。0 = 按模型上下文自动推算（99.5% 折算成字符）；
-    # 显式设置时作为硬顶，用于临时压回旧行为。
+    # 这段时间完全空白、看起来像卡在思考。参数被截断时这一轮会按错误收尾，
+    # 不会静默执行空参数。
+    native_early_tool_header: bool = True
+    # 历史预算占模型输入上限（prompt_max_tokens，缺失时退回 max_context）
+    # 的比例。0 = 不主动裁剪，交给上游决定。
+    native_history_ratio: float = 0.875
+    text_history_ratio: float = 0.875
+    # 原生历史字符硬顶。0 = 按上面的比例自动计算；显式设置时取更小的那个。
     native_history_chars: int = 0
     # 原生通道的服务端历史续聊：会话 id 固定、下一轮只发新消息 + history_id_list。
     # 默认关闭；实测通过前不要默认开启。
@@ -181,7 +186,7 @@ class Config:
     account_rotation_credit_share: float = 0.2
     # 目录快照已经落库，重启不需要重新拉；只在完全没有快照时后台补一次
     prewarm_catalogs: bool = True
-    max_request_bytes: int = 128 * 1024 * 1024
+    max_request_bytes: int = 64 * 1024 * 1024
     # 容器部署时关闭自更新：替换的是容器层，重启即丢，应改用镜像升级
     disable_self_update: bool = False
     # 每日自动签到：开关与当天的发起时刻（HH:MM）
@@ -263,17 +268,23 @@ class Config:
             tool_result_max_chars=_env_int(
                 "TRAE_MOUTH_TOOL_RESULT_MAX_CHARS", 30000
             ),
-            history_max_chars=_env_int("TRAE_MOUTH_HISTORY_MAX_CHARS", 1200000),
+            history_max_chars=_env_int("TRAE_MOUTH_HISTORY_MAX_CHARS", 0),
             history_max_messages=_env_int("TRAE_MOUTH_HISTORY_MAX_MESSAGES", 0),
             global_ide=_env_bool("TRAE_MOUTH_GLOBAL_IDE", True),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),
             native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
             native_retries=_env_int("TRAE_MOUTH_NATIVE_RETRIES", 3),
             native_early_tool_header=_env_bool(
-                "TRAE_MOUTH_NATIVE_EARLY_TOOL_HEADER", False
+                "TRAE_MOUTH_NATIVE_EARLY_TOOL_HEADER", True
             ),
             native_history_chars=_env_int(
                 "TRAE_MOUTH_NATIVE_HISTORY_CHARS", 0
+            ),
+            native_history_ratio=_env_float(
+                "TRAE_MOUTH_NATIVE_HISTORY_RATIO", 0.875
+            ),
+            text_history_ratio=_env_float(
+                "TRAE_MOUTH_TEXT_HISTORY_RATIO", 0.875
             ),
             native_server_history=_env_bool("TRAE_MOUTH_NATIVE_SERVER_HISTORY", False),
             native_followup_history=_env_bool(
@@ -307,7 +318,7 @@ class Config:
                 "TRAE_MOUTH_DISABLE_SELF_UPDATE", False
             ),
             max_request_bytes=_env_int(
-                "TRAE_MOUTH_MAX_REQUEST_BYTES", 128 * 1024 * 1024
+                "TRAE_MOUTH_MAX_REQUEST_BYTES", 64 * 1024 * 1024
             ),
             trae_auth_host=_env("TRAE_AUTH_HOST", "https://api.trae.cn"),
             trae_client_id=_env("TRAE_CLIENT_ID", "ono9krqynydwx5"),

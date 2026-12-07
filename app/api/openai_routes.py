@@ -348,13 +348,21 @@ def _system_fingerprint(model: str) -> str:
     return hashlib.sha1(material.encode("utf-8")).hexdigest()[:16]
 
 
-# 原生历史预算：目标线是模型输入上限的 99.5%，再按这条会话实测的「渲染
-# 字符 / prompt_tokens」换算成字符。正常由客户端先压缩，网关只在客户端
-# 没压、真的碰到硬上限时才兜底裁一次。
+# 原生历史预算：先取模型的真实输入上限，再按这条会话实测的「渲染字符 /
+# prompt_tokens」换算成字符。正常由客户端先压缩，网关只在真的碰到硬上限
+# 时才兜底裁一次。
+#
+# 目录里 model_detail_list 的 prompt_max_tokens 已经是 max_context 扣掉输出
+# 预留后的输入上限（例如 1000000 − 64000 = 936000），按它的 98% 算；拿
+# max_context 乘 99.5% 会算到上限之外，整段重放时上游直接返回空响应。
+_PROMPT_MAX_SHARE = 0.98
 _HISTORY_CONTEXT_SHARE = 0.995
 _HISTORY_RATIO_DEFAULT = 1.6
 _HISTORY_RATIO_MIN = 1.2
 _HISTORY_RATIO_MAX = 4.0
+# 还没实测过时，非中文内容按最多 3.0 字符/token 估：代码、JSON 类内容的
+# 实测值就在 3.0 左右，按 4.3 估会把已超限的请求当成没到顶。
+_HISTORY_RATIO_FALLBACK = 3.0
 _HISTORY_CHARS_CEILING = 4_000_000
 _HISTORY_DEFAULT_CONTEXT = 1_000_000
 # conversation_key -> (ratio, 更新时间)；只放内存，重启后回落到保守值
@@ -384,26 +392,101 @@ def remember_history_ratio(
     _HISTORY_RATIOS[conversation_key] = (ratio, time.time())
 
 
-def _history_char_budget(
-    config: Any, conversation_key: str, resolved: Any
-) -> tuple[int, float, str, int]:
-    """返回（字符预算、换算比例、比例来源、模型输入上限）。"""
+def _native_trim_budget(
+    prompt: str, token_budget: int, configured: int, measured_ratio: float = 0.0
+) -> tuple[int, bool]:
+    """返回（字符预算，是否需裁）。
+
+    token_budget 是模型输入上限乘通道占比，换算成字符要用真实的字符/token。
+    measured_ratio 是同一会话上一轮实测的「渲染字符 / 上游 prompt_tokens」；
+    没有实测时按内容估算，但非中文内容封顶 3.2 字符/token——代码和 JSON 的
+    实测值在 3.0 左右，按 4.3 估会把已经超限的请求当成没到顶，原样发上游后
+    只拿到空响应。
+    """
+
+    if token_budget <= 0 and configured <= 0:
+        return len(prompt), False
+    chars = len(prompt)
+    budget = chars
+    if token_budget > 0:
+        if measured_ratio > 0:
+            chars_per_token = measured_ratio
+        else:
+            estimated = ide_chat._estimate_tokens(prompt)
+            chars_per_token = chars / estimated if estimated else 4.0
+            chars_per_token = min(chars_per_token, _HISTORY_RATIO_FALLBACK)
+        budget = min(budget, int(token_budget * chars_per_token))
+    if configured > 0:
+        budget = min(budget, configured)
+    # 没超预算时返回原文长度，日志里的 limit 才不会固定成 4096
+    if budget >= chars:
+        return chars, False
+    return max(4096, budget), True
+
+
+def _merge_char_budget(configured: int, computed: int) -> int:
+    """手动字符硬顶与自动字符预算取更小的那个。"""
+
+    if configured > 0 and computed > 0:
+        return min(configured, computed)
+    return configured or computed
+
+
+def _input_token_limit(entry: Mapping[str, Any]) -> tuple[int, float]:
+    """返回（输入上限 token、折算比例）。
+
+    目录给了 prompt_max_tokens 就用它 ×98%；没给才退回 max_context ×99.5%。
+    前者已经是扣掉输出预留的真实输入上限，后者是上限本身，必须留更多余量。
+    """
+
+    prompt_max = int(entry.get("prompt_max_tokens") or 0)
+    if prompt_max > 0:
+        return prompt_max, _PROMPT_MAX_SHARE
+    context = int(entry.get("max_context") or entry.get("context_window") or 0)
+    if context <= 0:
+        context = _HISTORY_DEFAULT_CONTEXT
+    return context, _HISTORY_CONTEXT_SHARE
+
+
+def _prompt_token_limit(resolved: Any) -> int:
+    """模型的真实输入上限：优先 prompt_max_tokens，否则 max_context 减输出预留。"""
 
     entry: Mapping[str, Any] = {}
     if isinstance(resolved, Mapping):
         candidate = resolved.get("entry")
         if isinstance(candidate, Mapping):
             entry = candidate
-    context = int(
-        entry.get("prompt_max_tokens")
-        or entry.get("max_context")
-        or entry.get("context_window")
-        or 0
-    )
+    prompt_max = int(entry.get("prompt_max_tokens") or 0)
+    if prompt_max > 0:
+        return prompt_max
+    context = int(entry.get("max_context") or entry.get("context_window") or 0)
     if context <= 0:
         context = _HISTORY_DEFAULT_CONTEXT
+    output = int(entry.get("max_output") or 0)
+    if 0 < output < context:
+        return context - output
+    return context
+
+
+def _history_token_budget(resolved: Any) -> tuple[int, float]:
+    """从解析结果取（输入 token 上限、折算比例）。"""
+
+    entry: Mapping[str, Any] = {}
+    if isinstance(resolved, Mapping):
+        candidate = resolved.get("entry")
+        if isinstance(candidate, Mapping):
+            entry = candidate
+    return _input_token_limit(entry)
+
+
+def _history_char_budget(
+    config: Any, conversation_key: str, resolved: Any
+) -> tuple[int, float, str, int]:
+    """返回（字符预算、换算比例、比例来源、模型输入上限）。"""
+
+    context, share = _history_token_budget(resolved)
     ratio, source = _history_ratio(conversation_key)
-    budget = int(context * _HISTORY_CONTEXT_SHARE * ratio)
+    budget = int(context * share * ratio)
     # 显式设置的环境变量当硬顶；默认 0 表示按上面的动态预算
     configured = int(getattr(config, "native_history_chars", 0) or 0)
     if configured > 0:
@@ -456,8 +539,6 @@ class OpenAIStreamTranslator:
         self.bare_call_attempt = False
         self.recovered_calls = 0
         self.recovered_from_reasoning = False
-        # 带工具却只出思考、没发调用时镜像了 reasoning：这一轮不能算正常收尾
-        self.reasoning_mirrored_with_tools = False
         self.reasoning_as_content = reasoning_as_content
         self.tool_schemas = dict(tool_schemas or {})
         self.strict_tool_args = strict_tool_args
@@ -1037,10 +1118,6 @@ class OpenAIStreamTranslator:
         if finish == "stop" and self.truncated:
             # 下游给了 max_tokens，网关按额度截断了下发内容，标 length
             finish = "length"
-        if finish == "stop" and self.reasoning_mirrored_with_tools:
-            # 声明了工具却只产出思考、没有调用：内容仍照常返回，但不标成
-            # stop，避免客户端把这段计划当成完整答案。
-            finish = "length"
         if finish == "stop" and (
             self.dropped_truncated_call
             or self.bare_call_attempt
@@ -1129,6 +1206,19 @@ class OpenAIStreamTranslator:
             and not self.content_filtered
             and bool(self.reasoning.text.strip())
         ):
+            if self.tools_expected:
+                # 带工具却只出思考：模型忘了发起调用。镜像成正文会让客户端
+                # 把这段思考当成最终答案（长上下文里思考还可能被输出额度
+                # 截断），只能报错交给重试或换号。
+                logger.warning(
+                    "reasoning but no tool call model=%s chars=%d",
+                    self.model,
+                    len(self.reasoning.text),
+                )
+                raise UpstreamError(
+                    "model returned reasoning but no tool call",
+                    account_fault=False,
+                )
             # Some reasoning-only models put the entire useful answer in the
             # reasoning channel.  Clients that only render ``content`` would
             # otherwise show an empty reply.  Mirror the final reasoning as
@@ -1140,15 +1230,6 @@ class OpenAIStreamTranslator:
                 self.emitted_text = mirrored
                 self.emitted_content = True
                 chunks.append(self._chunk({"content": mirrored}))
-            if self.tools_expected:
-                # 带工具却只出思考：模型忘了发起调用，记录发生率并把收尾
-                # 标记改为 length，让客户端知道这轮没写完。
-                self.reasoning_mirrored_with_tools = True
-                logger.warning(
-                    "reasoning mirrored with tools expected model=%s chars=%d",
-                    self.model,
-                    len(self.reasoning.text),
-                )
         if (
             (self.dropped_truncated_call or self.invalid_tool_arguments)
             and not self.calls
@@ -1990,6 +2071,15 @@ def create_openai_router(
             entries = entries + [native_agent.view_image_entry()]
         if not entries:
             raise native_agent.NativeUnavailable("no usable tool definitions")
+        # 原生通道原样发送完整 schema（不压缩），记体积便于判断请求体为什么大。
+        logger.info(
+            "native tools: count=%d schema_chars=%d",
+            len(entries),
+            sum(
+                len(json.dumps(entry.get("input_schema") or "", ensure_ascii=False))
+                for entry in entries
+            ),
+        )
         # 上游自带内置 Task 子代理，模型会优先用它；提前认出客户端声明的
         # 子代理工具，好把内置调用接过来（提示词里也会点名它）。
         subagent = native_agent.subagent_target(payload.tools, back_map)
@@ -2063,6 +2153,63 @@ def create_openai_router(
             replay_messages: Any = payload.messages
             plan: Any = None
             plan_reason = ""
+            # 图片上传只依赖本轮消息，和服务端历史校验互不依赖。先起上传
+            # 任务，校验完直接取结果，省掉「先查历史、再传图」的串行等待。
+            # 只上传最后一条用户消息里的图片：历史图片已在正文留省略标记，
+            # 重复上传会让模型把它们当成本轮附件（实测会答错图片数量和颜色）。
+            urls = list(
+                dict.fromkeys(
+                    ide_chat.collect_image_urls(
+                        [
+                            {
+                                "role": "user",
+                                "content": native_agent.last_user_content(
+                                    payload.messages
+                                ),
+                            }
+                        ]
+                    )
+                )
+            )
+            # 上传失败同样按「原生通道重试次数」重试：单张图抖动不该直接
+            # 丢掉整个原生通道。重试次数为 0 时只试一次。
+            upload_retries = native_agent.retry_count(config)
+
+            async def upload_one(url: str) -> str:
+                for attempt in range(upload_retries + 1):
+                    image_id = await ide_upload.upload_image(
+                        config,
+                        secrets.token,
+                        record.user_id,
+                        device,
+                        url,
+                        account_id=record.id,
+                        transport=transport,
+                        client=async_client,
+                    )
+                    if image_id:
+                        return image_id
+                    if attempt >= upload_retries:
+                        break
+                    delay = min(2.0, 0.5 * (attempt + 1))
+                    logger.info(
+                        "native image upload failed (%d/%d); retrying in %ss account=%s",
+                        attempt + 1,
+                        upload_retries,
+                        delay,
+                        record.id,
+                    )
+                    await asyncio.sleep(delay)
+                return ""
+
+            # 每张图要三次上游往返（取地址、PUT、commit），串行时多图请求
+            # 的首字全压在这上面。return_exceptions 避免本轮回退时把上传
+            # 异常变成「未取回的任务异常」。
+            upload_task = asyncio.ensure_future(
+                asyncio.gather(
+                    *(upload_one(url) for url in urls), return_exceptions=True
+                )
+            )
             if server_history:
                 # 服务端历史续聊：上一轮留有历史、且这次的消息是在其基础上
                 # 顺延的，就只发新输入；否则换新会话、整段重放。
@@ -2117,70 +2264,52 @@ def create_openai_router(
                         )
             else:
                 plan_reason = "server_history_disabled"
-            history_budget, history_ratio, history_source, history_context = (
-                _history_char_budget(config, conversation_key, resolved)
-            )
+            # 原生历史预算 = 模型输入上限 × 通道占比。0 表示不主动裁剪，
+            # 交给上游决定；换算成字符要用同一会话实测的字符/token，估算值
+            # 对代码类内容会低估，导致超限请求被原样发出去。
+            input_limit = _prompt_token_limit(resolved)
+            native_ratio = float(getattr(config, "native_history_ratio", 0) or 0)
+            token_budget = int(input_limit * native_ratio) if native_ratio > 0 else 0
+            configured = int(getattr(config, "native_history_chars", 0) or 0)
+            history_ratio, history_source = _history_ratio(conversation_key)
+            history_context = input_limit
             render_stats: dict[str, Any] = {}
             prompt = native_agent.render_messages(
-                replay_messages,
-                history_budget,
-                image_refs=history_images,
-                stats=render_stats,
+                replay_messages, 0, image_refs=history_images
             )
+            history_budget, need_trim = _native_trim_budget(
+                prompt,
+                token_budget,
+                configured,
+                history_ratio if history_source == "measured" else 0.0,
+            )
+            if need_trim:
+                prompt = native_agent.render_messages(
+                    replay_messages,
+                    history_budget,
+                    image_refs=history_images,
+                    stats=render_stats,
+                )
+            else:
+                render_stats.update(
+                    {
+                        "before": len(prompt),
+                        "after": len(prompt),
+                        "truncated": False,
+                        "estimated_tokens": ide_chat._estimate_tokens(prompt),
+                    }
+                )
             # 历史图片的查看方式写在 view_image 的工具描述里，不再在 prompt 末尾
             # 追加说明段落：它紧贴用户消息，会被当成用户本轮输入的一部分。
             prompt += native_agent.prompt_rules(
                 native_choice, payload.parallel_tool_calls, entries
             )
-            # 原生任务只认上传后的引用编号。
-            # 只上传最后一条用户消息里的图片：历史图片已在正文留省略标记，
-            # 重复上传会让模型把它们当成本轮附件（实测会答错图片数量和颜色）。
-            urls = list(
-                dict.fromkeys(
-                    ide_chat.collect_image_urls(
-                        [
-                            {
-                                "role": "user",
-                                "content": native_agent.last_user_content(
-                                    payload.messages
-                                ),
-                            }
-                        ]
-                    )
-                )
-            )
+            # 原生任务只认上传后的引用编号；上传任务在历史校验前就已发起。
+            uploaded = await upload_task if urls else []
             image_ids: list[str] = []
             uploaded_images: list[tuple[str, str]] = []
-            # 上传失败同样按「原生通道重试次数」重试：单张图抖动不该直接
-            # 丢掉整个原生通道。重试次数为 0 时只试一次。
-            upload_retries = native_agent.retry_count(config)
-            for url in urls:
-                image_id = ""
-                for attempt in range(upload_retries + 1):
-                    image_id = await ide_upload.upload_image(
-                        config,
-                        secrets.token,
-                        record.user_id,
-                        device,
-                        url,
-                        account_id=record.id,
-                        transport=transport,
-                        client=async_client,
-                    )
-                    if image_id:
-                        break
-                    if attempt >= upload_retries:
-                        break
-                    delay = min(2.0, 0.5 * (attempt + 1))
-                    logger.info(
-                        "native image upload failed (%d/%d); retrying in %ss account=%s",
-                        attempt + 1,
-                        upload_retries,
-                        delay,
-                        record.id,
-                    )
-                    await asyncio.sleep(delay)
-                if not image_id:
+            for url, image_id in zip(urls, uploaded):
+                if not isinstance(image_id, str) or not image_id:
                     # 重试后仍失败就跳过这张，其余图片照常上传。
                     logger.warning(
                         "native image upload failed, skipping one image account=%s",
@@ -2207,6 +2336,16 @@ def create_openai_router(
                 session_id=session_id,
                 history_ids=history_ids,
             )
+            logger.info(
+                "native create: agent_type=%s function=%s mode=%s "
+                "extra_keys=%s history_ids=%d prompt_chars=%d",
+                body.get("agent_type"),
+                body.get("function"),
+                body.get("mode_type"),
+                sorted(str(key) for key in (body.get("extra_config") or {}).keys()),
+                len(body.get("history_id_list") or []),
+                len(prompt),
+            )
             path = native_agent.CREATE_PATH
             turn_args = dict(
                 conversation_id=conversation_id,
@@ -2224,7 +2363,8 @@ def create_openai_router(
             mode = plan.mode if plan is not None else "replay"
             logger.info(
                 "native turn plan: mode=%s reason=%s%s msgs=%d pending=%d "
-                "history_ids=%d prompt_chars=%d truncated=%s limit=%d",
+                "history_ids=%d prompt_chars=%d truncated=%s limit=%d "
+                "tokens=%d budget=%d ratio=%.2f/%s",
                 mode,
                 replay_reason,
                 "" if mode != "replay" else "/" + plan_reason,
@@ -2234,12 +2374,19 @@ def create_openai_router(
                 len(prompt),
                 "...[history truncated]..." in prompt,
                 history_budget,
+                ide_chat._estimate_tokens(prompt),
+                token_budget,
+                history_ratio,
+                history_source,
             )
             if render_stats.get("truncated"):
-                # 只在真的兜底裁剪时记一行：会话、预算、比例来源、裁前裁后
+                # 只在真的兜底裁剪时记一行：会话、预算、比例来源、裁前裁后，
+                # 以及保留/丢弃/裁半的块数——排查「模型看不见用户消息」时
+                # 一眼能看出是整块被丢还是被裁。
                 logger.info(
                     "history trim: conv=%s model=%s context=%d budget=%d "
-                    "ratio=%.2f source=%s before=%d kept=%d msgs=%d",
+                    "ratio=%.2f source=%s before=%d kept=%d msgs=%d "
+                    "blocks_kept=%s blocks_dropped=%s blocks_clipped=%s",
                     conversation_key[:8],
                     payload.model,
                     history_context,
@@ -2249,6 +2396,9 @@ def create_openai_router(
                     render_stats.get("before", 0),
                     render_stats.get("after", 0),
                     len(payload.messages),
+                    render_stats.get("kept_blocks", "-"),
+                    render_stats.get("dropped_blocks", "-"),
+                    render_stats.get("clipped_blocks", "-"),
                 )
             # 整段重放时的字符/token 比例可以回填；增量/锚点只发了尾巴，不能用
             _LAST_RENDER[conversation_key] = (len(prompt), mode)
@@ -2838,12 +2988,26 @@ def create_openai_router(
             context_window = int(
                 entry.get("max_context") or entry.get("context_window") or 0
             )
-            # Keep 20% of the window free for the answer and safety margin.
-            max_prompt_tokens = (
-                max(4096, int(context_window * 0.8) - 2048)
-                if context_window > 0
-                else 0
-            )
+            # 文本通道同样按通道占比裁；实测过字符/token 就换成字符预算，
+            # 没实测时才退回按估算 token 的 80% 兜底。0 表示不主动裁。
+            text_ratio = float(getattr(config, "text_history_ratio", 0) or 0)
+            text_chars_budget = 0
+            if text_ratio > 0:
+                input_limit = _prompt_token_limit(resolved)
+                ratio_value, ratio_src = _history_ratio(conversation_key)
+                if ratio_src == "measured":
+                    text_chars_budget = int(
+                        input_limit * text_ratio * ratio_value
+                    )
+                    max_prompt_tokens = 0
+                else:
+                    max_prompt_tokens = (
+                        max(4096, int(context_window * 0.8) - 2048)
+                        if context_window > 0
+                        else 0
+                    )
+            else:
+                max_prompt_tokens = 0
             reasoning = entry.get("reasoning") or {}
             effective_effort = ""
             if requested_effort and reasoning.get("supported"):
@@ -2963,7 +3127,9 @@ def create_openai_router(
                             max_tool_result_chars=int(
                                 config.tool_result_max_chars or 0
                             ),
-                            max_history_chars=int(config.history_max_chars or 0),
+                            max_history_chars=_merge_char_budget(
+                                int(config.history_max_chars or 0), text_chars_budget
+                            ),
                             max_history_messages=int(
                                 config.history_max_messages or 0
                             ),
@@ -2971,6 +3137,16 @@ def create_openai_router(
                             # 文本桥接固定提醒「已执行的调用不要重跑」：它只在
                             # 回退通道生效，开关已让位给「工具调用提前显示」。
                             include_completed_calls=True,
+                        )
+                        # 这一轮实际发出的字符数，配合上游 usage 回填真实
+                        # 字符/token；文本通道是主力，没有它比例永远学不到。
+                        _LAST_RENDER[conversation_key] = (
+                            sum(
+                                ide_chat._history_message_size(item, False)
+                                for item in body.get("messages") or []
+                                if isinstance(item, Mapping)
+                            ),
+                            "replay",
                         )
                         stream = ide_chat.stream_raw(
                             config,

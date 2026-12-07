@@ -459,11 +459,137 @@ def test_render_messages_truncates_on_block_boundaries() -> None:
         {"role": "user", "content": "最后一问"},
     ]
     text = native_agent.render_messages(messages, limit=600)
-    # 只丢整块：要么完整保留，要么整块丢弃，不能把工具结果切成半截
+    # 放不下的块裁成头尾两段并写明省略量，不再整块丢弃：整块丢会让
+    # 上下文只剩几千字符，模型只看得见残余的工具结果。
     assert "...[history truncated]..." in text
     assert "第一段" in text
     assert "最后一问" in text
-    assert "工具结果" not in text
+    assert "[omitted" in text
+    assert len(text) <= 600
+
+
+def test_render_messages_keeps_context_when_tool_result_exceeds_budget() -> None:
+    messages = [
+        {"role": "user", "content": "任务原文：只读梅理网关"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "工具输出" * 700_000},
+        {"role": "user", "content": "继续"},
+    ]
+    stats: dict = {}
+    text = native_agent.render_messages(messages, 1_194_000, stats=stats)
+    # 单个工具结果就超过整个预算时，其余内容仍要保住，结果接近预算
+    assert "任务原文" in text
+    assert "继续" in text
+    assert len(text) > 1_000_000
+    assert stats["clipped_blocks"] >= 1
+
+
+def test_render_messages_clips_oversized_text_block() -> None:
+    messages = [
+        {"role": "user", "content": "开头" * 10},
+        {"role": "user", "content": "巨块" * 200_000},
+        {"role": "user", "content": "最后一问"},
+    ]
+    text = native_agent.render_messages(messages, limit=200_000)
+    # 超大文本块按剩余预算裁一段，不能整块丢掉；结果总体仍不超预算很多
+    assert "最后一问" in text
+    assert "开头" in text
+    assert len(text) > 100_000
+    assert len(text) < 220_000
+
+
+def test_native_create_keeps_task_text_when_tool_result_overflows(config) -> None:
+    """单个工具结果超过整段预算时，任务原文不能跟着一起被裁没。"""
+
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen)
+    task = "任务原文暗号 Q7X：只读梅理网关的请求体处理。"
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": task},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": "工具输出" * 300_000,
+                    },
+                    {"role": "user", "content": "继续，并复述暗号"},
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        create = payloads(seen, "create")[0]
+        prompt = create["user_input"]["messages"][0]["text_content"]
+        # 之前整块丢弃时这里只剩几千字符，模型只能对着残余工具结果回答
+        assert "Q7X" in prompt
+        assert "复述暗号" in prompt
+        # 测试模型输入上限 = 100k − 64k 输出预留，再乘原生通道 87.5%
+        assert len(prompt) > 40_000
+
+
+def test_native_prompt_keeps_task_when_tool_result_exceeds_budget(config) -> None:
+    """单个工具结果超过预算时，发往上游的 prompt 仍要保住任务原文。"""
+
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen)
+    messages = [
+        {"role": "user", "content": "任务原文暗号 Q7X：读梅理网关。"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_9",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_9", "content": "工具输出" * 200_000},
+        {"role": "user", "content": "继续，复述暗号。"},
+    ]
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={"model": "test-model", "messages": messages, "tools": TOOLS},
+        )
+        assert response.status_code == 200, response.text
+        create = next(payload for kind, payload in seen if kind == "create")
+        text = create["user_input"]["messages"][0]["text_content"]
+        # 只丢工具结果会让 prompt 只剩几千字符；现在应接近上下文预算
+        assert "Q7X" in text
+        assert "复述暗号" in text
+        # 测试模型输入上限 = 100k − 64k 输出预留，再乘原生通道 87.5%
+        assert len(text) > 40_000
 
 
 def test_native_falls_back_to_text_channel(config) -> None:
@@ -674,6 +800,40 @@ def test_native_uploads_only_current_turn_images(config) -> None:
         # 历史图片不进入请求，正文里只留引用占位
         assert "[历史图片（已省略）]" in parts[0]["text_content"]
         assert "base64" not in parts[0]["text_content"]
+
+
+def test_native_uploads_multiple_images_in_one_turn(config) -> None:
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "对比这两张图"},
+                            {"type": "image_url", "image_url": "data:image/png;base64,QUJD"},
+                            {"type": "image_url", "image_url": "data:image/png;base64,REVG"},
+                        ],
+                    }
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        # 本轮两张图并发上传，都要进入任务（返回顺序按 urls 保持）
+        uploads = [payload for kind, payload in seen if kind == "upload_url"]
+        assert len(uploads) == 2
+        create = next(payload for kind, payload in seen if kind == "create")
+        parts = create["user_input"]["messages"]
+        assert len([part for part in parts if part.get("type") == "image"]) == 2
+        assert response.json()["trae"]["transport"] == "native"
 
 
 def test_image_request_falls_back_when_upload_fails(config) -> None:
@@ -935,7 +1095,7 @@ def test_adapt_emits_call_header_before_completion() -> None:
     assert out[2]["event"] == "turn_completion"
 
 
-def test_adapt_skips_call_header_for_run_mcp() -> None:
+def test_adapt_opens_run_mcp_header_before_arguments_complete() -> None:
     import asyncio
 
     async def events():
@@ -962,8 +1122,9 @@ def test_adapt_skips_call_header_for_run_mcp() -> None:
         ]
 
     out = asyncio.run(consume())
-    # run_mcp 要等参数到齐才能还原真实工具名，不能提前开调用头
-    assert all(event["event"] != "tool_call_start" for event in out)
+    # 包裹工具的真实工具名从参数里解析出来就提前发头，不再等整轮结束
+    starts = [event for event in out if event["event"] == "tool_call_start"]
+    assert starts and starts[0]["data"]["tool_call"]["name"] == "get_weather"
     calls = [event for event in out if event["event"] == "tool_call"]
     assert calls
     assert calls[0]["data"]["tool_calls"][0]["function"]["name"] == "get_weather"
@@ -988,13 +1149,16 @@ def test_adapt_skips_call_header_when_arguments_truncated() -> None:
         return [
             event
             async for event in native_agent.adapt(
-                events(), turn, {"mcp_local_get_weather": "get_weather"}
+                events(),
+                turn,
+                {"mcp_local_get_weather": "get_weather"},
+                early_header=False,
             )
         ]
 
     out = asyncio.run(consume())
-    # 参数被截断时不能提前开调用头：下游会丢弃这条调用，客户端只会拿到
-    # 一个空参数、可执行的假调用。
+    # 关掉提前显示时，参数被截断不能开调用头：下游会丢弃这条调用，
+    # 客户端只会拿到一个空参数、可执行的假调用。
     assert all(event["event"] != "tool_call_start" for event in out)
     assert any(event["event"] == "tool_call" for event in out)
 
@@ -1018,12 +1182,15 @@ def test_adapt_skips_call_header_for_non_object_arguments() -> None:
         return [
             event
             async for event in native_agent.adapt(
-                events(), turn, {"mcp_local_get_weather": "get_weather"}
+                events(),
+                turn,
+                {"mcp_local_get_weather": "get_weather"},
+                early_header=False,
             )
         ]
 
     out = asyncio.run(consume())
-    # 合法 JSON 但不是对象：下游会按非法参数丢弃，同样不能提前开头
+    # 关掉提前显示时，合法 JSON 但不是对象同样不开头
     assert all(event["event"] != "tool_call_start" for event in out)
 
 
@@ -1056,9 +1223,11 @@ def test_native_stream_truncated_arguments_never_sends_call(config) -> None:
         ) as response:
             assert response.status_code == 200
             text = "".join(response.iter_text())
-    # 参数截断：从头到尾不下发调用，客户端收到模型输出错误而不是空参数调用
-    assert "get_weather" not in text
+    # 参数截断：调用头先显示工具名，但这轮以错误收尾，不给可执行参数
+    assert "get_weather" in text
+    assert '"arguments": ""' in text
     assert "invalid arguments" in text
+    assert "北京" not in text
 
 
 def test_native_stream_sends_call_header_before_arguments(config) -> None:
@@ -2329,6 +2498,57 @@ def test_adapt_sends_no_call_header_for_unsupported_tool() -> None:
     assert "tool_call" in names and "tool_call_start" not in names
 
 
+def test_adapt_opens_run_mcp_header_from_partial_arguments() -> None:
+    import asyncio
+
+    async def events():
+        # 参数还没写完（不是合法 JSON），但 tool_name 已经出现
+        yield {
+            "event": "tool_call",
+            "data": {
+                "toolcall_id": "c9",
+                "tool_name": "run_mcp",
+                "arguments": '{"server_name":"local","tool_name":"mcp_local_Bash","args":{"command":"echo ',
+            },
+        }
+        yield {
+            "event": "tool_call",
+            "data": {
+                "toolcall_id": "c9",
+                "tool_name": "run_mcp",
+                "arguments": '{"server_name":"local","tool_name":"mcp_local_Bash","args":{"command":"echo hi"}}',
+            },
+        }
+        yield {"event": "turn_completion", "data": {}}
+
+    async def consume():
+        turn = native_agent.NativeTurn(conversation_id="c", task_id="t")
+        return [
+            event
+            async for event in native_agent.adapt(
+                events(), turn, {"mcp_local_Bash": "Bash"}
+            )
+        ]
+
+    out = asyncio.run(consume())
+    starts = [item for item in out if item["event"] == "tool_call_start"]
+    # 参数生成期间就要能显示真实工具名，不能等整段参数成为合法 JSON
+    assert starts and starts[0]["data"]["tool_call"]["name"] == "Bash"
+    calls = [item for item in out if item["event"] == "tool_call"]
+    assert calls and calls[0]["data"]["tool_calls"][0]["function"]["arguments"] == (
+        '{"command":"echo hi"}'
+    )
+    # 真实工具名不在客户端声明里时，不能提前发头
+    assert (
+        native_agent.partial_client_tool(
+            "run_mcp",
+            '{"server_name":"local","tool_name":"mcp_local_Unknown"}',
+            {"mcp_local_Bash": "Bash"},
+        )
+        == ""
+    )
+
+
 def test_gateway_replies_to_unsupported_builtin_tool(config) -> None:
     seen: list[tuple[str, dict]] = []
     app, client = make_app(
@@ -2467,3 +2687,44 @@ def test_render_messages_reports_trim_stats() -> None:
     full = native_agent.render_messages(messages, 10_000, stats=stats)
     assert stats["truncated"] is False
     assert stats["before"] == stats["after"] == len(full)
+
+
+def test_native_uploads_multiple_images(config) -> None:
+    """多图并发上传：每张都传，且顺序与消息里的次序一致。"""
+
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "两张图"},
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,QUJD",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,REVG",
+                            },
+                        ],
+                    }
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        uploads = [payload for kind, payload in seen if kind == "upload_url"]
+        puts = [payload for kind, payload in seen if kind == "upload_put"]
+        assert len(uploads) == 2 and len(puts) == 2
+        create = next(payload for kind, payload in seen if kind == "create")
+        parts = create["user_input"]["messages"]
+        assert [part["type"] for part in parts] == ["text", "image", "image"]

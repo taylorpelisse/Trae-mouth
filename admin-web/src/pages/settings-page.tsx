@@ -524,21 +524,25 @@ export function SettingsPage() {
             <div className="grid grid-cols-2 gap-3">
               <NumberField
                 label="单账号并发数"
+                hint="同一账号同时处理多少个请求，超出后排队等号"
                 value={values.default_concurrency}
                 onChange={(value) => setField("default_concurrency", value)}
               />
               <NumberField
                 label="冷却时长（秒）"
+                hint="账号失败或被限流后，这么多秒内不再接新请求"
                 value={values.account_cooldown}
                 onChange={(value) => setField("account_cooldown", value)}
               />
               <NumberField
                 label="最多换号次数"
+                hint="一次请求失败后最多换几个账号重试，最大为账号数 - 1"
                 value={values.account_failover_limit}
                 onChange={(value) => setField("account_failover_limit", value)}
               />
               <NumberField
                 label="首字超时（秒）"
+                hint="上游这么久还没返回第一个字就判失败并换号"
                 value={values.first_token_timeout}
                 onChange={(value) => setField("first_token_timeout", value)}
               />
@@ -565,6 +569,18 @@ export function SettingsPage() {
                 hint="连接失败、5xx 与 4011 突发限流时重试几次，0 表示失败即回退文本通道"
                 value={values.native_retries}
                 onChange={(value) => setField("native_retries", value)}
+              />
+              <NumberField
+                label="原生通道历史占比"
+                hint="按模型输入上限的比例裁剪历史，0.875 表示用到 87.5%；0 表示不主动裁剪"
+                value={values.native_history_ratio}
+                onChange={(value) => setField("native_history_ratio", value)}
+              />
+              <NumberField
+                label="文本通道历史占比"
+                hint="同上，作用于回退的文本通道；0 表示不主动裁剪，交给上游决定"
+                value={values.text_history_ratio}
+                onChange={(value) => setField("text_history_ratio", value)}
               />
             </div>
           </SectionCard>
@@ -630,21 +646,25 @@ export function SettingsPage() {
             <div className="grid grid-cols-2 gap-3">
               <NumberField
                 label="请求体上限（字节）"
+                hint="超过直接拒绝（413）；带多张图片的请求会更大"
                 value={values.max_request_bytes}
                 onChange={(value) => setField("max_request_bytes", value)}
               />
               <NumberField
                 label="工具结果最大字符"
+                hint="仅文本通道；原生通道固定 1.9 万字符"
                 value={values.tool_result_max_chars}
                 onChange={(value) => setField("tool_result_max_chars", value)}
               />
               <NumberField
                 label="历史最大字符"
+                hint="0 = 按模型上下文自动计算"
                 value={values.history_max_chars}
                 onChange={(value) => setField("history_max_chars", value)}
               />
               <NumberField
                 label="历史最大消息数（0 = 不限）"
+                hint="只保留最近这么多条消息，0 表示不限制"
                 value={values.history_max_messages}
                 onChange={(value) => setField("history_max_messages", value)}
               />
@@ -682,17 +702,20 @@ export function SettingsPage() {
             <div className="grid gap-3">
               <TextField
                 label="上游地址"
+                hint="Trae API 基地址，修改后需重启服务生效"
                 value={values.model_gateway}
                 onChange={(value) => setField("model_gateway", value)}
               />
               <div className="grid grid-cols-2 gap-3">
                 <NumberField
                   label="刷新间隔（秒）"
+                  hint="后台多久检查一次账号令牌的剩余时间"
                   value={values.refresh_interval}
                   onChange={(value) => setField("refresh_interval", value)}
                 />
                 <NumberField
                   label="模型目录缓存（秒）"
+                  hint="模型列表快照的复用时长，过期后重新拉取"
                   value={values.model_catalog_ttl}
                   onChange={(value) => setField("model_catalog_ttl", value)}
                 />
@@ -913,7 +936,7 @@ const BOOLEAN_LABELS: Record<string, string> = {
 const BOOLEAN_HINTS: Record<string, string> = {
   reasoning_as_content: "仅返回推理时回退为正文",
   strict_tool_args: "按 schema 校验和修复工具参数",
-  native_early_tool_header: "参数生成期间先显示工具名，避免这段完全空白；参数被截断时客户端可能拿到一次空参调用",
+  native_early_tool_header: "参数生成期间先显示工具名，避免这段完全空白；参数被截断时本轮按错误收尾，不会执行空参数",
   global_ide: "开启后模型列表和请求只使用 IDE",
   native_tools: "工具走 /api/agent/v3 原生调用，失败自动退回文本通道",
   prewarm_catalogs: "启动时预加载模型目录，首次打开更快（下次启动生效）",

@@ -627,7 +627,7 @@ def test_translator_mirrors_reasoning_when_answer_is_empty() -> None:
     assert message["reasoning_content"] == "only reasoning"
 
 
-def test_translator_marks_mirrored_reasoning_as_length_with_tools() -> None:
+def test_translator_raises_when_tools_expected_but_only_reasoning() -> None:
     translator = OpenAIStreamTranslator(
         "test-model", tools_expected=True, reasoning_as_content=True
     )
@@ -635,21 +635,12 @@ def test_translator_marks_mirrored_reasoning_as_length_with_tools() -> None:
         {"event": "output", "data": {"reasoning_content": "I will run a check"}}
     )
     translator.feed({"event": "done", "data": {"finish_reason": "stop"}})
-    chunks = translator.finalize()
-    payloads = [
-        json.loads(chunk[6:].strip())
-        for chunk in chunks
-        if chunk.startswith("data: {")
-    ]
-    finish = [
-        choice["finish_reason"]
-        for payload in payloads
-        for choice in payload.get("choices") or []
-        if choice.get("finish_reason")
-    ]
-    # 内容照旧返回，但不标成正常收尾
-    assert translator.message()["content"] == "I will run a check"
-    assert finish == ["length"]
+    # 带工具却只出思考：不再把思考镜像成正文（客户端会把它当最终答案，
+    # 长上下文里还可能被输出额度截断），改为报错让上游重试或换号。
+    with pytest.raises(UpstreamError) as excinfo:
+        translator.finalize()
+    assert "reasoning" in str(excinfo.value)
+    assert excinfo.value.account_fault is False
 
 
 def test_translator_does_not_mirror_reasoning_when_answer_exists() -> None:
@@ -2336,6 +2327,87 @@ def test_history_budget_uses_model_context_and_measured_ratio() -> None:
     _, _, _, context = openai_routes._history_char_budget(_Config(), "conv-b", {})
     assert context == 1_000_000
     openai_routes._HISTORY_RATIOS.clear()
+
+
+def test_history_budget_prefers_prompt_max_tokens() -> None:
+    """目录给了 prompt_max_tokens 就按它 ×98%；没有才回退 max_context ×99.5%。
+
+    目录里的 prompt_max_tokens 已经是 max_context 扣掉输出预留后的输入上限
+    （1000000 − 64000 = 936000）。按 max_context ×99.5% 会算到上限之外，
+    整段重放时上游直接返回空响应。
+    """
+
+    from app.api import openai_routes
+
+    class _Config:
+        def __init__(self, value: int = 0) -> None:
+            self.native_history_chars = value
+
+    openai_routes._HISTORY_RATIOS.clear()
+    resolved = {
+        "entry": {"max_context": 1_000_000, "prompt_max_tokens": 936_000}
+    }
+    budget, _, _, context = openai_routes._history_char_budget(
+        _Config(), "conv-p", resolved
+    )
+    assert context == 936_000
+    assert budget == int(936_000 * 0.98 * 1.6)
+    # 必须严格小于按 max_context 算出的值，否则整段重放会超上游输入上限
+    assert budget < int(1_000_000 * 0.995 * 1.6)
+
+    limit, share = openai_routes._history_token_budget(resolved)
+    assert (limit, share) == (936_000, 0.98)
+    openai_routes._HISTORY_RATIOS.clear()
+
+
+def test_prompt_token_limit_subtracts_output_reserve() -> None:
+    from app.api import openai_routes
+
+    assert (
+        openai_routes._prompt_token_limit(
+            {"entry": {"prompt_max_tokens": 936_000, "max_context": 1_000_000}}
+        )
+        == 936_000
+    )
+    # 目录没给 prompt_max_tokens 时用 max_context 减输出预留
+    assert (
+        openai_routes._prompt_token_limit(
+            {"entry": {"max_context": 1_000_000, "max_output": 64_000}}
+        )
+        == 936_000
+    )
+    assert openai_routes._prompt_token_limit({}) == 1_000_000
+
+
+def test_native_trim_budget_uses_ratio_and_zero_disables() -> None:
+    """原生通道预算：0 不裁；正比例按实测字符/token 换算。"""
+
+    from app.api import openai_routes
+
+    prompt = "x" * 2_600_000
+
+    # 占比 0 且没有手动硬顶：完全不裁，交给上游决定
+    budget, need_trim = openai_routes._native_trim_budget(prompt, 0, 0, 3.08)
+    assert (budget, need_trim) == (len(prompt), False)
+
+    # 819k token × 实测 3.08 字符/token ≈ 252 万字符，超过就裁
+    budget, need_trim = openai_routes._native_trim_budget(
+        prompt, 819_000, 0, 3.08
+    )
+    assert need_trim is True
+    assert budget == int(819_000 * 3.08)
+
+    # 没有实测时按内容估算，但英文内容最多按 3.0 字符/token
+    budget, need_trim = openai_routes._native_trim_budget(prompt, 700_000, 0, 0.0)
+    assert need_trim is True
+    assert budget == int(700_000 * 3.0)
+
+    # 手动字符硬顶优先于比例算出的预算
+    budget, need_trim = openai_routes._native_trim_budget(
+        prompt, 819_000, 1_500_000, 3.08
+    )
+    assert need_trim is True
+    assert budget == 1_500_000
 
 
 def test_history_ratio_is_clamped() -> None:

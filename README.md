@@ -379,7 +379,7 @@ curl http://127.0.0.1:18792/metrics     # Prometheus 文本格式
 - 账号令牌 AES-256-GCM 加密存储；管理端 HttpOnly Cookie + CSRF，写操作校验；登录按用户名 + IP 限流
 - Web 通道（Solo / Remote / Work / Design）不支持下游工具
 - 历史图片不重复上传，正文保留引用；模型需要查看旧图时通过 view_image 回灌图片内容
-- 带 `tools` 但模型只产出思考时，思考会镜像成正文并返回 `finish_reason=length`
+- 带 `tools` 但模型只产出思考时，网关返回错误（`model returned reasoning but no tool call`），由客户端重试或换号；不再把思考镜像成正文
 - 多账号模型信息是合并视图：上下文取最大值，推理能力取并集
 
 ---

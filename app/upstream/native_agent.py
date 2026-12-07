@@ -287,7 +287,7 @@ def render_messages(
     before = len(joined)
     truncated = False
     if limit > 0 and before > limit:
-        joined = _truncate_blocks(kept, limit)
+        joined = _truncate_blocks(kept, limit, stats)
         truncated = True
     if stats is not None:
         # 诊断用：裁剪前后的字符数，调用方据此记录是哪类会话在硬撑。
@@ -295,29 +295,89 @@ def render_messages(
     return joined
 
 
-def _truncate_blocks(blocks: list[str], limit: int) -> str:
-    """按整块保留头尾，避免把工具结果或调用记录切成半截。"""
+# 单个块被裁时保留头尾并用这行标明省略量。工具结果、调用记录和用户消息
+# 都走同一条规则：整块丢弃会把上下文吃光的风险更大（实测出现过 415 万
+# 字符裁成 4 千），留头尾加提示至少让模型知道内容被截断。
+_OMIT_TEMPLATE = "\n...[omitted {omitted} chars of this message]...\n"
 
+
+def _clip_block(block: str, room: int) -> str:
+    """把一个超预算的块裁成头尾两段，中间写明省略了多少字符。"""
+
+    if room <= len(_OMIT_TEMPLATE.format(omitted=0)) + 64:
+        return ""
+    inner = room - 24
+    head_len = int(inner * 0.7)
+    tail_len = inner - head_len
+    if len(block) <= room:
+        return block
+    omitted = len(block) - head_len - tail_len
+    return (
+        block[:head_len]
+        + _OMIT_TEMPLATE.format(omitted=max(0, omitted))
+        + block[-tail_len:]
+    )
+
+
+def _truncate_blocks(
+    blocks: list[str], limit: int, stats: Optional[dict[str, Any]] = None
+) -> str:
+    """按整块保留头尾；单块超过预算时裁成头尾两段，不再整块丢弃。"""
+
+    marker = "...[history truncated]..."
     head_budget = limit // 4
-    tail_budget = limit - head_budget
     head: list[str] = []
     used = 0
     for block in blocks:
         cost = len(block) + 2
-        if head and used + cost > head_budget:
+        if used + cost > head_budget and head:
+            break
+        # 首块超过整个预算时不在头部硬塞，交给尾部按剩余空间裁剪，
+        # 否则它会把预算吃满，尾部一条都留不下。
+        if cost > limit:
             break
         head.append(block)
         used += cost
+    head_chars = len("\n\n".join(head))
+    tail_budget = max(0, limit - head_chars - len(marker) - 4)
     tail: list[str] = []
     used = 0
+    clipped = 0
     for block in reversed(blocks[len(head) :]):
         cost = len(block) + 2
-        if tail and used + cost > tail_budget:
-            break
-        tail.append(block)
-        used += cost
+        if used + cost <= tail_budget:
+            tail.append(block)
+            used += cost
+            continue
+        room = tail_budget - used
+        # 最后一条是本轮输入，必须留下：放不下就裁头尾，不能整条丢掉。
+        piece = _clip_block(block, room)
+        if piece:
+            tail.append(piece)
+            clipped += 1
+        break
     tail.reverse()
-    return "\n\n".join(head + ["...[history truncated]..."] + tail)
+    if stats is not None:
+        stats.update(
+            {
+                "kept_blocks": len(head) + len(tail),
+                "dropped_blocks": max(
+                    0, len(blocks) - len(head) - len(tail)
+                ),
+                "clipped_blocks": clipped,
+            }
+        )
+    joined = "\n\n".join(head + [marker] + tail)
+    if len(joined) > limit and tail:
+        # 块间分隔符也占预算，超出的部分从最老的尾块让出，不丢最新那一问
+        excess = len(joined) - limit
+        oldest = tail[0]
+        if len(oldest) > excess + 32:
+            tail[0] = oldest[: len(oldest) - excess - 16] + "…"
+        else:
+            tail = tail[1:]
+        joined = "\n\n".join(head + [marker] + tail)
+    return joined
 
 
 def tool_payload(tools: Any, tool_choice: Any = None) -> tuple[list[dict], dict[str, str]]:
@@ -1139,6 +1199,43 @@ def client_call(
     return back_map.get(native_name, native_name), arguments
 
 
+# 半截参数里的工具名：``run_mcp`` 的真实工具名在 arguments 中，通常很早就
+# 出现。只匹配未转义的引号，避免把命令字符串里的同名文本当成字段。
+_PARTIAL_TOOL_NAME = re.compile(r'"tool_name"\s*:\s*"([^"\\]{1,120})"')
+_PARTIAL_SERVER_NAME = re.compile(r'"server_name"\s*:\s*"([^"\\]{0,40})"')
+
+
+def partial_client_tool(
+    tool_name: str,
+    arguments: str,
+    back_map: Mapping[str, str],
+) -> str:
+    """从还没写完的参数里解析出客户端工具名；解析不到时返回空串。
+
+    ``run_mcp`` 这类包裹工具的真实工具名在参数里，等参数成为合法 JSON
+    才能解析的话，长参数工具在整个生成期间都不会出现调用头。这里只取
+    已经写出来的 ``tool_name`` 字段，用来提前下发调用头。
+    """
+
+    if tool_name not in MCP_RUNNER_NAMES:
+        client_name, _arguments = client_call(tool_name, "{}", back_map)
+        return client_name
+    if not arguments:
+        return ""
+    server = _PARTIAL_SERVER_NAME.search(arguments)
+    if server is not None and server.group(1) not in {"", MCP_SERVER}:
+        return ""
+    found = _PARTIAL_TOOL_NAME.search(arguments)
+    if found is None:
+        return ""
+    inner = found.group(1)
+    if inner.startswith(MCP_TOOL_PREFIX):
+        inner = inner[len(MCP_TOOL_PREFIX) :]
+    if not inner:
+        return ""
+    return back_map.get(MCP_TOOL_PREFIX + inner, back_map.get(inner, ""))
+
+
 def _is_client_tool(
     name: Any,
     back_map: Mapping[str, str],
@@ -1188,13 +1285,14 @@ async def adapt(
     back_map: Mapping[str, str],
     subagent: Optional[SubagentTarget] = None,
     *,
-    early_header: bool = False,
+    early_header: bool = True,
 ) -> AsyncIterator[dict[str, Any]]:
     """把原生事件转成翻译层认得的形状。
 
-    ``early_header`` 打开后，参数还没成为合法 JSON 对象时也先下发调用头：
-    参数生成期间客户端至少能看到「正在调用哪个工具」，不再整段空白。
-    包裹工具（``run_mcp``）的真实工具名在参数里，仍要等参数可解析。
+    ``early_header`` 打开后，工具名一确定就先下发调用头：参数生成期间
+    客户端至少能看到「正在调用哪个工具」，不再整段空白。包裹工具
+    （``run_mcp``）的真实工具名从半截参数里提取，同样能提前发头；
+    参数本身仍等整轮结束一起下发。
     """
 
     calls: dict[str, dict[str, Any]] = {}
@@ -1244,11 +1342,68 @@ async def adapt(
         ]
         return out
 
+    seen_events: set[str] = set()
     async for event in events:
         name = str(event.get("event") or "")
         data = event.get("data")
         if not isinstance(data, Mapping):
             continue
+        if name not in seen_events:
+            seen_events.add(name)
+            logger.debug(
+                "native event: %s keys=%s",
+                name,
+                sorted(str(key) for key in data.keys())[:12],
+            )
+        if name == "model_config":
+            extra = data.get("model_extra_config")
+            extra = extra if isinstance(extra, Mapping) else {}
+            logger.info(
+                "native model_config: %s",
+                json.dumps(
+                    {
+                        key: extra.get(key)
+                        for key in (
+                            "context_window_nudge_on_tool_result_threshold_ratio",
+                            "context_window_nudge_on_user_input_threshold_ratio",
+                            "v3_compaction_token_limit_ratio",
+                            "compaction_strategy_by_trigger",
+                            "enable_force_compress_by_history_length",
+                        )
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        if name in {"context_usage", "required_context", "obtain_context"}:
+            logger.debug(
+                "native %s: %s",
+                name,
+                json.dumps(data, ensure_ascii=False)[:1000],
+            )
+        if name == "history":
+            inner = data.get("history_data")
+            source = inner if isinstance(inner, Mapping) else data
+            compacted = bool(
+                source.get("summarized_above") or source.get("micro_compacted")
+            )
+            summary = json.dumps(
+                {
+                    key: source.get(key)
+                    for key in (
+                        "history_id",
+                        "summarized_above",
+                        "micro_compacted",
+                        "token_usage",
+                    )
+                    if key in source
+                },
+                ensure_ascii=False,
+            )
+            # 正常轮次降为 DEBUG，只有上游压缩时才打 INFO，避免长会话刷日志
+            if compacted:
+                logger.info("native history compacted: %s", summary)
+            else:
+                logger.debug("native history: %s", summary)
         if name == "error":
             code = str(data.get("code") or "")
             message = str(data.get("message") or data.get("error") or "").strip()
@@ -1321,22 +1476,21 @@ async def adapt(
             #
             # early_header 打开后放宽为「工具名一确定就发头」：参数生成期间
             # 客户端至少能看到正在调用哪个工具，不再整段空白。包裹工具
-            # （run_mcp 之类）的真实工具名在参数里，仍要等参数可解析。
+            # （run_mcp 之类）先从半截参数里取真实工具名，取到就提前发头。
+            resolved = partial_client_tool(
+                tool_name, str(item.get("arguments") or ""), back_map
+            )
             if (
                 call_id not in started
-                and tool_name
-                and tool_name not in MCP_RUNNER_NAMES
+                and resolved
                 and not builtin_subagent
-                and _is_client_tool(
-                    tool_name, back_map, subagent, item.get("arguments")
-                )
+                and _is_client_tool(resolved, back_map, subagent)
                 and (_is_json_object(str(item.get("arguments") or "")) or early_header)
             ):
                 started.add(call_id)
-                client_name, _args = client_call(tool_name, "{}", back_map)
                 yield {
                     "event": "tool_call_start",
-                    "data": {"tool_call": {"id": call_id, "name": client_name}},
+                    "data": {"tool_call": {"id": call_id, "name": resolved}},
                 }
             continue
         if name == "thought":

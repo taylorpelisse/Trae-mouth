@@ -1728,3 +1728,32 @@ def test_convert_messages_appends_tail_format_reminder() -> None:
     )
     tail = converted[-1]["content"][-1]["text"]
     assert "Tool call format reminder" in tail
+
+
+def test_strip_history_images_keeps_only_last_user_image() -> None:
+    # 历史图片稍后会被丢弃，不能按 4000 字符/张占预算；最后一条用户消息的图保留
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "旧图"},
+                {"type": "image_url", "image_url": {"url": "https://x/1.png"}},
+            ],
+        },
+        {"role": "assistant", "content": "看到了"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "新图"},
+                {"type": "image_url", "image_url": {"url": "https://x/2.png"}},
+            ],
+        },
+    ]
+    stripped = ide_chat._strip_history_images(messages)
+    assert [part["type"] for part in stripped[0]["content"]] == ["text"]
+    assert [part["type"] for part in stripped[2]["content"]] == ["text", "image_url"]
+    # 不改原消息
+    assert [part["type"] for part in messages[0]["content"]] == [
+        "text",
+        "image_url",
+    ]

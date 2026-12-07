@@ -188,6 +188,8 @@ def create_admin_console_router(
             "tool_result_max_chars": config.tool_result_max_chars,
             "history_max_chars": config.history_max_chars,
             "history_max_messages": config.history_max_messages,
+            "native_history_ratio": config.native_history_ratio,
+            "text_history_ratio": config.text_history_ratio,
             "model_gateway": config.model_gateway,
             "auth_host": config.trae_auth_host,
             "client_id": config.trae_client_id,
@@ -1015,6 +1017,8 @@ def create_admin_console_router(
             "tool_result_max_chars",
             "history_max_chars",
             "history_max_messages",
+            "native_history_ratio",
+            "text_history_ratio",
             "model_gateway",
             "web_api_base",
             "checkin_auto",
@@ -1053,7 +1057,13 @@ def create_admin_console_router(
             "token_refresh_margin_hours",
             "native_retries",
         }
-        float_keys = {"min_account_credits", "session_credit_share", "native_interval"}
+        float_keys = {
+            "min_account_credits",
+            "session_credit_share",
+            "native_interval",
+            "native_history_ratio",
+            "text_history_ratio",
+        }
         for key, value in list(values.items()):
             try:
                 if key in int_keys:
@@ -1171,6 +1181,11 @@ def create_admin_console_router(
             elif key == "history_max_messages":
                 config.history_max_messages = max(0, min(1000, int(value)))
                 values[key] = config.history_max_messages
+            elif key in {"native_history_ratio", "text_history_ratio"}:
+                # 历史预算占模型输入上限的比例；0 表示不主动裁剪
+                ratio = max(0.0, min(1.0, float(value)))
+                setattr(config, key, round(ratio, 4))
+                values[key] = getattr(config, key)
             elif key == "global_ide":
                 config.global_ide = bool(value)
             elif key == "native_tools":
@@ -1269,6 +1284,8 @@ def create_admin_console_router(
             "tool_result_max_chars",
             "history_max_chars",
             "history_max_messages",
+            "native_history_ratio",
+            "text_history_ratio",
             "model_gateway",
             "web_api_base",
             "checkin_auto",
