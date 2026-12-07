@@ -68,7 +68,6 @@ EXTRA_HEADERS = {
     "x-lscbd-aid": "787976",
     "x-lscbd-platform": "windows",
     "x-ss-dp": "787976",
-    "app-version": "3.4.25",
     "x-ahanet-timeout": "86400",
     "x-bridge-transport": "http",
 }
@@ -764,23 +763,27 @@ def build_commit_body(
 
 def _headers(config: Any, token: str, user_id: str, device: Any, pin: str, at: int) -> dict[str, str]:
     headers = ide_headers(config, token, user_id, device, "chat_v3")
-    headers.update(EXTRA_HEADERS)
+    # HTTP 头大小写不敏感，同一个 dict 里用不同大小写放同名头，httpx 会原样发成
+    # 多条互相矛盾的重复头（版本头、User-Agent、Accept、Request-Id 都踩过）。
+    # 统一压成小写键再覆盖，保证每种头只出现一次。
+    merged: dict[str, str] = {key.lower(): value for key, value in headers.items()}
+    merged.update({key.lower(): value for key, value in EXTRA_HEADERS.items()})
     ide_version = getattr(device, "ide_version", "") or getattr(config, "ide_version", "")
-    headers["x-app-version"] = ide_version or "3.4.25"
-    headers["x-app-version-code"] = str(
+    merged["x-app-version"] = ide_version or "3.4.25"
+    merged["x-app-version-code"] = str(
         getattr(device, "ide_version_code", "")
         or getattr(config, "ide_version_code", "")
         or "20261118"
     )
-    headers["user-agent"] = "TraeClient/TTNet"
-    headers["Accept"] = "text/event-stream"
-    headers["Connection"] = "keep-alive"
-    headers["x-request-id"] = "req_" + uuid.uuid4().hex
-    headers["x-custom-trace-id"] = uuid.uuid4().hex
-    headers["x-request-pin"] = pin
-    headers["x-requested-at"] = str(at)
-    headers["x-uid"] = user_id
-    return headers
+    merged["user-agent"] = "TraeClient/TTNet"
+    merged["accept"] = "text/event-stream"
+    merged["connection"] = "keep-alive"
+    merged["x-request-id"] = "req_" + uuid.uuid4().hex
+    merged["x-custom-trace-id"] = uuid.uuid4().hex
+    merged["x-request-pin"] = pin
+    merged["x-requested-at"] = str(at)
+    merged["x-uid"] = user_id
+    return merged
 
 
 def _urls(config: Any, path: str) -> list[str]:
