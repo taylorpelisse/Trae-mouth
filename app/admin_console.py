@@ -190,6 +190,8 @@ def create_admin_console_router(
             "history_max_messages": config.history_max_messages,
             "native_history_ratio": config.native_history_ratio,
             "text_history_ratio": config.text_history_ratio,
+            "native_compact_summary": config.native_compact_summary,
+            "native_compact_notice": config.native_compact_notice,
             "model_gateway": config.model_gateway,
             "auth_host": config.trae_auth_host,
             "client_id": config.trae_client_id,
@@ -1017,6 +1019,8 @@ def create_admin_console_router(
             "tool_result_max_chars",
             "history_max_chars",
             "history_max_messages",
+            "native_compact_summary",
+            "native_compact_notice",
             "native_history_ratio",
             "text_history_ratio",
             "model_gateway",
@@ -1195,6 +1199,8 @@ def create_admin_console_router(
                 "strict_tool_args",
                 "native_early_tool_header",
                 "prewarm_catalogs",
+                "native_compact_summary",
+                "native_compact_notice",
             }:
                 setattr(config, key, bool(value))
             elif key == "model_gateway":

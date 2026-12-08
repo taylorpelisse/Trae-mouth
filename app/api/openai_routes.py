@@ -1366,6 +1366,16 @@ async def _chain_events(
         yield event
 
 
+async def _notice_stream(
+    rest: AsyncIterator[dict[str, Any]], notice: str
+) -> AsyncIterator[dict[str, Any]]:
+    """在正常回答前补一条思考提示（压缩/裁切），不进正文与历史。"""
+
+    yield {"event": "reasoning_delta", "data": {"delta": notice}}
+    async for event in rest:
+        yield event
+
+
 async def _preflight_stream(
     stream: AsyncIterator[dict[str, Any]],
     timeout: int,
@@ -2068,6 +2078,9 @@ def create_openai_router(
             image_key,
             ttl=int(getattr(config, "image_history_ttl", 0) or 0),
         )
+        # 压缩/摘要相关的状态：续接（commit）分支不会重算，必须先初始化
+        summary_text = ""
+        compact_notice = ""
 
         def reset_native_state(conversation: str = "") -> None:
             # 任务没建成或整体失败：只丢这条上游会话的状态，其它并行分支保留
@@ -2244,15 +2257,65 @@ def create_openai_router(
             # 对代码类内容会低估，导致超限请求被原样发出去。
             input_limit = _prompt_token_limit(resolved)
             native_ratio = float(getattr(config, "native_history_ratio", 0) or 0)
+            compact_mode = bool(
+                getattr(config, "native_compact_summary", False)
+            ) and native_ratio > 0
+            # 摘要模式提前触发，赶在上游 0.9 压缩线之前
+            trigger_ratio = min(native_ratio, 0.85) if compact_mode else native_ratio
             rebasing = False
+            summary_text = ""
+            compact_notice = ""
             if server_history:
                 # 服务端历史只增不减，增量续聊又不经过裁剪；涨到占比线就重建。
                 states = history_store.list(conversation_key)
                 stale = native_agent.rebase_candidates(
-                    states, input_limit, native_ratio, record.id
+                    states, input_limit, trigger_ratio, record.id
                 )
                 if stale:
                     rebasing = True
+                    target = max(
+                        (
+                            item
+                            for item in states
+                            if item.conversation_id in stale
+                        ),
+                        key=lambda item: item.prompt_tokens,
+                        default=None,
+                    )
+                    if compact_mode and target is not None:
+                        try:
+                            summary_text = await native_agent.summarize_history(
+                                config,
+                                secrets.token,
+                                record.user_id,
+                                device,
+                                resolved,
+                                target,
+                                transport=transport,
+                                client=async_client,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "native compact summary failed: %s", exc
+                            )
+                        if summary_text:
+                            logger.info(
+                                "native compact: summary_chars=%d "
+                                "prompt_tokens=%d",
+                                len(summary_text),
+                                target.prompt_tokens,
+                            )
+                        else:
+                            logger.info(
+                                "native compact: summary empty; falling back "
+                                "to truncated replay"
+                            )
+                    if getattr(config, "native_compact_notice", False):
+                        compact_notice = (
+                            "正在压缩上下文…（历史较长，已总结后继续）"
+                            if summary_text
+                            else "正在压缩上下文…（已裁剪较早的历史）"
+                        )
                     for item in states:
                         if item.conversation_id in stale:
                             logger.info(
@@ -2261,14 +2324,18 @@ def create_openai_router(
                                 item.conversation_id[:8],
                                 item.prompt_tokens,
                                 item.needs_rebase,
-                                native_agent.rebase_threshold(input_limit, native_ratio),
+                                native_agent.rebase_threshold(
+                                    input_limit, trigger_ratio
+                                ),
                             )
                             history_store.clear(
                                 conversation_key, item.conversation_id
                             )
                     plan = native_agent.HistoryPlan()
                     state = None
-                    plan_reason = "rebase"
+                    plan_reason = (
+                        "rebase_summary" if summary_text else "rebase"
+                    )
                 else:
                     # 服务端历史续聊：同一 key 下可能有多个上游会话（并行分支），
                     # 逐个试前缀顺延 / 压缩锚定 / 短片桥接，选最合适的一条。
@@ -2363,23 +2430,12 @@ def create_openai_router(
                 )
             history_context = input_limit
             render_stats: dict[str, Any] = {}
-            prompt = native_agent.render_messages(
-                replay_messages, 0, image_refs=history_images
-            )
-            history_budget, need_trim = _native_trim_budget(
-                prompt,
-                token_budget,
-                configured,
-                trim_ratio,
-            )
-            if need_trim:
-                prompt = native_agent.render_messages(
-                    replay_messages,
-                    history_budget,
-                    image_refs=history_images,
-                    stats=render_stats,
+            if summary_text:
+                # 摘要模式：新的首轮输入 = 摘要 + 最近几轮原文，不再按比例裁。
+                prompt = native_agent.render_summary_prompt(
+                    summary_text, payload.messages, history_images
                 )
-            else:
+                history_budget = len(prompt)
                 render_stats.update(
                     {
                         "before": len(prompt),
@@ -2388,6 +2444,32 @@ def create_openai_router(
                         "estimated_tokens": ide_chat._estimate_tokens(prompt),
                     }
                 )
+            else:
+                prompt = native_agent.render_messages(
+                    replay_messages, 0, image_refs=history_images
+                )
+                history_budget, need_trim = _native_trim_budget(
+                    prompt,
+                    token_budget,
+                    configured,
+                    trim_ratio,
+                )
+                if need_trim:
+                    prompt = native_agent.render_messages(
+                        replay_messages,
+                        history_budget,
+                        image_refs=history_images,
+                        stats=render_stats,
+                    )
+                else:
+                    render_stats.update(
+                        {
+                            "before": len(prompt),
+                            "after": len(prompt),
+                            "truncated": False,
+                            "estimated_tokens": ide_chat._estimate_tokens(prompt),
+                        }
+                    )
             # 历史图片的查看方式写在 view_image 的工具描述里，不再在 prompt 末尾
             # 追加说明段落：它紧贴用户消息，会被当成用户本轮输入的一部分。
             prompt += native_agent.prompt_rules(
@@ -2867,7 +2949,10 @@ def create_openai_router(
                     logger.exception("failed to persist native session")
                 release_gate()
 
-        return chained(), turn
+        stream: AsyncIterator[dict[str, Any]] = chained()
+        if compact_notice:
+            stream = _notice_stream(stream, compact_notice)
+        return stream, turn
 
     @router.post("/v1/chat/completions")
     async def chat_completions(

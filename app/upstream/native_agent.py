@@ -845,6 +845,88 @@ def _retry_delay(attempt: int) -> float:
     return min(4.0, 0.5 * (2 ** attempt))
 
 
+# 压缩后新会话保留的最近原文：条数与字符上限，防止把刚压缩掉的量又塞回去
+SUMMARY_TAIL_MESSAGES = 8
+SUMMARY_TAIL_CHARS = 20000
+SUMMARY_MAX_CHARS = 12000
+SUMMARY_INSTRUCTION = (
+    "请把以上对话压缩成要点，供后续继续同一个任务使用，按四段输出：\n"
+    "1. 任务目标；\n"
+    "2. 已完成与关键结论；\n"
+    "3. 未完成 / 待办；\n"
+    "4. 重要的文件、命令与参数。\n"
+    "只输出要点，不要客套，不要复述原文。"
+)
+
+
+def render_summary_prompt(
+    summary: str,
+    messages: Iterable[Mapping[str, Any]],
+    image_refs: Optional[list[dict[str, Any]]] = None,
+) -> str:
+    """压缩后的首轮输入：摘要 + 最近几轮原文。"""
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    tail = items[-SUMMARY_TAIL_MESSAGES:]
+    recent = render_messages(tail, SUMMARY_TAIL_CHARS, image_refs=image_refs)
+    return f"[上下文摘要]\n{summary}\n\n[最近的对话]\n{recent}"
+
+
+async def summarize_history(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    resolved: Mapping[str, Any],
+    state: NativeHistory,
+    *,
+    transport: Any = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> str:
+    """在原会话里让模型把历史压缩成要点。
+
+    用 ``history_id_list`` 引用已有历史，不重发正文；请求本身不带工具，避免
+    模型改去发起调用。失败返回空串，由调用方退回硬截断。
+    """
+
+    body = build_create_body(
+        resolved,
+        config,
+        device,
+        conversation_id=state.conversation_id,
+        prompt=SUMMARY_INSTRUCTION,
+        entries=[],
+        session_id=uuid.uuid4().hex[:24],
+        history_ids=list(state.history_ids),
+    )
+    text: list[str] = []
+    reasoning: list[str] = []
+    async for event in stream_native(
+        config,
+        token,
+        user_id,
+        device,
+        body,
+        CREATE_PATH,
+        transport=transport,
+        client=client,
+    ):
+        name = str(event.get("event") or "")
+        data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
+        if name in {"turn_completion", "done", "workflow_finish", "error"}:
+            break
+        # 上游原始事件名不统一（thought/message/content），按字段取正文更稳
+        fragment = data.get("thought") or data.get("content") or data.get("text")
+        if isinstance(fragment, str) and fragment:
+            text.append(fragment)
+            continue
+        reasoning_fragment = data.get("reasoning_content")
+        if isinstance(reasoning_fragment, str) and reasoning_fragment:
+            reasoning.append(reasoning_fragment)
+    summary = ("".join(text).strip() or "".join(reasoning).strip())
+    return summary[:SUMMARY_MAX_CHARS]
+
+
 async def stream_native(
     config: Any,
     token: str,

@@ -78,7 +78,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.4.7"
+VERSION = "1.4.8"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -482,6 +482,8 @@ PERSISTED_SETTING_KEYS = (
     "history_max_messages",
     "native_history_ratio",
     "text_history_ratio",
+    "native_compact_summary",
+    "native_compact_notice",
     "model_gateway",
     "web_api_base",
     "checkin_auto",
