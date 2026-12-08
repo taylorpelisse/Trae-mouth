@@ -114,7 +114,7 @@ def test_models_endpoint_returns_openai_compatible_fields(config) -> None:
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["object"] == "list"
-        entry = next(item for item in body["data"] if item["id"] == "test-model")
+        entry = next(item for item in body["data"] if item["id"] == "ide-test-model")
         assert set(entry) == {
             "id",
             "object",
@@ -174,7 +174,7 @@ def test_chat_nonstream_and_stream(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -190,7 +190,7 @@ def test_chat_nonstream_and_stream(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "stream": True,
                 "messages": [{"role": "user", "content": "hi"}],
             },
@@ -223,7 +223,7 @@ def test_chat_reports_cached_tokens_and_request_id(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -259,7 +259,7 @@ def test_usage_lookup_by_request_id(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -270,7 +270,7 @@ def test_usage_lookup_by_request_id(config) -> None:
         assert usage.status_code == 200, usage.text
         body = usage.json()
         assert body["request_id"] == request_id
-        assert body["model"] == "test-model"
+        assert body["model"] == "ide-test-model"
         assert body["prompt_tokens"] == 100
         assert body["completion_tokens"] == 5
         assert body["cached_tokens"] == 40
@@ -301,7 +301,7 @@ def test_chat_tool_calls_and_max_variant(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "trae_max_mode": True,
                 "messages": [{"role": "user", "content": "weather?"}],
                 "tools": [
@@ -342,7 +342,7 @@ def test_chat_requires_api_key(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer wrong"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -362,7 +362,7 @@ def test_chat_session_id_is_stable_per_conversation(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "first question"}],
             },
         )
@@ -370,7 +370,7 @@ def test_chat_session_id_is_stable_per_conversation(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {"role": "user", "content": "first question"},
                     {"role": "assistant", "content": "ok"},
@@ -382,7 +382,7 @@ def test_chat_session_id_is_stable_per_conversation(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "different conversation"}],
             },
         )
@@ -404,7 +404,7 @@ def test_chat_session_id_is_stable_per_conversation(config) -> None:
             "/v1/chat/completions",
             headers={**auth(config), "X-Conversation-Id": explicit},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "client supplied id"}],
             },
         )
@@ -441,7 +441,7 @@ def test_chat_truncated_tool_call_reports_error(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "weather?"}],
                 "tools": [tool],
             },
@@ -459,7 +459,7 @@ def test_chat_missing_done_reports_error(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -476,7 +476,7 @@ def test_chat_queue_continue_reports_retryable_error(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -496,7 +496,7 @@ def test_chat_content_security_maps_to_filter(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -525,7 +525,7 @@ def test_chat_account_header_selects_requested_account(config) -> None:
             "/v1/chat/completions",
             headers={**auth(config), "X-Account-Id": second.id},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -546,7 +546,7 @@ def test_chat_without_tools_keeps_tool_markup_as_content(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "show an example"}],
             },
         )
@@ -666,7 +666,7 @@ def test_reasoning_effort_downgrades_to_supported_level(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "reasoning_effort": "extra_high",
                 "messages": [{"role": "user", "content": "hi"}],
             },
@@ -957,7 +957,7 @@ def test_chat_failover_and_affinity(config) -> None:
             device=build_device(),
         )
         payload = {
-            "model": "test-model",
+            "model": "ide-test-model",
             "messages": [{"role": "user", "content": "same conversation"}],
         }
         first_response = client.post(
@@ -1050,7 +1050,7 @@ def test_chat_stops_after_repeated_upstream_error(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "same error"}],
             },
         )
@@ -1096,7 +1096,7 @@ def test_chat_empty_response_retries_without_cooldown(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "empty then ok"}],
             },
         )
@@ -1369,7 +1369,7 @@ def test_chat_bad_model_output_retries_without_cooldown(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "edit it"}],
                 "tools": [
                     {
@@ -1420,7 +1420,7 @@ def test_chat_stream_invalid_arguments_keep_account_active(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "stream": True,
                 "messages": [{"role": "user", "content": "read it"}],
                 "tools": [tool],
@@ -1465,7 +1465,7 @@ def test_chat_stream_error_closes_with_finish_reason(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "stream": True,
                 "messages": [{"role": "user", "content": "weather?"}],
                 "tools": [tool],
@@ -1529,7 +1529,7 @@ def test_chat_request_level_upstream_error_does_not_cool_accounts(config) -> Non
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -1880,8 +1880,47 @@ def test_models_report_endpoints(config) -> None:
         prepare(app, client)
         items = client.get("/v1/models", headers=auth(config)).json()["data"]
 
-    entry = next(item for item in items if item["id"] == "test-model")
+    entry = next(item for item in items if item["id"] == "ide-test-model")
     assert entry["endpoints"] == ["ide"]
+
+
+def test_models_list_both_channels(config) -> None:
+    app, client = make_client(config, "", [])
+    with client:
+        prepare(app, client)
+        catalog = dict(app.state.catalog_cache.get("ide") or {})
+        groups = dict(catalog.get("groups") or {})
+        model = dict(groups["ide"]["models"][0])
+        groups["solo"] = {
+            "label": "Solo",
+            "functions": ["solo_agent"],
+            "models": [dict(model, functions=["solo_agent"])],
+            "model_count": 1,
+        }
+        catalog["groups"] = groups
+        app.state.catalog_cache.put("ide", catalog)
+        data = client.get("/v1/models", headers=auth(config)).json()["data"]
+        ids = [item["id"] for item in data]
+        assert "ide-test-model" in ids
+        assert "solo-test-model" in ids
+        solo = next(item for item in data if item["id"] == "solo-test-model")
+        assert solo["endpoints"] == ["solo"]
+
+
+def test_plain_model_id_rejected(config) -> None:
+    content = sse(("output", {"response": "hi"}), ("done", {"finish_reason": "stop"}))
+    app, client = make_client(config, content, [])
+    with client:
+        prepare(app, client)
+        response = client.post(
+            "/v1/chat/completions",
+            headers=auth(config),
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert response.status_code == 404
 
 
 def test_account_can_stop_serving_models(config) -> None:
@@ -1904,7 +1943,7 @@ def test_account_can_stop_serving_models(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -1936,7 +1975,7 @@ def test_api_key_account_binding_is_enforced(config) -> None:
         token = created["token"]
         headers = {"Authorization": f"Bearer {token}"}
         payload = {
-            "model": "test-model",
+            "model": "ide-test-model",
             "messages": [{"role": "user", "content": "hi"}],
         }
 
@@ -2048,7 +2087,7 @@ def test_api_key_pool_isolates_accounts(config) -> None:
                 ).fetchall()
             return [row["account_id"] for row in rows]
 
-        payload = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+        payload = {"model": "ide-test-model", "messages": [{"role": "user", "content": "hi"}]}
         headers_a = {"Authorization": f"Bearer {key_a['token']}"}
         headers_b = {"Authorization": f"Bearer {key_b['token']}"}
         for index in range(3):
@@ -2175,7 +2214,7 @@ def test_chat_rejects_empty_messages(config) -> None:
     with client:
         response = client.post(
             "/v1/chat/completions",
-            json={"model": "test-model", "messages": []},
+            json={"model": "ide-test-model", "messages": []},
             headers={"Authorization": f"Bearer {app.state.config.api_key}"},
         )
         assert response.status_code == 400
@@ -2188,7 +2227,7 @@ def test_chat_rejects_undeclared_tool_choice(config) -> None:
         response = client.post(
             "/v1/chat/completions",
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [
                     {
@@ -2222,7 +2261,7 @@ def test_required_is_relaxed_when_tool_result_present(config) -> None:
             "/v1/chat/completions",
             headers=auth(config),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {"role": "user", "content": "hi"},
                     {
@@ -2485,7 +2524,7 @@ def test_chat_inlines_remote_images_before_text_channel(
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",

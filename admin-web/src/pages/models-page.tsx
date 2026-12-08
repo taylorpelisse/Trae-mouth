@@ -30,22 +30,8 @@ import {
 
 type ModelList = { models: AdminModel[]; fetched_at: number; loading?: boolean };
 
-const SERIES_ORDER = [
-  "DeepSeek",
-  "Doubao",
-  "GLM",
-  "MiMo",
-  "Kimi",
-  "Qwen",
-  "Claude",
-  "Gemini",
-  "GPT",
-  "Hunyuan",
-  "ERNIE",
-  "Seed",
-  "其他",
-  "自定义",
-];
+// 系列就是通道：同一模型会在 ide / solo 各出现一条，ID 带通道前缀
+const SERIES_ORDER = ["ide", "solo", "remote", "work", "design"];
 
 // 目录里的 series 字段实际是通道名（ide/web），厂商按模型 ID 前缀归类。
 const VENDOR_RULES: [RegExp, string][] = [
@@ -82,23 +68,7 @@ const VENDOR_ORDER = [
 ];
 
 function seriesOf(model: AdminModel): string {
-  const source = (model.series || model.id).toLowerCase();
-  const rules: [RegExp, string][] = [
-    [/deepseek/, "DeepSeek"],
-    [/doubao|volc/, "Doubao"],
-    [/glm/, "GLM"],
-    [/mimo/, "MiMo"],
-    [/kimi/, "Kimi"],
-    [/qwen/, "Qwen"],
-    [/claude/, "Claude"],
-    [/gemini/, "Gemini"],
-    [/gpt|o1|o3/, "GPT"],
-    [/hunyuan/, "Hunyuan"],
-    [/ernie/, "ERNIE"],
-    [/seed/, "Seed"],
-    [/custom|自定/, "自定义"],
-  ];
-  return rules.find(([regex]) => regex.test(source))?.[1] || model.series || "其他";
+  return model.series || "其他";
 }
 
 function vendorOf(model: AdminModel): string {
@@ -114,7 +84,8 @@ export function ModelsPage() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [vendor, setVendor] = useState("all");
-  const [series, setSeries] = useState("all");
+  // 默认只看 IDE；SOLO 很多且与 IDE 重叠，放在下拉里手动切换
+  const [series, setSeries] = useState("ide");
   const [capability, setCapability] = useState("all");
   const [sort, setSort] = useState("name");
   const [refreshing, setRefreshing] = useState(false);
@@ -266,10 +237,9 @@ export function ModelsPage() {
         </Select>
         <Select value={series} onValueChange={setSeries}>
           <SelectTrigger className="w-44" aria-label="系列筛选">
-            <SelectValue placeholder="全部系列" />
+            <SelectValue placeholder="选择系列" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">全部系列</SelectItem>
             {seriesOptions.map((item) => (
               <SelectItem key={item} value={item}>
                 {item}

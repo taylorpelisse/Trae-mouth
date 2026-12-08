@@ -49,30 +49,30 @@ def web_catalog() -> dict:
 
 def test_resolve_web_channels() -> None:
     catalog = web_catalog()
-    assert ide_chat.parse_model_channel("work/Work Model") == (
+    assert ide_chat.split_model_prefix("work-Work Model") == (
         "work",
         "Work Model",
     )
-    assert ide_chat.parse_model_channel("plain") == ("", "plain")
-    assert ide_chat.parse_model_channel("glm-5.2:1m") == ("", "glm-5.2:1m")
+    assert ide_chat.split_model_prefix("plain") == ("", "plain")
+    assert ide_chat.split_model_prefix("glm-5.2:1m") == ("", "glm-5.2:1m")
 
-    default = ide_chat.resolve_model(catalog, "ide-model")
+    default = ide_chat.resolve_model(catalog, "ide-ide-model")
     assert default and default["channel"] == "ide" and not default["web"]
 
-    work = ide_chat.resolve_model(catalog, "work/Work Model")
+    work = ide_chat.resolve_model(catalog, "work-Work Model")
     assert work and work["web"]
     assert work["agent_type"] == "solo_work_remote"
     assert work["raw_chat_function"] == "solo_work_remote"
 
-    design = ide_chat.resolve_model(catalog, "design/Design Model")
+    design = ide_chat.resolve_model(catalog, "design-Design Model")
     assert design and design["channel"] == "design"
 
-    fallback = ide_chat.resolve_model(catalog, "Work Model")
-    assert fallback and fallback["channel"] == "work"
+    # 裸模型名不再接受
+    assert ide_chat.resolve_model(catalog, "Work Model") is None
 
 
 def test_session_body_and_flatten() -> None:
-    resolved = ide_chat.resolve_model(web_catalog(), "work/Work Model")
+    resolved = ide_chat.resolve_model(web_catalog(), "work-Work Model")
     assert resolved
     body = web_chat.build_session_body(
         resolved,
@@ -139,7 +139,7 @@ def test_stream_normalizes_web_events(config) -> None:
             )
         return httpx.Response(404)
 
-    resolved = ide_chat.resolve_model(web_catalog(), "work/Work Model")
+    resolved = ide_chat.resolve_model(web_catalog(), "work-Work Model")
     assert resolved
 
     async def collect():

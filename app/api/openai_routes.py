@@ -1641,23 +1641,18 @@ def create_openai_router(
         device = ensure_device(accounts, record.id, config)
         return record, secrets, device
 
-    def _resolve(
-        account_id: str,
-        model: str,
-        prefer_max: bool,
-        channel: str = "",
-    ):
+    def _resolve(account_id: str, model: str, prefer_max: bool):
         # 目录是全局快照，只读不拉：刷新统一交给每天一次的轮询任务。
         catalog = model_catalog_for(account_id, False)
         resolved = ide_chat.resolve_model(
-            catalog, model, prefer_max=prefer_max, channel=channel
+            catalog, model, prefer_max=prefer_max
         )
         if resolved is None:
             # 别名只做兜底：真实模型名优先，避免别名遮蔽目录里的同名模型。
             alias_target = features.resolve(model)
             if alias_target:
                 resolved = ide_chat.resolve_model(
-                    catalog, alias_target, prefer_max=prefer_max, channel=channel
+                    catalog, alias_target, prefer_max=prefer_max
                 )
         return catalog, resolved
 
@@ -1816,14 +1811,20 @@ def create_openai_router(
                     else "no active account"
                 )
                 raise HTTPException(status_code=503, detail=detail)
-        # 同一个模型 id 可能出现在多个通道（IDE 与 Web 各一份），保留首次出现的条目
+        # 每个通道一份独立 ID（ide- / solo- / work- …），同一个模型在多个
+        # 通道里各占一条，客户端按前缀就知道会走哪条链路。
         models: dict[str, dict[str, Any]] = {}
         fetched_at: Any = None
-        group_order = (
-            ["ide"]
-            if getattr(config, "global_ide", True)
-            else ["remote", "work", "ide"]
-        )
+        group_order: list[str] = []
+        if getattr(config, "models_list_ide", True):
+            group_order.append("ide")
+        if getattr(config, "models_list_solo", True):
+            group_order.append("solo")
+        # Web 通道只在关闭全局 IDE 时可用；它们的模型与 ide/solo 重叠，
+        # 而且不支持工具和图片，不参与列表开关。
+        if not getattr(config, "global_ide", True):
+            group_order.extend(["remote", "work", "design"])
+
         def absorb(catalog: dict[str, Any]) -> None:
             nonlocal fetched_at
             fetched_at = fetched_at or catalog.get("fetched_at")
@@ -1837,20 +1838,17 @@ def create_openai_router(
                     config_name = str(model.get("config_name") or "")
                     if not config_name:
                         continue
-                    model_ids = (
-                        [f"{group_key}/{config_name}"] if web else [config_name]
+                    model_id = f"{group_key}-{config_name}"
+                    item = models.setdefault(
+                        model_id,
+                        {
+                            "model": model,
+                            "tools": not web,
+                            "endpoints": [],
+                        },
                     )
-                    for model_id in model_ids:
-                        item = models.setdefault(
-                            model_id,
-                            {
-                                "model": model,
-                                "tools": not web,
-                                "endpoints": [],
-                            },
-                        )
-                        if group_key not in item["endpoints"]:
-                            item["endpoints"].append(group_key)
+                    if group_key not in item["endpoints"]:
+                        item["endpoints"].append(group_key)
 
         # 目录是全局快照，与账号无关；这里只读，不触发刷新
         catalog: Any = None
@@ -3152,13 +3150,6 @@ def create_openai_router(
         effective_tool_choice = None if has_tool_result else payload.tool_choice
         requested_account = _requested_account_id(payload, request)
         prefer_max = True
-        model_channel, _ = ide_chat.parse_model_channel(payload.model)
-        channel = model_channel or (
-            str(request.headers.get("x-trae-channel") or "").strip().lower()
-        )
-        if getattr(config, "global_ide", False):
-            _, payload.model = ide_chat.parse_model_channel(payload.model)
-            channel = "ide"
         requested_effort = str(payload.reasoning_effort or "").strip()
         # Key 级账号绑定：空表示全部账号；非空时只在这些账号里挑号。
         # 绑定的账号全不可用时严格 503，不回落其他账号，否则绑定等于没绑。
@@ -3303,12 +3294,18 @@ def create_openai_router(
             if record is None:
                 break
             exclude.add(record.id)
-            catalog, resolved = _resolve(
-                record.id, payload.model, prefer_max, channel
-            )
+            catalog, resolved = _resolve(record.id, payload.model, prefer_max)
             last_catalog = catalog
             if not resolved:
                 continue
+            if getattr(config, "global_ide", False) and resolved.get("web"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"model {payload.model} uses a web channel; "
+                        "turn off global IDE or use an ide-/solo- model id"
+                    ),
+                )
 
             attempts += 1
             entry = resolved.get("entry") or {}

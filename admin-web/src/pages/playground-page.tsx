@@ -84,7 +84,6 @@ async function runOne(
   account: Account,
   test: TestKey,
   model: string,
-  channel: string,
   signal: AbortSignal,
 ): Promise<{
   content: string;
@@ -108,7 +107,6 @@ async function runOne(
       message: TEST_PROMPTS[test],
       account_id: account.id,
       one_m: test === "one_m",
-      channel: channel === "auto" ? "" : channel,
       reasoning_effort: "",
       stream: true,
       probe: test === "tool",
@@ -181,7 +179,6 @@ async function runOne(
 export function PlaygroundPage() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [model, setModel] = useState("");
-  const [channel, setChannel] = useState("auto");
   const [tests, setTests] = useState<Record<TestKey, boolean>>({
     chat: true,
     tool: true,
@@ -302,7 +299,6 @@ export function PlaygroundPage() {
             job.account,
             job.test,
             model,
-            channel,
             controller.signal,
           );
           const passed =
@@ -407,21 +403,6 @@ export function PlaygroundPage() {
                         {item.id}
                       </SelectItem>
                     ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label>端点</Label>
-                <Select value={channel} onValueChange={setChannel}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">自动（默认 IDE）</SelectItem>
-                    <SelectItem value="ide">IDE</SelectItem>
-                    <SelectItem value="solo">Solo</SelectItem>
-                    <SelectItem value="work">Work</SelectItem>
-                    <SelectItem value="remote">Remote</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

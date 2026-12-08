@@ -735,7 +735,7 @@ def test_model_listing_reads_snapshot_without_requesting_upstream(config, env) -
     with env.client:
         listed = env.client.get("/v1/models", headers=headers).json()
         # 过期的快照照常返回，列模型本身不请求上游
-        assert [item["id"] for item in listed["data"]] == ["stale-model"]
+        assert [item["id"] for item in listed["data"]] == ["ide-stale-model"]
         assert env.upstream.paths(CATALOG_BATCH) == []
 
         # 手动刷新才拉，而且只用一个账号
@@ -845,8 +845,12 @@ def test_admin_models_page_loads_missing_catalogs_in_background(config, env) -> 
         wait_job(env.app, "catalogs")
         second = env.client.get("/admin/api/models", headers=admin).json()
         assert second["loading"] is False
-        # 全局 IDE 开启时后台只展示 IDE 通道的模型
-        assert [model["id"] for model in second["models"]] == ["model-chat_v3"]
+        # 全局 IDE 开启时后台展示 IDE 与 SOLO 两个通道的模型
+        assert [model["id"] for model in second["models"]] == [
+            "ide-model-chat_v3",
+            "solo-model-builder_v3",
+            "solo-model-solo_agent",
+        ]
         # 目录是全局的，所有活跃账号都能用
         assert second["models"][0]["account_count"] == 2
         # 只用一个账号拉

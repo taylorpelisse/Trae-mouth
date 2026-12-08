@@ -10,8 +10,8 @@ from tests.test_admin_console import make_chat_client, prepare, sse, setup_admin
 def test_model_alias_normalize_and_resolve() -> None:
     items = features.normalize(
         [
-            {"alias": "claude-sonnet-4-5", "target": "test-model", "note": "Claude Code"},
-            {"alias": "gpt-5-codex", "target": "test-model", "note": ""},
+            {"alias": "claude-sonnet-4-5", "target": "ide-test-model", "note": "Claude Code"},
+            {"alias": "gpt-5-codex", "target": "ide-test-model", "note": ""},
         ]
     )
     assert [item["alias"] for item in items] == ["claude-sonnet-4-5", "gpt-5-codex"]
@@ -19,9 +19,9 @@ def test_model_alias_normalize_and_resolve() -> None:
 
 def test_model_alias_rejects_bad_input() -> None:
     for items in (
-        [{"alias": "", "target": "test-model", "note": ""}],
-        [{"alias": "a b", "target": "test-model", "note": ""}],
-        [{"alias": "r/x", "target": "test-model", "note": ""}],
+        [{"alias": "", "target": "ide-test-model", "note": ""}],
+        [{"alias": "a b", "target": "ide-test-model", "note": ""}],
+        [{"alias": "r/x", "target": "ide-test-model", "note": ""}],
         [{"alias": "x", "target": "", "note": ""}],
     ):
         try:
@@ -32,8 +32,8 @@ def test_model_alias_rejects_bad_input() -> None:
 
     for items in (
         [
-            {"alias": "Same", "target": "test-model", "note": ""},
-            {"alias": "same", "target": "test-model", "note": ""},
+            {"alias": "Same", "target": "ide-test-model", "note": ""},
+            {"alias": "same", "target": "ide-test-model", "note": ""},
         ],
     ):
         try:
@@ -58,7 +58,7 @@ def test_model_alias_api_roundtrip(config) -> None:
                 "items": [
                     {
                         "alias": "claude-sonnet-4-5",
-                        "target": "test-model",
+                        "target": "ide-test-model",
                         "note": "Claude Code",
                     }
                 ]
@@ -68,12 +68,12 @@ def test_model_alias_api_roundtrip(config) -> None:
         assert saved.json()["count"] == 1
 
         listed = client.get("/admin/api/features/model-aliases", headers=headers).json()
-        assert listed["items"][0]["target"] == "test-model"
+        assert listed["items"][0]["target"] == "ide-test-model"
 
         bad = client.post(
             "/admin/api/features/model-aliases",
             headers=headers,
-            json={"items": [{"alias": "a/b", "target": "test-model", "note": ""}]},
+            json={"items": [{"alias": "a/b", "target": "ide-test-model", "note": ""}]},
         )
         assert bad.status_code == 400
         # 非法输入不能覆盖已保存的配置
@@ -92,7 +92,7 @@ def test_chat_resolves_alias_when_model_missing(config) -> None:
             headers=headers,
             json={
                 "items": [
-                    {"alias": "claude-sonnet-4-5", "target": "test-model", "note": ""}
+                    {"alias": "claude-sonnet-4-5", "target": "ide-test-model", "note": ""}
                 ]
             },
         )
@@ -122,7 +122,7 @@ def test_real_model_name_wins_over_alias(config) -> None:
             headers=headers,
             json={
                 "items": [
-                    {"alias": "test-model", "target": "not-exist", "note": ""}
+                    {"alias": "ide-test-model", "target": "ide-not-exist", "note": ""}
                 ]
             },
         )
@@ -130,7 +130,7 @@ def test_real_model_name_wins_over_alias(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -148,12 +148,12 @@ def test_alias_not_listed_in_models(config) -> None:
             headers=headers,
             json={
                 "items": [
-                    {"alias": "claude-sonnet-4-5", "target": "test-model", "note": ""}
+                    {"alias": "claude-sonnet-4-5", "target": "ide-test-model", "note": ""}
                 ]
             },
         )
         models = client.get("/v1/models", headers={"Authorization": "Bearer test-key"})
         assert models.status_code == 200
         ids = [item["id"] for item in models.json()["data"]]
-        assert "test-model" in ids
+        assert "ide-test-model" in ids
         assert "claude-sonnet-4-5" not in ids

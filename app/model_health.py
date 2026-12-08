@@ -57,9 +57,9 @@ def collect_models(
         if not isinstance(group, Mapping):
             continue
         if global_ide:
-            if channel != "ide":
+            if channel not in {"ide", "solo"}:
                 continue
-        elif channel not in {"remote", "work", "ide"}:
+        elif channel not in {"remote", "work", "design", "ide", "solo"}:
             continue
         for entry in group.get("models") or []:
             if not isinstance(entry, Mapping):
@@ -67,7 +67,7 @@ def collect_models(
             config_name = str(entry.get("config_name") or "").strip()
             if not config_name:
                 continue
-            model_id = config_name if channel == "ide" else f"{channel}/{config_name}"
+            model_id = f"{channel}-{config_name}"
             collected.setdefault(
                 model_id.lower(),
                 {

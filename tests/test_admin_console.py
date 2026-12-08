@@ -50,7 +50,7 @@ def test_admin_console_read_endpoints(config) -> None:
 
         models = client.get("/admin/api/models").json()
         assert models["models"]
-        assert models["models"][0]["id"] == "test-model"
+        assert models["models"][0]["id"] == "ide-test-model"
         assert "ide" in models["models"][0]["channels"]
 
         logs = client.get("/admin/api/logs?range=30d&limit=10").json()
@@ -251,6 +251,12 @@ def test_compact_toggles_persist(config) -> None:
         assert json.loads(
             client.app.state.db.get_setting("config:native_compact_notice")
         ) is True
+        # GET 必须回显，否则页面刷新后开关会显示回关
+        listed = client.get("/admin/api/settings", headers=headers).json()
+        assert listed["settings"]["native_compact_summary"] is True
+        assert listed["settings"]["native_compact_notice"] is True
+        assert listed["settings"]["models_list_ide"] is True
+        assert listed["settings"]["models_list_solo"] is True
 
         # 模拟重启：内存回到默认，再按持久化设置回填
         cfg.native_compact_summary = False

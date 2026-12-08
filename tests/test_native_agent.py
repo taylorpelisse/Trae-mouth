@@ -269,7 +269,7 @@ def test_native_tool_call_and_commit_roundtrip(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "北京天气"}],
                 "tools": TOOLS,
             },
@@ -294,7 +294,7 @@ def test_native_tool_call_and_commit_roundtrip(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {"role": "user", "content": "北京天气"},
                     {
@@ -343,7 +343,7 @@ def test_native_followup_instruction_rebuilds_instead_of_commit(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "北京天气"}],
                 "tools": TOOLS,
             },
@@ -354,7 +354,7 @@ def test_native_followup_instruction_rebuilds_instead_of_commit(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {"role": "user", "content": "北京天气"},
                     {
@@ -519,7 +519,7 @@ def test_native_create_keeps_task_text_when_tool_result_overflows(config) -> Non
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {"role": "user", "content": task},
                     {
@@ -580,7 +580,7 @@ def test_native_prompt_keeps_task_when_tool_result_exceeds_budget(config) -> Non
         response = client.post(
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
-            json={"model": "test-model", "messages": messages, "tools": TOOLS},
+            json={"model": "ide-test-model", "messages": messages, "tools": TOOLS},
         )
         assert response.status_code == 200, response.text
         create = next(payload for kind, payload in seen if kind == "create")
@@ -600,7 +600,7 @@ def test_native_falls_back_to_text_channel(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "你好"}],
                 "tools": TOOLS,
             },
@@ -799,7 +799,7 @@ def test_native_does_not_attach_old_image_after_reply(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",
@@ -853,7 +853,7 @@ def test_native_uses_uploaded_image_reference(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",
@@ -891,7 +891,7 @@ def test_native_uploads_only_current_turn_images(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",
@@ -941,7 +941,7 @@ def test_native_attaches_previous_user_message_image(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",
@@ -984,7 +984,7 @@ def test_native_replays_tool_result_images(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {"role": "user", "content": "截个图"},
                     {
@@ -1089,7 +1089,7 @@ def test_native_uploads_multiple_images_in_one_turn(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",
@@ -1123,7 +1123,7 @@ def test_image_request_falls_back_when_upload_fails(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",
@@ -1172,7 +1172,7 @@ def test_native_image_upload_retries_before_falling_back(config, monkeypatch) ->
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",
@@ -1205,7 +1205,7 @@ def test_native_stream_translates_tool_calls(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "北京天气"}],
                 "tools": TOOLS,
                 "stream": True,
@@ -1492,7 +1492,7 @@ def test_native_stream_truncated_arguments_never_sends_call(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "北京天气"}],
                 "tools": TOOLS,
                 "stream": True,
@@ -1516,7 +1516,7 @@ def test_native_stream_sends_call_header_before_arguments(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "北京天气"}],
                 "tools": TOOLS,
                 "stream": True,
@@ -1569,7 +1569,7 @@ def test_native_run_mcp_stream_returns_client_tool(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "北京天气"}],
                 "tools": TOOLS,
             },
@@ -1885,7 +1885,7 @@ def post_chat(client, messages):
     return client.post(
         "/v1/chat/completions",
         headers={"Authorization": "Bearer test-key"},
-        json={"model": "test-model", "messages": messages, "tools": TOOLS},
+        json={"model": "ide-test-model", "messages": messages, "tools": TOOLS},
     )
 
 
@@ -2884,7 +2884,7 @@ def test_gateway_replies_to_unsupported_tool_when_streaming(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "帮我整理一下"}],
                 "tools": TOOLS,
                 "stream": True,
@@ -2986,7 +2986,7 @@ def test_native_uploads_multiple_images(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [
                     {
                         "role": "user",

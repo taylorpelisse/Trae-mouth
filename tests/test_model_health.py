@@ -28,11 +28,11 @@ def test_collect_models_filters_channels() -> None:
             "remote": {"models": [{"config_name": "c"}]},
         }
     }
-    assert [item["id"] for item in collect_models(catalog)] == ["a", "b"]
+    assert [item["id"] for item in collect_models(catalog)] == ["ide-a", "ide-b"]
     assert [item["id"] for item in collect_models(catalog, global_ide=False)] == [
-        "a",
-        "b",
-        "remote/c",
+        "ide-a",
+        "ide-b",
+        "remote-c",
     ]
     assert collect_models(None) == []
 

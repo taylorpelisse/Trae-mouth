@@ -183,6 +183,8 @@ def create_admin_console_router(
             "strict_tool_args": config.strict_tool_args,
             "native_early_tool_header": config.native_early_tool_header,
             "global_ide": config.global_ide,
+            "models_list_ide": config.models_list_ide,
+            "models_list_solo": config.models_list_solo,
             "prewarm_catalogs": config.prewarm_catalogs,
             "max_request_bytes": config.max_request_bytes,
             "tool_result_max_chars": config.tool_result_max_chars,
@@ -497,9 +499,9 @@ def create_admin_console_router(
                 if not isinstance(group, dict):
                     continue
                 if config.global_ide:
-                    if channel != "ide":
+                    if channel not in {"ide", "solo"}:
                         continue
-                elif channel not in {"remote", "work", "ide"}:
+                elif channel not in {"remote", "work", "design", "ide", "solo"}:
                     continue
                 for entry in group.get("models") or []:
                     if not isinstance(entry, dict):
@@ -507,18 +509,15 @@ def create_admin_console_router(
                     config_name = str(entry.get("config_name") or "")
                     if not config_name:
                         continue
-                    model_id = (
-                        config_name
-                        if channel == "ide"
-                        else f"{channel}/{config_name}"
-                    )
+                    # 通道前缀就是路由标记：ide- / solo- / work- …
+                    model_id = f"{channel}-{config_name}"
                     key = model_id.lower()
                     item = merged.setdefault(
                         key,
                         {
                             "id": model_id,
                             "name": entry.get("display_name") or config_name,
-                            "series": str(entry.get("source") or ""),
+                            "series": channel,
                             "channels": [],
                             "context_window": None,
                             "max_context": None,
@@ -1013,6 +1012,8 @@ def create_admin_console_router(
             "strict_tool_args",
             "native_early_tool_header",
             "global_ide",
+            "models_list_ide",
+            "models_list_solo",
             "native_tools",
             "prewarm_catalogs",
             "max_request_bytes",
@@ -1198,6 +1199,8 @@ def create_admin_console_router(
                 "reasoning_as_content",
                 "strict_tool_args",
                 "native_early_tool_header",
+                "models_list_ide",
+                "models_list_solo",
                 "prewarm_catalogs",
                 "native_compact_summary",
                 "native_compact_notice",
@@ -1267,6 +1270,8 @@ def create_admin_console_router(
         }
         persist_keys = {
             "global_ide",
+            "models_list_ide",
+            "models_list_solo",
             "native_tools",
             "default_concurrency",
             "account_cooldown",
@@ -1580,11 +1585,9 @@ def create_admin_console_router(
             raise HTTPException(status_code=400, detail="invalid_model")
         if not message:
             raise HTTPException(status_code=400, detail="empty_message")
-        # 指定端点时用 channel/model 前缀，resolve_model 只在该端点找模型；
-        # 找不到就报错，不会悄悄换到别的端点。
-        channel = str(body.channel or "").strip().lower()
-        if channel in {"ide", "solo", "work", "design", "remote"} and "/" not in model:
-            model = channel + "/" + model
+        # 模型 ID 自带 ide- / solo- 等通道前缀，这里不再额外拼；
+        # 旧写法（裸模型名）已下线，交给网关按模型不存在处理。
+
         if body.one_m and not model.lower().endswith((":1m", "-1m", "__max")):
             model = model + ":1m"
         headers = {"Content-Type": "application/json"}

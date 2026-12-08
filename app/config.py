@@ -142,6 +142,10 @@ class Config:
     history_max_chars: int = 0
     history_max_messages: int = 0
     global_ide: bool = True
+    # /v1/models 是否返回对应通道的模型；只影响列表，不影响解析。
+    # 模型 id 统一带通道前缀（ide- / solo-），关闭后仍可按前缀调用。
+    models_list_ide: bool = True
+    models_list_solo: bool = True
     # 原生工具通道默认开启；原生不可用时自动回退提示词桥接
     native_tools: bool = True
     # 原生 agent 通道单账号的最小发起间隔。默认不等待：真实客户端没有这个
@@ -276,6 +280,8 @@ class Config:
             history_max_chars=_env_int("TRAE_MOUTH_HISTORY_MAX_CHARS", 0),
             history_max_messages=_env_int("TRAE_MOUTH_HISTORY_MAX_MESSAGES", 0),
             global_ide=_env_bool("TRAE_MOUTH_GLOBAL_IDE", True),
+            models_list_ide=_env_bool("TRAE_MOUTH_MODELS_IDE", True),
+            models_list_solo=_env_bool("TRAE_MOUTH_MODELS_SOLO", True),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),
             native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
             native_retries=_env_int("TRAE_MOUTH_NATIVE_RETRIES", 3),

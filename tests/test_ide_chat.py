@@ -1069,15 +1069,17 @@ def test_resolve_model_prefers_max_variant() -> None:
             }
         }
     }
-    normal = ide_chat.resolve_model(catalog, "glm-5.4")
+    normal = ide_chat.resolve_model(catalog, "ide-glm-5.4")
     assert normal and normal["model_name"] == "glm-5.4__dev"
     assert normal["max_mode_applied"] is False
-    maxed = ide_chat.resolve_model(catalog, "glm-5.4", prefer_max=True)
+    maxed = ide_chat.resolve_model(catalog, "ide-glm-5.4", prefer_max=True)
     assert maxed and maxed["model_name"] == "glm-5.4__max"
     assert maxed["max_mode_applied"] is True
-    suffix = ide_chat.resolve_model(catalog, "glm-5.4:1m")
+    suffix = ide_chat.resolve_model(catalog, "ide-glm-5.4:1m")
     assert suffix and suffix["model_name"] == "glm-5.4__max"
-    assert ide_chat.resolve_model(catalog, "missing") is None
+    assert ide_chat.resolve_model(catalog, "ide-missing") is None
+    # 旧写法（裸模型名）已下线
+    assert ide_chat.resolve_model(catalog, "glm-5.4") is None
 
 
 def test_resolve_model_exact_config_beats_display_alias() -> None:
@@ -1101,7 +1103,7 @@ def test_resolve_model_exact_config_beats_display_alias() -> None:
             }
         }
     }
-    resolved = ide_chat.resolve_model(catalog, "glm-5.2")
+    resolved = ide_chat.resolve_model(catalog, "ide-glm-5.2")
     assert resolved["config_name"] == "glm-5.2"
 
 
@@ -1130,7 +1132,7 @@ def test_resolve_model_max_can_use_solo_when_ide_has_no_max() -> None:
             },
         }
     }
-    resolved = ide_chat.resolve_model(catalog, "glm-5.4", prefer_max=True)
+    resolved = ide_chat.resolve_model(catalog, "solo-glm-5.4", prefer_max=True)
     assert resolved["endpoint"] == "solo"
     assert resolved["model_name"] == "glm-5.4__max"
     assert resolved["raw_chat_function"] == "solo_agent"

@@ -315,7 +315,7 @@ def test_chat_records_usage(config) -> None:
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -329,7 +329,7 @@ def test_chat_records_usage(config) -> None:
         assert event["status"] == 200
         assert event["api_key_id"] == record.id
         assert event["account_id"]
-        assert event["model"] == "test-model"
+        assert event["model"] == "ide-test-model"
         assert event["total_tokens"] == 7
         assert event["first_token_ms"] == 0
 

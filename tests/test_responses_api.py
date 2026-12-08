@@ -398,7 +398,7 @@ def test_responses_non_stream_text(config) -> None:
         response = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "打个招呼"},
+            json={"model": "ide-test-model", "input": "打个招呼"},
         )
         assert response.status_code == 200, response.text
         body = response.json()
@@ -441,7 +441,7 @@ def test_responses_non_stream_tool_call(config) -> None:
             "/v1/responses",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "input": "北京天气",
                 "tools": [WEATHER_TOOL],
             },
@@ -464,7 +464,7 @@ def test_responses_stream_emits_typed_events(config) -> None:
         response = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "打个招呼", "stream": True},
+            json={"model": "ide-test-model", "input": "打个招呼", "stream": True},
         )
         assert response.status_code == 200, response.text
         assert "[DONE]" not in response.text
@@ -488,7 +488,7 @@ def test_previous_response_id_replays_history(config) -> None:
         first = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "你好"},
+            json={"model": "ide-test-model", "input": "你好"},
         )
         assert first.status_code == 200, first.text
         response_id = first.json()["id"]
@@ -497,7 +497,7 @@ def test_previous_response_id_replays_history(config) -> None:
             "/v1/responses",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "input": "继续",
                 "previous_response_id": response_id,
             },
@@ -520,7 +520,7 @@ def test_previous_response_id_unknown_returns_error(config) -> None:
             "/v1/responses",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "input": "继续",
                 "previous_response_id": "resp_missing",
             },
@@ -538,7 +538,7 @@ def test_store_false_skips_history(config) -> None:
         response = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "你好", "store": False},
+            json={"model": "ide-test-model", "input": "你好", "store": False},
         )
         assert response.status_code == 200, response.text
         assert responses_routes.HISTORY.get(response.json()["id"]) is None
@@ -550,7 +550,7 @@ def test_responses_without_account_returns_error_envelope(config) -> None:
         response = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "hi"},
+            json={"model": "ide-test-model", "input": "hi"},
         )
     assert response.status_code == 503
     body = response.json()
@@ -564,7 +564,7 @@ def test_responses_rejects_invalid_key(config) -> None:
         response = client.post(
             "/v1/responses",
             headers={"x-api-key": "wrong"},
-            json={"model": "test-model", "input": "hi"},
+            json={"model": "ide-test-model", "input": "hi"},
         )
     assert response.status_code == 401
     assert response.json()["error"]["type"] == "authentication_error"
@@ -639,7 +639,7 @@ def test_history_survives_restart_via_sqlite(config) -> None:
         first = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "一"},
+            json={"model": "ide-test-model", "input": "一"},
         )
         assert first.status_code == 200, first.text
         response_id = first.json()["id"]
@@ -840,7 +840,7 @@ def test_responses_retrieve_endpoint(config) -> None:
         created = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "你好"},
+            json={"model": "ide-test-model", "input": "你好"},
         )
         assert created.status_code == 200, created.text
         response_id = created.json()["id"]
@@ -871,7 +871,7 @@ def test_responses_stream_first_token_error_returns_http_status(config) -> None:
             "/v1/responses",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "input": "hi",
                 "stream": True,
             },
@@ -888,7 +888,7 @@ def test_responses_records_own_endpoint(config) -> None:
         response = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "你好"},
+            json={"model": "ide-test-model", "input": "你好"},
         )
         assert response.status_code == 200, response.text
         with app.state.accounts.db.read() as conn:
@@ -905,7 +905,7 @@ def test_responses_forwards_upstream_headers(config) -> None:
         response = client.post(
             "/v1/responses",
             headers=headers(),
-            json={"model": "test-model", "input": "你好"},
+            json={"model": "ide-test-model", "input": "你好"},
         )
         assert response.status_code == 200, response.text
         # 排障头不能因为翻译层而丢掉（非流式只带 X-Request-Id）

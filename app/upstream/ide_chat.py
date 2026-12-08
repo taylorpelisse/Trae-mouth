@@ -2536,28 +2536,22 @@ WEB_AGENT_TYPES = {
     "work": "solo_work_remote",
     "design": "solo_design_remote",
 }
-CHANNEL_ALIASES = {
-    "ide": "ide",
-    "chat": "ide",
-    "solo": "solo",
-    "agent": "remote",
-    "remote": "remote",
-    "work": "work",
-    "design": "design",
-}
+MODEL_CHANNELS = ("ide", "solo", "work", "remote", "design")
 
 
-def parse_model_channel(model: str) -> tuple[str, str]:
-    """Split an optional ``channel/model`` or ``channel:model`` prefix."""
+def split_model_prefix(model: str) -> tuple[str, str]:
+    """把 ``ide-model`` / ``solo-model`` 拆成 (通道, 模型名)。
+
+    旧写法（裸模型名、``channel/model``）已下线：模型 ID 必须带通道前缀。
+    没有已知前缀时返回 ("", 原文)，由调用方按“模型不存在”处理。
+    """
+
     requested = str(model or "").strip()
     lowered = requested.lower()
-    for separator in ("/", ":"):
-        if separator not in lowered:
-            continue
-        prefix, rest = requested.split(separator, 1)
-        channel = CHANNEL_ALIASES.get(prefix.strip().lower())
-        if channel and rest.strip():
-            return channel, rest.strip()
+    for channel in MODEL_CHANNELS:
+        prefix = channel + "-"
+        if lowered.startswith(prefix) and len(requested) > len(prefix):
+            return channel, requested[len(prefix):].strip()
     return "", requested
 
 
@@ -2571,10 +2565,16 @@ def resolve_model(
     requested = str(model or "").strip()
     if not requested:
         return None
-    prefixed, stripped = parse_model_channel(requested)
+    prefixed, stripped = split_model_prefix(requested)
     if prefixed:
         channel = prefixed
         requested = stripped
+    elif not channel:
+        # 没有前缀的旧写法不再接受，避免同一个模型在列表里出现两套 ID
+        return None
+    channel = str(channel or "").strip().lower()
+    if channel not in MODEL_CHANNELS or not requested:
+        return None
     if requested.lower().endswith("__max"):
         prefer_max = True
         requested = requested[: -len("__max")]
@@ -2584,12 +2584,7 @@ def resolve_model(
     lowered = requested.lower()
     # 目录快照可能还没拉过；没有目录时按“模型不存在”处理，不抛异常
     groups = (catalog or {}).get("groups") or {}
-    channel = CHANNEL_ALIASES.get(str(channel or "").strip().lower(), "")
-    group_order = (
-        [channel]
-        if channel
-        else ["ide", "solo", "remote", "work", "design"]
-    )
+    group_order = [channel]
     candidates: list[tuple[str, Mapping[str, Any], list[str]]] = []
     for group_key in group_order:
         group = groups.get(group_key)

@@ -381,7 +381,7 @@ def test_messages_non_stream_returns_anthropic_text(config) -> None:
             "/v1/messages",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 100,
                 "messages": [{"role": "user", "content": "打个招呼"}],
             },
@@ -420,7 +420,7 @@ def test_messages_non_stream_returns_tool_use(config) -> None:
             "/v1/messages",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 100,
                 "messages": [{"role": "user", "content": "北京天气"}],
                 "tools": [WEATHER_TOOL],
@@ -447,7 +447,7 @@ def test_messages_stream_emits_anthropic_events(config) -> None:
             "/v1/messages",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 100,
                 "stream": True,
                 "messages": [{"role": "user", "content": "打个招呼"}],
@@ -480,7 +480,7 @@ def test_messages_without_account_returns_anthropic_error(config) -> None:
             "/v1/messages",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 10,
                 "messages": [{"role": "user", "content": "hi"}],
             },
@@ -499,7 +499,7 @@ def test_count_tokens_endpoint(config) -> None:
             "/v1/messages/count_tokens",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "你好"}],
             },
         )
@@ -515,7 +515,7 @@ def test_messages_rejects_invalid_key(config) -> None:
             "/v1/messages",
             headers={"x-api-key": "wrong"},
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 10,
                 "messages": [{"role": "user", "content": "hi"}],
             },
@@ -532,7 +532,7 @@ def test_count_tokens_counts_cjk_per_char(config) -> None:
             "/v1/messages/count_tokens",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "messages": [{"role": "user", "content": "你好世界" * 50}],
             },
         )
@@ -573,7 +573,7 @@ def test_messages_stream_first_token_error_returns_http_status(config) -> None:
             "/v1/messages",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 10,
                 "stream": True,
                 "messages": [{"role": "user", "content": "hi"}],
@@ -593,7 +593,7 @@ def test_messages_records_own_endpoint(config) -> None:
             "/v1/messages",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 10,
                 "messages": [{"role": "user", "content": "hi"}],
             },
@@ -615,7 +615,7 @@ def test_messages_forwards_upstream_headers(config) -> None:
             "/v1/messages",
             headers=headers(),
             json={
-                "model": "test-model",
+                "model": "ide-test-model",
                 "max_tokens": 10,
                 "messages": [{"role": "user", "content": "hi"}],
             },

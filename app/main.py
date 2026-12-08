@@ -78,7 +78,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.4.9"
+VERSION = "1.4.10"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -457,6 +457,8 @@ def _release_instance_lock(fd: int) -> None:
 
 PERSISTED_SETTING_KEYS = (
     "global_ide",
+    "models_list_ide",
+    "models_list_solo",
     "native_tools",
     "default_concurrency",
     "account_cooldown",
@@ -1739,6 +1741,10 @@ def create_app(
             "history_max_messages": config.history_max_messages,
             "native_history_ratio": config.native_history_ratio,
             "text_history_ratio": config.text_history_ratio,
+            "native_compact_summary": config.native_compact_summary,
+            "native_compact_notice": config.native_compact_notice,
+            "models_list_ide": config.models_list_ide,
+            "models_list_solo": config.models_list_solo,
             "allow_local_import": config.allow_local_import,
             "client_id": config.trae_client_id,
             "checkin_auto": config.checkin_auto,
