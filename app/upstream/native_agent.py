@@ -2128,6 +2128,44 @@ def plan_followup_turn(
     return HistoryPlan("followup", state.conversation_id, list(state.history_ids), tail)
 
 
+# --- 会话重建（rebase） -----------------------------------------------------
+#
+# 服务端历史只增不减；增量续聊又不经过裁剪，会话一路涨到上游的压缩线后，
+# 上游会直接结束本轮、不给正文也不给工具调用（实测 83 万 token 时开始返空）。
+# 这里复用「原生通道历史占比」这个设置：涨到占比线就整段重放一次，重放时
+# 裁到占比的 75%，留出足够余量——按字符估算 token 会有误差，余量太小会
+# 每轮都触发重建、相当于每轮整段重放。
+REBASE_HEADROOM = 0.75
+
+
+def rebase_threshold(input_limit: int, ratio: float) -> int:
+    """超过这个 token 数就重建会话；比例为 0 表示用户关掉了裁剪。"""
+
+    if ratio <= 0 or input_limit <= 0:
+        return 0
+    return int(input_limit * ratio)
+
+
+def rebase_candidates(
+    states: Iterable[Optional[NativeHistory]],
+    input_limit: int,
+    ratio: float,
+    account_id: str,
+) -> list[str]:
+    """需要重建的上游会话（达到占比线，或上一轮返空轮）。"""
+
+    limit = rebase_threshold(input_limit, ratio)
+    if limit <= 0:
+        return []
+    stale: list[str] = []
+    for state in states:
+        if state is None or state.account_id != account_id:
+            continue
+        if state.needs_rebase or state.prompt_tokens >= limit:
+            stale.append(state.conversation_id)
+    return stale
+
+
 def history_plan_reason(
     state: Optional[NativeHistory],
     messages: Iterable[Mapping[str, Any]],
@@ -2161,6 +2199,10 @@ class NativeHistory:
     account_id: str = ""
     history_ids: list[str] = field(default_factory=list)
     covered: list[dict[str, Any]] = field(default_factory=list)
+    # 上一轮上游实测的输入 token；接近预算时触发重建，避免撞上游压缩线
+    prompt_tokens: int = 0
+    # 上一轮原生返空轮，下一轮强制整段重放
+    needs_rebase: bool = False
     updated_at: int = 0
 
 
@@ -2188,6 +2230,8 @@ class NativeHistoryStore:
             account_id=row["account_id"] or "",
             history_ids=self._loads(row["history_ids"], []),
             covered=self._loads(row["covered"], []),
+            prompt_tokens=int(row["prompt_tokens"] or 0),
+            needs_rebase=bool(row["needs_rebase"]),
             updated_at=int(row["updated_at"] or 0),
         )
 
@@ -2258,7 +2302,7 @@ class NativeHistoryStore:
                 "VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_key, conversation_id) "
                 "DO UPDATE SET account_id=excluded.account_id, "
                 "history_ids=excluded.history_ids, covered=excluded.covered, "
-                "updated_at=excluded.updated_at",
+                "needs_rebase=0, updated_at=excluded.updated_at",
                 (
                     key,
                     conversation_id,
@@ -2273,6 +2317,32 @@ class NativeHistoryStore:
                 "conversation_id NOT IN (SELECT conversation_id FROM native_history "
                 "WHERE conversation_key = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
                 (key, key, self.SLOT_LIMIT),
+            )
+
+    def set_prompt_tokens(
+        self, key: str, conversation_id: str, prompt_tokens: int
+    ) -> None:
+        """记下这一轮上游实测的输入 token，下一轮据此判断要不要重建会话。"""
+
+        if not key or not conversation_id or prompt_tokens <= 0:
+            return
+        with self.db.tx() as conn:
+            conn.execute(
+                "UPDATE native_history SET prompt_tokens = ?, updated_at = ? "
+                "WHERE conversation_key = ? AND conversation_id = ?",
+                (int(prompt_tokens), int(time.time()), key, conversation_id),
+            )
+
+    def mark_rebase(self, key: str, conversation_id: str) -> None:
+        """上一轮原生返空轮：下一轮不要再续接，直接整段重放。"""
+
+        if not key or not conversation_id:
+            return
+        with self.db.tx() as conn:
+            conn.execute(
+                "UPDATE native_history SET needs_rebase = 1, updated_at = ? "
+                "WHERE conversation_key = ? AND conversation_id = ?",
+                (int(time.time()), key, conversation_id),
             )
 
     def clear(self, key: str, conversation_id: str = "") -> None:

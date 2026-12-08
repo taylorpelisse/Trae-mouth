@@ -175,6 +175,47 @@ def test_continuation_tail_reaches_plan_on_tool_round() -> None:
     assert picked is state
 
 
+def test_rebase_triggers_at_ratio_and_after_empty_turn() -> None:
+    base = long_history()
+    state = history("c-long", fingerprint(base), ["h1", "h2"])
+    # 上限 1000、占比 0.875 → 875 触发
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "acc") == []
+    state.prompt_tokens = 874
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "acc") == []
+    state.prompt_tokens = 875
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "acc") == ["c-long"]
+    # 占比 0 = 用户关闭裁剪，不重建
+    assert native_agent.rebase_candidates([state], 1000, 0, "acc") == []
+    # 上一轮返空轮：不看 token 数，直接重建
+    state.prompt_tokens = 0
+    state.needs_rebase = True
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "acc") == ["c-long"]
+    # 换号后不处理别的账号的槽位
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "other") == []
+    # 重建目标比触发线低，留出余量
+    assert native_agent.REBASE_HEADROOM < 1
+
+
+def test_history_store_tracks_prompt_tokens_and_rebase_flag(config) -> None:
+    from app.db import Database
+
+    db = Database(config.db_path)
+    db.migrate()
+    store = native_agent.NativeHistoryStore(db)
+    first = [{"role": "user", "content": "一"}]
+    store.record("k", "c1", "a1", ["h1"], first)
+    store.set_prompt_tokens("k", "c1", 830000)
+    state = store.get("k")
+    assert state.prompt_tokens == 830000
+    store.mark_rebase("k", "c1")
+    assert store.get("k").needs_rebase is True
+    # 记录新一轮成功后清掉「需要重建」标记，token 数保留到实测回填
+    store.record("k", "c1", "a1", ["h2"], first)
+    state = store.get("k")
+    assert state.needs_rebase is False
+    assert state.prompt_tokens == 830000
+
+
 def test_sessions_coexist_and_are_picked_by_pending(config) -> None:
     from app.db import Database
 

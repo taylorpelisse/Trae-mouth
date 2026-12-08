@@ -562,6 +562,15 @@ class Database:
                 ("import_codes", IMPORT_CODE_COLUMNS),
                 ("credit_balance", CREDIT_COLUMNS),
                 ("response_history", {"api_key_id": "TEXT NOT NULL DEFAULT ''"}),
+                (
+                    "native_history",
+                    {
+                        # 上一轮上游实测 prompt token，用来自动触发历史重建
+                        "prompt_tokens": "INTEGER NOT NULL DEFAULT 0",
+                        # 上一轮原生返空轮：下一轮强制重建，不再续接
+                        "needs_rebase": "INTEGER NOT NULL DEFAULT 0",
+                    },
+                ),
             ):
                 present = {
                     row["name"]

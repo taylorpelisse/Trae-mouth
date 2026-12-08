@@ -371,6 +371,9 @@ _HISTORY_RATIOS: dict[str, tuple[float, float]] = {}
 # 按请求记而不是按会话记：并发分支共用一个 conversation_key 时，按会话
 # 存会把 A 的字符数和 B 的用量配对，算出的比例会被压到下限。
 _LAST_RENDER: dict[str, tuple[int, str]] = {}
+# request_id -> (conversation_key, conversation_id)；记下这次请求用的是哪条
+# 上游会话，收尾时把实测 prompt token 写回对应槽位。
+_TURN_SLOT: dict[str, tuple[str, str]] = {}
 
 
 def _history_ratio(conversation_key: str) -> tuple[float, str]:
@@ -1844,6 +1847,13 @@ def create_openai_router(
         last_render = _LAST_RENDER.pop(request_id, None)
         if last_render is not None and last_render[1] == "replay":
             remember_history_ratio(conversation_key, last_render[0], prompt_tokens)
+        # 这一轮上游实测的输入 token 写回会话槽位，下一轮据此判断要不要重建
+        slot = _TURN_SLOT.pop(request_id, None)
+        if slot is not None and prompt_tokens > 0:
+            try:
+                history_store.set_prompt_tokens(slot[0], slot[1], prompt_tokens)
+            except Exception:
+                pass
         completion_tokens = int(payload.get("completion_tokens") or 0)
         total_tokens = int(
             payload.get("total_tokens") or prompt_tokens + completion_tokens
@@ -2219,50 +2229,88 @@ def create_openai_router(
                     *(upload_one(url) for url in urls), return_exceptions=True
                 )
             )
+            # 原生历史预算 = 模型输入上限 × 通道占比。0 表示不主动裁剪，
+            # 交给上游决定；换算成字符要用同一会话实测的字符/token，估算值
+            # 对代码类内容会低估，导致超限请求被原样发出去。
+            input_limit = _prompt_token_limit(resolved)
+            native_ratio = float(getattr(config, "native_history_ratio", 0) or 0)
+            rebasing = False
             if server_history:
-                # 服务端历史续聊：同一 key 下可能有多个上游会话（并行分支），
-                # 逐个试前缀顺延 / 压缩锚定 / 短片桥接，选最合适的一条。
+                # 服务端历史只增不减，增量续聊又不经过裁剪；涨到占比线就重建。
                 states = history_store.list(conversation_key)
-                plan, state = native_agent.plan_history_turn_multi(
-                    states,
-                    payload.messages,
-                    record.id,
-                    allow_tool_tail=followup_history,
+                stale = native_agent.rebase_candidates(
+                    states, input_limit, native_ratio, record.id
                 )
-                if plan.mode == "replay" and followup is not None and followup_history:
-                    # 工具结果后夹带的用户输入让增量续接对不上；历史其实都在
-                    # 服务端，引用它、只发工具结果和追加输入。
-                    follow_state = next(
-                        (
-                            item
-                            for item in states
-                            if item.conversation_id == followup.conversation_id
-                        ),
-                        None,
+                if stale:
+                    rebasing = True
+                    for item in states:
+                        if item.conversation_id in stale:
+                            logger.info(
+                                "native rebase: conv=%s prompt_tokens=%d "
+                                "needs_rebase=%s limit=%d",
+                                item.conversation_id[:8],
+                                item.prompt_tokens,
+                                item.needs_rebase,
+                                native_agent.rebase_threshold(input_limit, native_ratio),
+                            )
+                            history_store.clear(
+                                conversation_key, item.conversation_id
+                            )
+                    plan = native_agent.HistoryPlan()
+                    state = None
+                    plan_reason = "rebase"
+                else:
+                    # 服务端历史续聊：同一 key 下可能有多个上游会话（并行分支），
+                    # 逐个试前缀顺延 / 压缩锚定 / 短片桥接，选最合适的一条。
+                    plan, state = native_agent.plan_history_turn_multi(
+                        states,
+                        payload.messages,
+                        record.id,
+                        allow_tool_tail=followup_history,
                     )
-                    plan = native_agent.plan_followup_turn(
-                        follow_state, followup, payload.messages, record.id
-                    )
-                if plan.mode in {"incremental", "anchor", "bridge", "followup"}:
-                    # 续接都依赖服务端仍留着那些历史条目；缺了就退回重放。
-                    missing = await native_agent.query_history(
-                        config,
-                        secrets.token,
-                        record.user_id,
-                        device,
-                        plan.history_ids,
-                        transport=transport,
-                        client=async_client,
-                    )
-                    if missing is None or missing:
-                        logger.info(
-                            "native server history unavailable or missing %s "
-                            "item(s); replaying full history",
-                            "unknown" if missing is None else len(missing),
+                    if (
+                        plan.mode == "replay"
+                        and followup is not None
+                        and followup_history
+                    ):
+                        # 工具结果后夹带的用户输入让增量续接对不上；历史其实都在
+                        # 服务端，引用它、只发工具结果和追加输入。
+                        follow_state = next(
+                            (
+                                item
+                                for item in states
+                                if item.conversation_id == followup.conversation_id
+                            ),
+                            None,
                         )
-                        plan = native_agent.HistoryPlan()
-                        plan_reason = "server_missing_history"
-                if plan.mode in {"incremental", "anchor", "bridge", "followup"}:
+                        plan = native_agent.plan_followup_turn(
+                            follow_state, followup, payload.messages, record.id
+                        )
+                    if plan.mode in {"incremental", "anchor", "bridge", "followup"}:
+                        # 续接都依赖服务端仍留着那些历史条目；缺了就退回重放。
+                        missing = await native_agent.query_history(
+                            config,
+                            secrets.token,
+                            record.user_id,
+                            device,
+                            plan.history_ids,
+                            transport=transport,
+                            client=async_client,
+                        )
+                        if missing is None or missing:
+                            logger.info(
+                                "native server history unavailable or missing %s "
+                                "item(s); replaying full history",
+                                "unknown" if missing is None else len(missing),
+                            )
+                            plan = native_agent.HistoryPlan()
+                            plan_reason = "server_missing_history"
+                if not rebasing and plan.mode in {
+                    "incremental",
+                    "anchor",
+                    "bridge",
+                    "followup",
+                }:
                     conversation_id = plan.conversation_id
                     session_id = uuid.uuid4().hex[:24]
                     history_ids = plan.history_ids
@@ -2281,21 +2329,28 @@ def create_openai_router(
                             "server history bridge",
                             len(plan.tail),
                         )
-                else:
-                    if not plan_reason:
-                        plan_reason = native_agent.history_plan_reason_multi(
-                            states, payload.messages, record.id
-                        )
+                elif not rebasing and not plan_reason:
+                    plan_reason = native_agent.history_plan_reason_multi(
+                        states, payload.messages, record.id
+                    )
             else:
                 plan_reason = "server_history_disabled"
-            # 原生历史预算 = 模型输入上限 × 通道占比。0 表示不主动裁剪，
-            # 交给上游决定；换算成字符要用同一会话实测的字符/token，估算值
-            # 对代码类内容会低估，导致超限请求被原样发出去。
-            input_limit = _prompt_token_limit(resolved)
-            native_ratio = float(getattr(config, "native_history_ratio", 0) or 0)
-            token_budget = int(input_limit * native_ratio) if native_ratio > 0 else 0
+            # 重建时按占比的 75% 裁，留出余量，避免每轮都触发重建。
+            budget_ratio = (
+                native_ratio * native_agent.REBASE_HEADROOM if rebasing else native_ratio
+            )
+            token_budget = int(input_limit * budget_ratio) if budget_ratio > 0 else 0
             configured = int(getattr(config, "native_history_chars", 0) or 0)
             history_ratio, history_source = _history_ratio(conversation_key)
+            trim_ratio = history_ratio if history_source == "measured" else 0.0
+            if rebasing:
+                # 字符换算成 token 有误差，重建时再收 20%，否则裁完仍可能贴着
+                # 触发线，上一轮刚重建下一轮又重建，等于每轮整段重放。
+                trim_ratio = (
+                    max(_HISTORY_RATIO_MIN, trim_ratio * 0.8)
+                    if trim_ratio
+                    else _HISTORY_RATIO_MIN
+                )
             history_context = input_limit
             render_stats: dict[str, Any] = {}
             prompt = native_agent.render_messages(
@@ -2305,7 +2360,7 @@ def create_openai_router(
                 prompt,
                 token_budget,
                 configured,
-                history_ratio if history_source == "measured" else 0.0,
+                trim_ratio,
             )
             if need_trim:
                 prompt = native_agent.render_messages(
@@ -2433,6 +2488,9 @@ def create_openai_router(
         # 本轮的原生状态。空响应重试时每次重新构造，避免上一轮的
         # task_id / history_ids / pending 混进新一轮。
         turn_conversation = session.conversation_id if continuation else conversation_id
+        _TURN_SLOT[request_id] = (conversation_key, turn_conversation)
+        if len(_TURN_SLOT) > 512:
+            _TURN_SLOT.clear()
         turn = native_agent.NativeTurn(**turn_args)
         # 诊断：这一轮账单按哪个 id 查，出问题时可据此直接问上游
         logger.info(
@@ -2513,7 +2571,11 @@ def create_openai_router(
             if empty_retries <= 0:
                 await native_billing_tracker.drop(turn.usage_id, request_id)
                 release_gate()
-                reset_native_state(turn_conversation)
+                # 只丢任务状态；服务端历史留着并标记重建，下一轮整段重放把
+                # 会话压回预算内，而不是继续贴着上游压缩线续接。
+                native_store.clear(conversation_key, turn_conversation)
+                if server_history:
+                    history_store.mark_rebase(conversation_key, turn_conversation)
                 raise native_agent.NativeUnavailable(
                     "native turn finished without any payload"
                 )
