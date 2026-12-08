@@ -1854,6 +1854,16 @@ def create_openai_router(
                 history_store.set_prompt_tokens(slot[0], slot[1], prompt_tokens)
             except Exception:
                 pass
+        if (
+            slot is not None
+            and status >= 400
+            and native_agent.should_rebase_on_error(error)
+        ):
+            # 带工具只出思考/什么都没出：下一轮别在旧会话上继续，直接重建
+            try:
+                history_store.mark_rebase(slot[0], slot[1])
+            except Exception:
+                pass
         completion_tokens = int(payload.get("completion_tokens") or 0)
         total_tokens = int(
             payload.get("total_tokens") or prompt_tokens + completion_tokens

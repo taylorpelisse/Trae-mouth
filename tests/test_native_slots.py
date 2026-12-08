@@ -163,6 +163,19 @@ def test_continuation_tail_keeps_only_new_tool_result() -> None:
     assert native_agent.continuation_tail(covered, noisy) is None
 
 
+def test_new_short_session_does_not_inherit_old_history() -> None:
+    base = long_history()
+    state = history("c-long", fingerprint(base), ["h1", "h2"])
+    # 新任务复用同一个会话 id：一句「你好」不能接到老会话上
+    fresh = [
+        {"role": "system", "content": "你是压测助手，回答尽量短。"},
+        {"role": "user", "content": "你好"},
+    ]
+    plan, picked = native_agent.plan_history_turn_multi([state], fresh, "acc")
+    assert plan.mode == "replay"
+    assert picked is None
+
+
 def test_continuation_tail_reaches_plan_on_tool_round() -> None:
     base = long_history()
     state = history("c-long", fingerprint(base), ["h1", "h2", "h3"])
@@ -214,6 +227,21 @@ def test_history_store_tracks_prompt_tokens_and_rebase_flag(config) -> None:
     state = store.get("k")
     assert state.needs_rebase is False
     assert state.prompt_tokens == 830000
+
+
+def test_rebase_on_empty_tool_turn_errors() -> None:
+    assert native_agent.should_rebase_on_error(
+        "model returned reasoning but no tool call"
+    )
+    assert native_agent.should_rebase_on_error(
+        "model returned neither text nor a tool call"
+    )
+    # 客户端强制 required 没调工具：是请求写法问题，不该重建
+    assert not native_agent.should_rebase_on_error(
+        "model did not call a required tool"
+    )
+    assert not native_agent.should_rebase_on_error("")
+    assert not native_agent.should_rebase_on_error("native HTTP 504")
 
 
 def test_sessions_coexist_and_are_picked_by_pending(config) -> None:

@@ -1771,6 +1771,40 @@ class HistoryPlan:
 HISTORY_ID_LIMIT = 950
 
 
+def _mark_of(value: Mapping[str, Any]) -> str:
+    return json.dumps(dict(value), sort_keys=True, ensure_ascii=False)
+
+
+def same_conversation_root(
+    covered: Iterable[Mapping[str, Any]],
+    items: Iterable[Mapping[str, Any]],
+) -> bool:
+    """这次请求是不是同一条对话的延续。
+
+    客户端跨任务复用同一个会话 id 时，新开一句「你好」也会落进老会话的
+    状态里；续接前必须确认根对得上：本次的第一条用户消息在历史里，或者
+    非系统消息至少一半能在历史里找到（客户端压缩过历史的情况）。
+    """
+
+    known = {_mark_of(item) for item in covered if isinstance(item, Mapping)}
+    rows = [item for item in items if isinstance(item, Mapping)]
+    if not known or not rows:
+        return False
+    for item in rows:
+        if str(item.get("role") or "").lower() == "user":
+            if _mark_of(message_fingerprint(item)) in known:
+                return True
+            break
+    total = hit = 0
+    for item in rows:
+        if str(item.get("role") or "").lower() in {"system", "developer"}:
+            continue
+        total += 1
+        if _mark_of(message_fingerprint(item)) in known:
+            hit += 1
+    return total >= 2 and hit * 2 >= total
+
+
 def anchor_tail(
     covered: Iterable[Mapping[str, Any]],
     messages: Iterable[Mapping[str, Any]],
@@ -1790,6 +1824,9 @@ def anchor_tail(
     items = [message for message in messages if isinstance(message, Mapping)]
     known = [message for message in covered if isinstance(message, Mapping)]
     if not items or not known:
+        return None
+    # 新任务也可能复用同一个会话 id：根对不上就不要接老历史
+    if not same_conversation_root(known, items):
         return None
     last = items[-1]
     if str(last.get("role") or "").lower() != "user":
@@ -1838,6 +1875,8 @@ def continuation_tail(
     items = [message for message in messages if isinstance(message, Mapping)]
     known = [message for message in covered if isinstance(message, Mapping)]
     if not items or not known:
+        return None
+    if not same_conversation_root(known, items):
         return None
 
     def mark(value: Mapping[str, Any]) -> str:
@@ -1953,10 +1992,9 @@ def bridge_tail(
     # 最后一条已经进过历史：客户端在重试同一问，交给增量/anchor 判定
     if marks[-1] in covered:
         return None
-    # 必须像同一条会话的另一截视图：首条与历史首条一致，或至少一半消息
-    # 能在历史里找到。首条不同、内容也基本不重合的，是另一段对话。
-    overlap = sum(1 for mark in marks if mark in covered)
-    if marks[0] != covered[0] and overlap * 2 < len(marks):
+    # 必须确认是同一条对话：新任务复用同一个会话 id 时，一句「你好」不能
+    # 挂到老会话上，否则模型会带着上一个任务的上下文回答。
+    if not same_conversation_root(covered, items):
         return None
     return items
 
@@ -2164,6 +2202,19 @@ def rebase_candidates(
         if state.needs_rebase or state.prompt_tokens >= limit:
             stale.append(state.conversation_id)
     return stale
+
+
+# 带工具却只出思考（或干脆什么都没出）时，长上下文往往已经贴着上游压缩线；
+# 这一轮报错，下一轮直接重建，避免连续撞同一条会话。
+REBASE_ERRORS = (
+    "model returned reasoning but no tool call",
+    "model returned neither text nor a tool call",
+)
+
+
+def should_rebase_on_error(error: str) -> bool:
+    text = str(error or "")
+    return any(item in text for item in REBASE_ERRORS)
 
 
 def history_plan_reason(
