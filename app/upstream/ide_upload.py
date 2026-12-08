@@ -12,11 +12,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
+import ipaddress
 import logging
+import socket
 import threading
+import urllib.parse
 import uuid
 import zlib
 from collections import OrderedDict
@@ -32,6 +36,10 @@ logger = logging.getLogger(__name__)
 _CACHE_LIMIT = 256
 _cache: "OrderedDict[tuple[str, str, str], str]" = OrderedDict()
 _cache_lock = threading.Lock()
+
+# 远程图片：单张上限 20MB，够覆盖截图和照片；不跟重定向，避免绕过内网检查
+REMOTE_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+REMOTE_IMAGE_TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
 
 def clear_cache() -> None:
@@ -57,6 +65,116 @@ def _cache_put(account_id: str, kind: str, digest: str, resource_id: str) -> Non
         _cache.move_to_end((account_id, kind, digest))
         while len(_cache) > _CACHE_LIMIT:
             _cache.popitem(last=False)
+
+
+def _host_is_public(host: str) -> bool:
+    """远程图片只允许公网地址，避免代用户访问内网（SSRF）。"""
+
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        address = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+def _remote_media_type(raw: bytes, declared: str) -> str:
+    """优先用响应头，缺失或不对时按文件头判断图片类型。"""
+
+    if declared.startswith("image/"):
+        return declared
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:2] == b"\xff\xd8":
+        return "image/jpeg"
+    if raw[:6] in {b"GIF87a", b"GIF89a"}:
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+async def remote_image_data_url(
+    url: str,
+    *,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> str:
+    """下载远程图片并转成 data URL；失败返回空串。
+
+    只接受 http(s)、只解析公网地址、逐跳校验重定向、限制单张体积，避免
+    网关变成访问内网的代理。最多跟 3 次跳转，常见图床 CDN 够用。
+    """
+
+    current = url
+    async with httpx.AsyncClient(
+        timeout=REMOTE_IMAGE_TIMEOUT,
+        transport=transport,
+        follow_redirects=False,
+    ) as client:
+        for _ in range(4):
+            parsed = urllib.parse.urlsplit(current)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                return ""
+            if not _host_is_public(parsed.hostname):
+                logger.warning("remote image host rejected: %s", parsed.hostname)
+                return ""
+            try:
+                async with client.stream(
+                    "GET", current, headers={"Accept": "image/*"}
+                ) as response:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location") or ""
+                        if not location:
+                            return ""
+                        current = urllib.parse.urljoin(current, location)
+                        continue
+                    if response.status_code != 200:
+                        return ""
+                    declared = (
+                        response.headers.get("content-type") or ""
+                    ).split(";", 1)[0].strip().lower()
+                    length = response.headers.get("content-length")
+                    if length:
+                        try:
+                            if int(length) > REMOTE_IMAGE_MAX_BYTES:
+                                return ""
+                        except ValueError:
+                            pass
+                    raw = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > REMOTE_IMAGE_MAX_BYTES:
+                            return ""
+                    if not raw:
+                        return ""
+                    media = _remote_media_type(bytes(raw), declared)
+                    if not media:
+                        return ""
+                    return (
+                        "data:"
+                        + media
+                        + ";base64,"
+                        + base64.b64encode(bytes(raw)).decode("ascii")
+                    )
+            except (httpx.HTTPError, OSError):
+                return ""
+    return ""
 
 
 def parse_data_url(value: Any) -> Optional[tuple[str, bytes]]:
@@ -262,9 +380,18 @@ async def upload_image(
     transport: Optional[httpx.AsyncBaseTransport] = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> str:
-    """上传一张内联图片并返回上游引用编号；失败返回空串。"""
+    """上传一张图片并返回上游引用编号；失败返回空串。
 
-    parsed = parse_data_url(data_url)
+    接受内联 data URL 和 http(s) 直链：直链先下载再转 data URL，下载失败
+    与上传失败一样返回空串，由调用方决定重试或回退。
+    """
+
+    value = data_url
+    if isinstance(value, str) and value.startswith(("http://", "https://")):
+        value = await remote_image_data_url(value, transport=transport)
+        if not value:
+            return ""
+    parsed = parse_data_url(value)
     if not parsed:
         return ""
     mime, raw = parsed

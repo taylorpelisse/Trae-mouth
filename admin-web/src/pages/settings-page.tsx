@@ -961,12 +961,42 @@ function NumberField({
   value: unknown;
   onChange: (value: number) => void;
 }) {
+  // 输入框保留原始文本：受控回填成 Number 会把「0.」变成「0」，小数点打不进去
+  const [text, setText] = useState(
+    value === undefined || value === null ? "" : String(value),
+  );
+  const lastValue = useRef(value);
+  useEffect(() => {
+    if (value !== lastValue.current) {
+      lastValue.current = value;
+      setText(value === undefined || value === null ? "" : String(value));
+    }
+  }, [value]);
+  const handle = (raw: string) => {
+    const clean = raw.replace(/[^\d.-]/g, "");
+    setText(clean);
+    // 允许「0.」「-.」这类还没输完的中间状态，不往上抛
+    if (
+      clean === "" ||
+      clean === "-" ||
+      clean === "." ||
+      clean === "-." ||
+      clean.endsWith(".")
+    ) {
+      return;
+    }
+    const parsed = Number(clean);
+    if (Number.isFinite(parsed)) {
+      lastValue.current = parsed;
+      onChange(parsed);
+    }
+  };
   return (
     <FormField label={label} hint={hint}>
       <Input
-        inputMode="numeric"
-        value={value === undefined || value === null ? "" : String(value)}
-        onChange={(event) => onChange(Number(event.target.value.replace(/[^\d.-]/g, "")))}
+        inputMode="decimal"
+        value={text}
+        onChange={(event) => handle(event.target.value)}
       />
     </FormField>
   );

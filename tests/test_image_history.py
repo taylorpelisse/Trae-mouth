@@ -15,6 +15,9 @@ def test_store_append_and_lookup(tmp_path) -> None:
     assert store.append("k", [("c", "image/png")]) == [3]
     assert [item["seq"] for item in store.list("k")] == [1, 2, 3]
     assert store.get("k", 2)["image_id"] == "b"
+    # 同一张图跨轮重发时复用原序号，不重复追加
+    assert store.append("k", [("b", "image/jpeg")]) == []
+    assert [item["seq"] for item in store.list("k")] == [1, 2, 3]
     store.clear("k")
     assert store.list("k") == []
 

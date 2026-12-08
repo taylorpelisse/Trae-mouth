@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
 from fastapi.testclient import TestClient
 
-from app.main import create_app
+from app.main import _apply_persisted_settings, create_app
 from tests.conftest import make_jwt
 from tests.test_api import setup_admin
 from tests.test_openai_api import make_client as make_chat_client, prepare, sse
@@ -217,3 +218,43 @@ def test_settings_reject_non_numeric_values(config) -> None:
         )
         assert response.status_code == 400
         assert client.app.state.config.first_token_timeout == before
+
+
+def test_compact_toggles_persist(config) -> None:
+    """AI 总结压缩 / 压缩提示两个开关必须落库，重启后仍然生效。"""
+    client = TestClient(
+        create_app(
+            config,
+            transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+        )
+    )
+    with client:
+        headers = setup_admin(client)
+        response = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={
+                "values": {
+                    "native_compact_summary": True,
+                    "native_compact_notice": True,
+                }
+            },
+        )
+        assert response.status_code == 200, response.text
+        cfg = client.app.state.config
+        assert cfg.native_compact_summary is True
+        assert cfg.native_compact_notice is True
+        # 落库的是 JSON 字面量（true / false）
+        assert json.loads(
+            client.app.state.db.get_setting("config:native_compact_summary")
+        ) is True
+        assert json.loads(
+            client.app.state.db.get_setting("config:native_compact_notice")
+        ) is True
+
+        # 模拟重启：内存回到默认，再按持久化设置回填
+        cfg.native_compact_summary = False
+        cfg.native_compact_notice = False
+        _apply_persisted_settings(cfg, client.app.state.db)
+        assert cfg.native_compact_summary is True
+        assert cfg.native_compact_notice is True

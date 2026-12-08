@@ -13,7 +13,11 @@ class ImageHistoryStore:
         self.db = db
 
     def append(self, key: str, images: list[tuple[str, str]]) -> list[int]:
-        """追加本轮图片，返回分配到的序号；空输入直接返回空列表。"""
+        """追加本轮图片，返回分配到的序号；空输入直接返回空列表。
+
+        同一会话里已经存在的图片编号不重复追加：同一张图跨轮重发时只会
+        复用原序号，避免序号膨胀、view_image 对不上。
+        """
 
         if not key or not images:
             return []
@@ -25,8 +29,15 @@ class ImageHistoryStore:
                 (key,),
             ).fetchone()
             seq = int(row["top"] or 0) if row else 0
+            existing = {
+                str(item["image_id"])
+                for item in conn.execute(
+                    "SELECT image_id FROM conversation_images WHERE conversation_key = ?",
+                    (key,),
+                ).fetchall()
+            }
             for image_id, media_type in images:
-                if not image_id:
+                if not image_id or image_id in existing:
                     continue
                 seq += 1
                 conn.execute(
@@ -34,6 +45,7 @@ class ImageHistoryStore:
                     "media_type, created_at) VALUES (?,?,?,?,?)",
                     (key, seq, image_id, media_type or "image/png", now),
                 )
+                existing.add(image_id)
                 seqs.append(seq)
         return seqs
 

@@ -715,6 +715,134 @@ def test_render_messages_drops_all_images_from_text() -> None:
     assert "base64" not in text
 
 
+def test_last_user_image_only_considers_tail_user_block() -> None:
+    image_content = [
+        {"type": "text", "text": "看图"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+    ]
+    # 图文拆成尾部两条用户消息：仍取带图那条
+    index, content = native_agent.last_user_image(
+        [
+            {"role": "user", "content": image_content},
+            {"role": "user", "content": [{"type": "text", "text": "追问"}]},
+        ]
+    )
+    assert index == 0
+    assert content == image_content
+    # 中间隔了一轮回答：旧图属于历史，不再当本轮附件
+    index, content = native_agent.last_user_image(
+        [
+            {"role": "user", "content": image_content},
+            {"role": "assistant", "content": "收到"},
+            {"role": "user", "content": [{"type": "text", "text": "追问"}]},
+        ]
+    )
+    assert (index, content) == (-1, None)
+
+
+def test_tool_image_urls_only_current_round() -> None:
+    old = {"type": "image_url", "image_url": {"url": "data:image/png;base64,OLD"}}
+    new = {"type": "image_url", "image_url": {"url": "data:image/png;base64,NEW"}}
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "screenshot", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "text", "text": "旧截图"}, old],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {"name": "screenshot", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_2",
+            "content": [{"type": "text", "text": "新截图"}, new],
+        },
+    ]
+    assert native_agent.tool_image_urls(messages) == ["data:image/png;base64,NEW"]
+    marked = native_agent.mark_tool_images(
+        messages, {"data:image/png;base64,NEW": "tos/new.trae"}
+    )
+    # 历史工具图原样保留，只有本轮换成引用文字
+    assert marked[1]["content"][1]["type"] == "image_url"
+    assert marked[3]["content"][1]["text"] == (
+        "[工具结果图片 #1，已作为本轮附件]"
+    )
+
+
+def test_native_does_not_attach_old_image_after_reply(config) -> None:
+    # 中间隔了一轮回答的旧图属于历史，不能当成本轮附件重新上传
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "看这张图"},
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,QUJD",
+                            },
+                        ],
+                    },
+                    {"role": "assistant", "content": "红色"},
+                    {"role": "user", "content": "图里是什么"},
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert [kind for kind, _ in seen if kind == "upload_url"] == []
+        create = next(payload for kind, payload in seen if kind == "create")
+        parts = create["user_input"]["messages"]
+        assert not [part for part in parts if part.get("type") == "image"]
+
+
+def test_render_messages_skips_attached_image_message() -> None:
+    text = native_agent.render_messages(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "看这张图"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                ],
+            },
+            {"role": "user", "content": [{"type": "text", "text": "这是什么"}]},
+        ],
+        attached_image_index=0,
+    )
+    assert "看这张图" in text and "这是什么" in text
+    assert "[历史图片" not in text
+    assert "base64" not in text
+
+
 def test_native_uses_uploaded_image_reference(config) -> None:
     seen: list[tuple[str, dict]] = []
     app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
@@ -800,6 +928,155 @@ def test_native_uploads_only_current_turn_images(config) -> None:
         # 历史图片不进入请求，正文里只留引用占位
         assert "[历史图片（已省略）]" in parts[0]["text_content"]
         assert "base64" not in parts[0]["text_content"]
+
+
+def test_native_attaches_previous_user_message_image(config) -> None:
+    # 图文拆成两条用户消息时，图片属于最近一条带图消息，仍要作为本轮附件
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "看这张图"},
+                            {
+                                "type": "image_url",
+                                "image_url": "data:image/png;base64,QUJD",
+                            },
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "图片里是什么"}],
+                    },
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        uploads = [payload for kind, payload in seen if kind == "upload_url"]
+        assert len(uploads) == 1
+        create = next(payload for kind, payload in seen if kind == "create")
+        parts = create["user_input"]["messages"]
+        assert len([part for part in parts if part.get("type") == "image"]) == 1
+        # 附件单独提交，正文不再说图片已省略
+        assert "[历史图片" not in parts[0]["text_content"]
+        assert "看这张图" in parts[0]["text_content"]
+        assert "图片里是什么" in parts[0]["text_content"]
+
+
+def test_native_replays_tool_result_images(config) -> None:
+    # 会话状态丢失后的无状态重放：工具结果里的图片不能只留文字
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen, upload_ok=True)
+    ide_upload.clear_cache()
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "截个图"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "name": "get_weather",
+                        "content": [
+                            {"type": "text", "text": "截图完成"},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data:image/png;base64,QUJD"
+                                },
+                            },
+                        ],
+                    },
+                    {"role": "user", "content": "图片里是什么"},
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        # 工具结果里的图片要上传并作为本轮附件提交
+        uploads = [payload for kind, payload in seen if kind == "upload_url"]
+        assert len(uploads) == 1
+        create = next(payload for kind, payload in seen if kind == "create")
+        parts = create["user_input"]["messages"]
+        assert len([part for part in parts if part.get("type") == "image"]) == 1
+        # 正文只留引用文字，不带 base64
+        assert "[工具结果图片 #1" in parts[0]["text_content"]
+        assert "base64" not in parts[0]["text_content"]
+
+
+def test_tool_image_urls_dedupes_and_skips_user_messages() -> None:
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
+    tool = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": [{"type": "text", "text": "结果"}, image],
+    }
+    user = {
+        "role": "user",
+        "content": [{"type": "text", "text": "看图"}, image],
+    }
+    assert native_agent.tool_image_urls([user, tool, tool]) == [
+        "data:image/png;base64,AAA"
+    ]
+
+
+def test_mark_tool_images_replaces_blocks() -> None:
+    tool = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": [
+            {"type": "text", "text": "结果"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,AAA"},
+            },
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,BBB"},
+            },
+        ],
+    }
+    marked = native_agent.mark_tool_images(
+        [tool],
+        {
+            "data:image/png;base64,AAA": "tos/a.trae",
+            "data:image/png;base64,BBB": "",
+        },
+    )
+    types = [part["type"] for part in marked[0]["content"]]
+    assert types == ["text", "text", "text"]
+    assert marked[0]["content"][1]["text"] == "[工具结果图片 #1，已作为本轮附件]"
+    assert marked[0]["content"][2]["text"] == "[工具结果图片，加载失败]"
+    # 不改原消息
+    assert tool["content"][1]["type"] == "image_url"
 
 
 def test_native_uploads_multiple_images_in_one_turn(config) -> None:

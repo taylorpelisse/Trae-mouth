@@ -264,6 +264,73 @@ def test_convert_messages_drops_history_images() -> None:
     assert current_urls == ["data:image/png;base64,BBB"]
 
 
+def test_convert_messages_keeps_last_image_user_message() -> None:
+    # 图文拆成两条用户消息时，最近一条带图消息的图片必须保留
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "旧图"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            ],
+        },
+        {"role": "assistant", "content": "收到"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看图"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "text", "text": "这是什么"}]},
+    ]
+    converted = ide_chat.convert_messages(messages)
+    users = [item for item in converted if item["role"] == "user"]
+    assert len(users) == 3
+    # 更早的图片丢掉
+    assert [block["type"] for block in users[0]["content"]] == ["text"]
+    # 最近一条带图消息的图片保留
+    assert [block["type"] for block in users[1]["content"]] == ["text", "image_url"]
+    assert users[1]["content"][1]["image_url"]["url"] == "data:image/png;base64,BBB"
+    # 最后一条纯文字消息照旧
+    assert [block["type"] for block in users[2]["content"]] == ["text"]
+
+
+def test_convert_messages_keeps_tool_result_images() -> None:
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "screenshot", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "screenshot",
+            "content": [
+                {"type": "text", "text": "截图完成"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,CCC"}},
+            ],
+        },
+        {"role": "user", "content": "看到什么"},
+    ]
+    converted = ide_chat.convert_messages(messages)
+    tool_message = next(
+        item
+        for item in converted
+        if item["role"] == "user" and "Client tool result" in str(item["content"])
+    )
+    types = [block["type"] for block in tool_message["content"]]
+    assert types == ["text", "image_url"]
+    assert tool_message["content"][1]["image_url"]["url"] == "data:image/png;base64,CCC"
+
+
 def test_convert_messages_inlines_text_attachment() -> None:
     body = base64.b64encode("附件里的标记文字 XYZ-42".encode("utf-8")).decode("ascii")
     blocks = ide_chat.convert_messages(
@@ -1728,6 +1795,97 @@ def test_convert_messages_appends_tail_format_reminder() -> None:
     )
     tail = converted[-1]["content"][-1]["text"]
     assert "Tool call format reminder" in tail
+
+
+def test_strip_history_images_drops_images_outside_tail_block() -> None:
+    # 中间隔了一轮回答的旧图不会随请求发送，预算里也不能再按含图计算
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看图"},
+                {"type": "image_url", "image_url": {"url": "https://x/1.png"}},
+            ],
+        },
+        {"role": "assistant", "content": "看到了"},
+        {"role": "user", "content": [{"type": "text", "text": "这是什么"}]},
+    ]
+    stripped = ide_chat._strip_history_images(messages)
+    assert [part["type"] for part in stripped[0]["content"]] == ["text"]
+    assert [part["type"] for part in stripped[2]["content"]] == ["text"]
+
+
+def test_convert_messages_drops_old_image_after_reply() -> None:
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看图"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            ],
+        },
+        {"role": "assistant", "content": "红色"},
+        {"role": "user", "content": [{"type": "text", "text": "图里是什么"}]},
+    ]
+    converted = ide_chat.convert_messages(messages)
+    users = [item for item in converted if item["role"] == "user"]
+    assert len(users) == 2
+    assert [block["type"] for block in users[0]["content"]] == ["text"]
+    assert [block["type"] for block in users[1]["content"]] == ["text"]
+
+
+def test_convert_messages_keeps_only_current_tool_images() -> None:
+    old = {"type": "image_url", "image_url": {"url": "data:image/png;base64,OLD"}}
+    new = {"type": "image_url", "image_url": {"url": "data:image/png;base64,NEW"}}
+    messages = [
+        {"role": "user", "content": "截个图"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "screenshot", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "screenshot",
+            "content": [{"type": "text", "text": "旧截图"}, old],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {"name": "screenshot", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_2",
+            "name": "screenshot",
+            "content": [{"type": "text", "text": "新截图"}, new],
+        },
+    ]
+    converted = ide_chat.convert_messages(messages)
+    tool_messages = [
+        item
+        for item in converted
+        if item["role"] == "user" and "Client tool result" in str(item["content"])
+    ]
+    assert len(tool_messages) == 2
+    assert [block["type"] for block in tool_messages[0]["content"]] == ["text"]
+    assert [block["type"] for block in tool_messages[1]["content"]] == [
+        "text",
+        "image_url",
+    ]
 
 
 def test_strip_history_images_keeps_only_last_user_image() -> None:

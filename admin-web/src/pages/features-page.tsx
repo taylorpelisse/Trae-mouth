@@ -406,10 +406,93 @@ function formatBytes(value: number): string {
   return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+// 与后端 media_gen 的尺寸规则保持一致，前端只用来提前提示和算快捷尺寸
+const IMAGE_MIN_AREA = 2560 * 1440;
+const IMAGE_MAX_SIDE = 4096;
+const IMAGE_AUTO_SIZE = "auto";
+const IMAGE_CUSTOM_SIZE = "custom";
+const IMAGE_RATIOS = ["1:1", "16:9", "9:16", "3:2", "4:3", "21:9"];
+const IMAGE_SIZE_PRESETS: Array<[string, string]> = [
+  ["1024x1024", "1024×1024（标准，不支持参考图或水印）"],
+  ["2048x2048", "2048×2048（2K）"],
+  ["2560x1440", "2560×1440（2K 宽屏）"],
+  ["3840x2160", "3840×2160（4K）"],
+  ["4096x4096", "4096×4096（最高画质）"],
+];
+
+/** 统一尺寸写法：去空格、转小写、全角 × 换成 x。 */
+function normalizeImageSize(value: string): string {
+  return value.replace(/\s+/g, "").toLowerCase().replace(/×/g, "x");
+}
+
+/** 解析「宽x高」，非法返回 null。 */
+function parseImageSize(value: string): [number, number] | null {
+  const parts = normalizeImageSize(value).split("x");
+  if (parts.length !== 2) return null;
+  if (!/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) return null;
+  const width = Number(parts[0]);
+  const height = Number(parts[1]);
+  if (width <= 0 || height <= 0) return null;
+  return [width, height];
+}
+
+/** 校验尺寸：合法返回空串，否则返回提示文案。 */
+function imageSizeError(value: string): string {
+  const text = normalizeImageSize(value);
+  if (!text || text === IMAGE_AUTO_SIZE || text === "1024x1024") return "";
+  const parsed = parseImageSize(text);
+  if (!parsed) return "尺寸格式应为 宽x高（如 2560x1440），也可以选自动";
+  const [width, height] = parsed;
+  if (width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE) {
+    return `单边不能超过 ${IMAGE_MAX_SIDE} 像素，当前 ${width}×${height}`;
+  }
+  const area = width * height;
+  if (area < IMAGE_MIN_AREA) {
+    return `高分辨率尺寸面积至少 3,686,400 像素（约 2560×1440），当前 ${width}×${height} 只有 ${area.toLocaleString(
+      "en-US",
+    )} 像素`;
+  }
+  return "";
+}
+
+/** 向上取整到偶数，奇数边容易被上游裁掉一行或一列。 */
+function evenUp(value: number): number {
+  const number = Math.ceil(value);
+  return number % 2 ? number + 1 : number;
+}
+
+/** 按宽高比等比缩放：面积补到下限、单边压到上限，返回偶数宽高。 */
+function fitImageSize(width: number, height: number): string {
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return "2048x2048";
+  if (width <= 0 || height <= 0) return "2048x2048";
+  let scale = 1;
+  const area = width * height;
+  if (area < IMAGE_MIN_AREA) scale = Math.sqrt(IMAGE_MIN_AREA / area);
+  const longest = Math.max(width, height) * scale;
+  if (longest > IMAGE_MAX_SIDE) scale *= IMAGE_MAX_SIDE / longest;
+  const outWidth = Math.min(IMAGE_MAX_SIDE, evenUp(width * scale));
+  const outHeight = Math.min(IMAGE_MAX_SIDE, evenUp(height * scale));
+  return `${outWidth}x${outHeight}`;
+}
+
+/** 按比例算尺寸，比例不认识时回退 2048x2048。 */
+function sizeForRatio(ratio: string): string {
+  const [rawWidth, rawHeight] = ratio.split(":");
+  if (!rawWidth || !rawHeight) return "2048x2048";
+  return fitImageSize(Number(rawWidth), Number(rawHeight));
+}
+
+/** 按参考图宽高比算尺寸，非法输入回退 2048x2048。 */
+function sizeForReference(width: number, height: number): string {
+  return fitImageSize(width, height);
+}
+
 function ImageGenerationPanel() {
   const queryClient = useQueryClient();
   const [prompt, setPrompt] = useState("");
   const [size, setSize] = useState("1024x1024");
+  const [customWidth, setCustomWidth] = useState("2048");
+  const [customHeight, setCustomHeight] = useState("2048");
   const [watermark, setWatermark] = useState(false);
   const [refs, setRefs] = useState<File[]>([]);
   const [page, setPage] = useState(1);
@@ -448,6 +531,44 @@ function ImageGenerationPanel() {
     (item) => item.status === "queued" || item.status === "running",
   );
 
+  const customSize = `${customWidth.trim()}x${customHeight.trim()}`;
+  // 选自定义时按输入框校验，其余按下拉值校验
+  const sizeError = imageSizeError(
+    size === IMAGE_CUSTOM_SIZE ? customSize : size,
+  );
+  const submitSize =
+    size === IMAGE_CUSTOM_SIZE ? normalizeImageSize(customSize) : size;
+  // 超长图（如长截图）上游偶发 CDN 504，提前提示
+  const aspectWarning = (() => {
+    const parsed = parseImageSize(submitSize);
+    if (!parsed) return "";
+    const [width, height] = parsed;
+    const ratio = Math.max(width, height) / Math.min(width, height);
+    return ratio > 2 ? "参考图比例过长，建议裁切或分段，避免生成超时" : "";
+  })();
+
+  // 比例快捷按钮和跟随参考图都切到自定义并回填宽高
+  const applySize = (value: string) => {
+    const parsed = parseImageSize(value);
+    if (!parsed) return;
+    setCustomWidth(String(parsed[0]));
+    setCustomHeight(String(parsed[1]));
+    setSize(IMAGE_CUSTOM_SIZE);
+  };
+
+  const applyReferenceSize = async () => {
+    const file = refs[0];
+    if (!file) return;
+    try {
+      const bitmap = await createImageBitmap(file);
+      const value = sizeForReference(bitmap.width, bitmap.height);
+      bitmap.close();
+      applySize(value);
+    } catch {
+      toast.error("读取参考图尺寸失败，请手动填写宽高");
+    }
+  };
+
   const startMutation = useMutation({
     mutationFn: async () => {
       const referenceIds = await Promise.all(
@@ -457,7 +578,7 @@ function ImageGenerationPanel() {
         "/features/image-generation",
         {
           prompt: prompt.trim(),
-          size,
+          size: submitSize,
           watermark,
           reference_ids: referenceIds,
         },
@@ -518,6 +639,11 @@ function ImageGenerationPanel() {
         </p>
         <p className="mt-1 text-xs text-muted">
           1024×1024 走标准接口，实测未扣积分；2K/4K 走高清接口，支持参考图和水印，按实际尺寸生成并扣积分。
+          标准档不支持参考图或水印，选参考图或开启水印会自动切到 2K。
+        </p>
+        <p className="mt-1 text-xs text-muted">
+          生成是「整图重绘」而不是局部修图，非目标区域可能有轻微重绘。自定义尺寸最小面积
+          3,686,400 像素（约 2560×1440），单边不超过 4096，宽高取偶数更稳。
         </p>
         {statsQuery.data ? (
           <p className="mt-1 text-xs text-muted">
@@ -542,17 +668,11 @@ function ImageGenerationPanel() {
         />
         <div className="flex flex-wrap items-center gap-2">
           <Select value={size} onValueChange={setSize}>
-            <SelectTrigger className="w-52" aria-label="图片尺寸">
+            <SelectTrigger className="w-64" aria-label="图片尺寸">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {[
-                ["1024x1024", "1024×1024（标准）"],
-                ["2048x2048", "2048×2048（2K）"],
-                ["2560x1440", "2560×1440（2K 宽屏）"],
-                ["3840x2160", "3840×2160（4K）"],
-                ["4096x4096", "4096×4096（最高画质）"],
-              ].map(([value, label]) => (
+              {IMAGE_SIZE_PRESETS.map(([value, label]) => (
                 <SelectItem
                   key={value}
                   value={value}
@@ -563,6 +683,10 @@ function ImageGenerationPanel() {
                   {label}
                 </SelectItem>
               ))}
+              <SelectItem value={IMAGE_AUTO_SIZE}>
+                自动（1920×1920 方图）
+              </SelectItem>
+              <SelectItem value={IMAGE_CUSTOM_SIZE}>自定义…</SelectItem>
             </SelectContent>
           </Select>
           <input
@@ -603,7 +727,9 @@ function ImageGenerationPanel() {
           </label>
           <Button
             onClick={() => startMutation.mutate()}
-            disabled={!prompt.trim() || startMutation.isPending}
+            disabled={
+              !prompt.trim() || Boolean(sizeError) || startMutation.isPending
+            }
           >
             {startMutation.isPending ? "提交中…" : "生成图片"}
           </Button>
@@ -614,6 +740,62 @@ function ImageGenerationPanel() {
             </span>
           ) : null}
         </div>
+        {size === IMAGE_CUSTOM_SIZE ? (
+          <div className="flex flex-wrap items-center gap-2 text-13 text-muted">
+            <span>宽度</span>
+            <Input
+              type="number"
+              min={64}
+              value={customWidth}
+              onChange={(event) => setCustomWidth(event.target.value)}
+              aria-label="自定义宽度"
+              className="w-28"
+            />
+            <span>×</span>
+            <span>高度</span>
+            <Input
+              type="number"
+              min={64}
+              value={customHeight}
+              onChange={(event) => setCustomHeight(event.target.value)}
+              aria-label="自定义高度"
+              className="w-28"
+            />
+            {sizeError ? null : (
+              <span className="text-xs text-muted">提交尺寸 {submitSize}</span>
+            )}
+          </div>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted">比例</span>
+          {IMAGE_RATIOS.map((ratio) => (
+            <Button
+              key={ratio}
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => applySize(sizeForRatio(ratio))}
+            >
+              {ratio}
+            </Button>
+          ))}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={refs.length === 0}
+            onClick={() => void applyReferenceSize()}
+            title={refs.length === 0 ? "先选一张参考图" : "按参考图比例算尺寸"}
+          >
+            跟随参考图
+          </Button>
+        </div>
+        {sizeError ? (
+          <p className="text-xs text-danger">{sizeError}</p>
+        ) : null}
+        {aspectWarning ? (
+          <p className="text-xs text-warning">{aspectWarning}</p>
+        ) : null}
       </div>
 
       <MediaHistory

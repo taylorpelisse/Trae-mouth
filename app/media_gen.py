@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from pathlib import Path
@@ -49,6 +50,14 @@ BILL_UNMETERED = "unmetered"
 BILL_UNKNOWN = "unknown"
 
 IMAGE_STANDARD_SIZE = "1024x1024"
+# 空串或 auto 表示不传 image_size，由上游按默认 1920×1920 出图
+IMAGE_AUTO_SIZE = "auto"
+# 上游 tool_text_to_image 的面积下限（= 2560×1440），低于它会被拒绝
+IMAGE_MIN_AREA = 2560 * 1440
+# 上游未验证更宽的取值，按 4096 保守限制单边
+IMAGE_MAX_SIDE = 4096
+IMAGE_RATIOS = ("1:1", "16:9", "9:16", "3:2", "4:3", "21:9")
+# 控制台预设尺寸；自定义尺寸不在此列
 IMAGE_SIZES = (
     IMAGE_STANDARD_SIZE,
     "2048x2048",
@@ -71,6 +80,98 @@ def image_sign(prompt: str, size: str) -> str:
     return hashlib.md5(
         (str(prompt or "").lower() + str(size or "") + SALT).encode("utf-8")
     ).hexdigest()
+
+
+def normalize_image_size(value: Any) -> str:
+    """统一尺寸写法：去空格、转小写、全角 × 换成 x。"""
+
+    return "".join(str(value or "").split()).lower().replace("×", "x")
+
+
+def parse_image_size(value: Any) -> Optional[tuple[int, int]]:
+    """解析「宽x高」，非法返回 None。"""
+
+    parts = normalize_image_size(value).split("x")
+    if len(parts) != 2:
+        return None
+    try:
+        width, height = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def image_size_error(value: Any) -> str:
+    """校验生图尺寸：合法返回空串，否则返回中文提示。"""
+
+    text = normalize_image_size(value)
+    # 空串代表交给上游默认（1920×1920），标准档走另一条接口
+    if not text or text in (IMAGE_AUTO_SIZE, IMAGE_STANDARD_SIZE):
+        return ""
+    parsed = parse_image_size(text)
+    if parsed is None:
+        return "尺寸格式应为 宽x高（如 2560x1440），也可以填 auto"
+    width, height = parsed
+    if width > IMAGE_MAX_SIDE or height > IMAGE_MAX_SIDE:
+        return f"单边不能超过 {IMAGE_MAX_SIDE} 像素，当前 {width}×{height}"
+    area = width * height
+    if area < IMAGE_MIN_AREA:
+        return (
+            "高分辨率尺寸面积至少 3,686,400 像素（约 2560×1440），"
+            f"当前 {width}×{height} 只有 {area} 像素"
+        )
+    return ""
+
+
+def _even_up(value: float) -> int:
+    """向上取整到偶数，奇数边容易被上游裁掉一行/一列。"""
+
+    number = int(math.ceil(value))
+    return number + 1 if number % 2 else number
+
+
+def _fit_image_size(width: int, height: int) -> str:
+    """按宽高比等比缩放：面积补到下限、单边压到上限，返回偶数宽高。"""
+
+    scale = 1.0
+    area = width * height
+    if area < IMAGE_MIN_AREA:
+        scale = math.sqrt(IMAGE_MIN_AREA / area)
+    longest = max(width, height) * scale
+    if longest > IMAGE_MAX_SIDE:
+        scale *= IMAGE_MAX_SIDE / longest
+    out_width = min(IMAGE_MAX_SIDE, _even_up(width * scale))
+    out_height = min(IMAGE_MAX_SIDE, _even_up(height * scale))
+    return f"{out_width}x{out_height}"
+
+
+def size_for_ratio(ratio: str) -> str:
+    """按比例算一个满足最小面积要求的尺寸，比例不认识时回退 2048x2048。"""
+
+    parts = str(ratio or "").strip().split(":")
+    if len(parts) != 2:
+        return "2048x2048"
+    try:
+        width, height = int(parts[0]), int(parts[1])
+    except ValueError:
+        return "2048x2048"
+    if width <= 0 or height <= 0:
+        return "2048x2048"
+    return _fit_image_size(width, height)
+
+
+def size_for_reference(width: Any, height: Any) -> str:
+    """按参考图宽高比等比放大到满足最小面积；非法输入回退 2048x2048。"""
+
+    try:
+        ref_width, ref_height = int(width), int(height)
+    except (TypeError, ValueError):
+        return "2048x2048"
+    if ref_width <= 0 or ref_height <= 0:
+        return "2048x2048"
+    return _fit_image_size(ref_width, ref_height)
 
 
 def _image_ext(body: bytes) -> str:
@@ -818,9 +919,11 @@ class MediaService:
                         json_headers["Content-Type"] = "application/json"
                         payload = {
                             "prompt": prompt,
-                            "image_size": size,
                             "watermark": bool(watermark),
                         }
+                        # auto/空串时不传 image_size，上游才会用默认 1920×1920
+                        if size and size != IMAGE_AUTO_SIZE:
+                            payload["image_size"] = size
                         if resource_ids:
                             payload["image_urls"] = resource_ids
                         resp = await client.post(

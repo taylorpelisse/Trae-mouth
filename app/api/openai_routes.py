@@ -1448,6 +1448,56 @@ async def _preflight_stream(
     return buffered, True
 
 
+async def _inline_remote_images(messages: Any, transport: Any = None) -> None:
+    """把消息里的 http(s) 图片直链下载成 data URL，就地替换。
+
+    原生通道本来就会下载；提前统一做一次，回退文本通道时图片同样能进
+    上游。下载失败保留原地址，不阻断请求。
+    """
+
+    if not isinstance(messages, list):
+        return
+    targets: list[tuple[dict[str, Any], int, str]] = []
+    urls: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for position, part in enumerate(content):
+            if not isinstance(part, Mapping):
+                continue
+            url = ide_chat.image_block_url(part)
+            if not url.startswith(("http://", "https://")):
+                continue
+            targets.append((message, position, url))
+            if url not in urls:
+                urls.append(url)
+    if not urls:
+        return
+    results = await asyncio.gather(
+        *(ide_upload.remote_image_data_url(url, transport=transport) for url in urls),
+        return_exceptions=True,
+    )
+    resolved = {
+        url: value
+        for url, value in zip(urls, results)
+        if isinstance(value, str) and value
+    }
+    if not resolved:
+        return
+    for message, position, url in targets:
+        data_url = resolved.get(url)
+        if not data_url:
+            continue
+        content = message.get("content")
+        if not isinstance(content, list) or position >= len(content):
+            continue
+        # 统一成上游认识的嵌套 image_url，原生与文本通道都按这个形状取图
+        content[position] = {"type": "image_url", "image_url": {"url": data_url}}
+
+
 def create_openai_router(
     *,
     config: Any,
@@ -2156,6 +2206,40 @@ def create_openai_router(
             native_store.clear(conversation_key, session.conversation_id)
             session = None
             matched, contents = [], {}
+        # 客户端常把图片和问题拆成两条用户消息：取最近一条带图片的用户消息
+        # 作为本轮附件；只认最后一条会把图丢掉。
+        image_index, image_content = native_agent.last_user_image(payload.messages)
+        # 上传失败按「原生通道重试次数」重试：单张图抖动不该丢掉整个通道。
+        # 重试次数为 0 时只试一次。
+        upload_retries = native_agent.retry_count(config)
+
+        async def upload_image_id(url: str) -> str:
+            for attempt in range(upload_retries + 1):
+                image_id = await ide_upload.upload_image(
+                    config,
+                    secrets.token,
+                    record.user_id,
+                    device,
+                    url,
+                    account_id=record.id,
+                    transport=transport,
+                    client=async_client,
+                )
+                if image_id:
+                    return image_id
+                if attempt >= upload_retries:
+                    break
+                delay = min(2.0, 0.5 * (attempt + 1))
+                logger.info(
+                    "native image upload failed (%d/%d); retrying in %ss account=%s",
+                    attempt + 1,
+                    upload_retries,
+                    delay,
+                    record.id,
+                )
+                await asyncio.sleep(delay)
+            return ""
+
         continuation = bool(
             session and matched and record.id == session.account_id
         )
@@ -2171,6 +2255,34 @@ def create_openai_router(
                 _sizes[0] if _sizes else 0,
                 sum(1 for size in _sizes if size > 20000),
             )
+            # 工具结果里的图片：上传后随 commit 回灌。失败只跳过该张，
+            # 文字结果照常提交。
+            tool_images: dict[str, list[dict[str, Any]]] = {}
+            pairs = [
+                (str(item.get("id") or ""), url)
+                for item in matched
+                for url in dict.fromkeys(
+                    ide_chat.collect_image_urls(
+                        [
+                            {
+                                "role": "user",
+                                "content": contents.get(str(item.get("id") or "")),
+                            }
+                        ]
+                    )
+                )
+            ]
+            if pairs:
+                uploaded_pairs = await asyncio.gather(
+                    *(upload_image_id(url) for _, url in pairs),
+                    return_exceptions=True,
+                )
+                for (call_id, url), image_id in zip(pairs, uploaded_pairs):
+                    if not isinstance(image_id, str) or not image_id:
+                        continue
+                    tool_images.setdefault(call_id, []).append(
+                        {"url": image_id, "media_type": _image_media_type(url)}
+                    )
             body = native_agent.build_commit_body(
                 conversation_id=session.conversation_id,
                 task_id=session.task_id,
@@ -2179,6 +2291,7 @@ def create_openai_router(
                 contents=contents,
                 user_id=record.user_id,
                 device_id=device.device_id,
+                images=tool_images or None,
             )
             path = native_agent.COMMIT_PATH
             turn_args = dict(
@@ -2197,59 +2310,25 @@ def create_openai_router(
             plan_reason = ""
             # 图片上传只依赖本轮消息，和服务端历史校验互不依赖。先起上传
             # 任务，校验完直接取结果，省掉「先查历史、再传图」的串行等待。
-            # 只上传最后一条用户消息里的图片：历史图片已在正文留省略标记，
-            # 重复上传会让模型把它们当成本轮附件（实测会答错图片数量和颜色）。
-            urls = list(
-                dict.fromkeys(
-                    ide_chat.collect_image_urls(
-                        [
-                            {
-                                "role": "user",
-                                "content": native_agent.last_user_content(
-                                    payload.messages
-                                ),
-                            }
-                        ]
+            # 只上传最近一条带图片的用户消息：更早的图片已在正文留引用，
+            # 重复上传会让模型把它们都当成本轮附件。
+            urls = (
+                list(
+                    dict.fromkeys(
+                        ide_chat.collect_image_urls(
+                            [{"role": "user", "content": image_content}]
+                        )
                     )
                 )
+                if image_content
+                else []
             )
-            # 上传失败同样按「原生通道重试次数」重试：单张图抖动不该直接
-            # 丢掉整个原生通道。重试次数为 0 时只试一次。
-            upload_retries = native_agent.retry_count(config)
-
-            async def upload_one(url: str) -> str:
-                for attempt in range(upload_retries + 1):
-                    image_id = await ide_upload.upload_image(
-                        config,
-                        secrets.token,
-                        record.user_id,
-                        device,
-                        url,
-                        account_id=record.id,
-                        transport=transport,
-                        client=async_client,
-                    )
-                    if image_id:
-                        return image_id
-                    if attempt >= upload_retries:
-                        break
-                    delay = min(2.0, 0.5 * (attempt + 1))
-                    logger.info(
-                        "native image upload failed (%d/%d); retrying in %ss account=%s",
-                        attempt + 1,
-                        upload_retries,
-                        delay,
-                        record.id,
-                    )
-                    await asyncio.sleep(delay)
-                return ""
-
-            # 每张图要三次上游往返（取地址、PUT、commit），串行时多图请求
-            # 的首字全压在这上面。return_exceptions 避免本轮回退时把上传
-            # 异常变成「未取回的任务异常」。
+            # 每张图要三次上游往返，串行时多图请求的首字全压在这上面。
+            # return_exceptions 避免本轮回退时把上传异常变成「未取回的任务异常」。
             upload_task = asyncio.ensure_future(
                 asyncio.gather(
-                    *(upload_one(url) for url in urls), return_exceptions=True
+                    *(upload_image_id(url) for url in urls),
+                    return_exceptions=True,
                 )
             )
             # 原生历史预算 = 模型输入上限 × 通道占比。0 表示不主动裁剪，
@@ -2428,55 +2507,22 @@ def create_openai_router(
                     if trim_ratio
                     else _HISTORY_RATIO_MIN
                 )
-            history_context = input_limit
-            render_stats: dict[str, Any] = {}
-            if summary_text:
-                # 摘要模式：新的首轮输入 = 摘要 + 最近几轮原文，不再按比例裁。
-                prompt = native_agent.render_summary_prompt(
-                    summary_text, payload.messages, history_images
-                )
-                history_budget = len(prompt)
-                render_stats.update(
-                    {
-                        "before": len(prompt),
-                        "after": len(prompt),
-                        "truncated": False,
-                        "estimated_tokens": ide_chat._estimate_tokens(prompt),
-                    }
-                )
-            else:
-                prompt = native_agent.render_messages(
-                    replay_messages, 0, image_refs=history_images
-                )
-                history_budget, need_trim = _native_trim_budget(
-                    prompt,
-                    token_budget,
-                    configured,
-                    trim_ratio,
-                )
-                if need_trim:
-                    prompt = native_agent.render_messages(
-                        replay_messages,
-                        history_budget,
-                        image_refs=history_images,
-                        stats=render_stats,
+            # 工具结果里的图片：上游重放只读工具消息的文字，图片块会被丢掉。
+            # 先上传，正文换成引用文字，图片本身作为本轮附件提交。
+            tool_urls = native_agent.tool_image_urls(replay_messages)
+            tool_upload_task = (
+                asyncio.ensure_future(
+                    asyncio.gather(
+                        *(upload_image_id(url) for url in tool_urls),
+                        return_exceptions=True,
                     )
-                else:
-                    render_stats.update(
-                        {
-                            "before": len(prompt),
-                            "after": len(prompt),
-                            "truncated": False,
-                            "estimated_tokens": ide_chat._estimate_tokens(prompt),
-                        }
-                    )
-            # 历史图片的查看方式写在 view_image 的工具描述里，不再在 prompt 末尾
-            # 追加说明段落：它紧贴用户消息，会被当成用户本轮输入的一部分。
-            prompt += native_agent.prompt_rules(
-                native_choice, payload.parallel_tool_calls, entries
+                )
+                if tool_urls
+                else None
             )
-            # 原生任务只认上传后的引用编号；上传任务在历史校验前就已发起。
+            # 先等两边上传结果再渲染：工具结果图片要按成功与否写不同引用。
             uploaded = await upload_task if urls else []
+            tool_uploaded = await tool_upload_task if tool_upload_task else []
             image_ids: list[str] = []
             uploaded_images: list[tuple[str, str]] = []
             for url, image_id in zip(urls, uploaded):
@@ -2493,8 +2539,84 @@ def create_openai_router(
                 # 全部失败时不能继续：模型只能看到文字，看不到图，比退回
                 # IDE 文本桥接（图片可直传）更差。
                 raise native_agent.NativeUnavailable("image upload failed")
+            tool_uploads: dict[str, str] = {}
+            for url, image_id in zip(tool_urls, tool_uploaded):
+                if isinstance(image_id, str) and image_id:
+                    tool_uploads[url] = image_id
+                    image_ids.append(image_id)
+                else:
+                    tool_uploads[url] = ""
+                    logger.warning(
+                        "native tool image upload failed, skipping account=%s",
+                        record.id,
+                    )
+            if tool_uploads:
+                replay_messages = native_agent.mark_tool_images(
+                    replay_messages, tool_uploads
+                )
             if uploaded_images:
+                # 只记用户图片：工具结果图片每轮重放都会重新附带，写进历史
+                # 会让 [历史图片 #n] 的序号与正文对不上。
                 image_store.append(image_key, uploaded_images)
+            history_context = input_limit
+            render_stats: dict[str, Any] = {}
+            if summary_text:
+                # 摘要模式：新的首轮输入 = 摘要 + 最近几轮原文，不再按比例裁。
+                prompt = native_agent.render_summary_prompt(
+                    summary_text,
+                    payload.messages,
+                    history_images,
+                    attached_image_index=image_index,
+                )
+                history_budget = len(prompt)
+                render_stats.update(
+                    {
+                        "before": len(prompt),
+                        "after": len(prompt),
+                        "truncated": False,
+                        "estimated_tokens": ide_chat._estimate_tokens(prompt),
+                    }
+                )
+            else:
+                prompt = native_agent.render_messages(
+                    replay_messages,
+                    0,
+                    image_refs=history_images,
+                    attached_image_index=native_agent.last_user_image(
+                        replay_messages
+                    )[0],
+                )
+                history_budget, need_trim = _native_trim_budget(
+                    prompt,
+                    token_budget,
+                    configured,
+                    trim_ratio,
+                )
+                if need_trim:
+                    prompt = native_agent.render_messages(
+                        replay_messages,
+                        history_budget,
+                        image_refs=history_images,
+                        stats=render_stats,
+                        attached_image_index=native_agent.last_user_image(
+                            replay_messages
+                        )[0],
+                    )
+                else:
+                    render_stats.update(
+                        {
+                            "before": len(prompt),
+                            "after": len(prompt),
+                            "truncated": False,
+                            "estimated_tokens": ide_chat._estimate_tokens(prompt),
+                        }
+                    )
+            # 历史图片的查看方式写在 view_image 的工具描述里，不再在 prompt 末尾
+            # 追加说明段落：它紧贴用户消息，会被当成用户本轮输入的一部分。
+            prompt += native_agent.prompt_rules(
+                native_choice, payload.parallel_tool_calls, entries
+            )
+            # 原生任务只认上传后的引用编号；图片上传已在渲染前完成。
             body = native_agent.build_create_body(
                 resolved,
                 config,
@@ -3015,6 +3137,10 @@ def create_openai_router(
             payload, request, auth.key_id or auth.name
         )
         image_key = _image_scope(conversation_key, explicit_key, client_ip)
+        # 远程图片直链：上游不会代抓，进通道前统一下载成 data URL。放在会话
+        # 键之后：图片块参与会话指纹，先下载会把键从 URL 变成 base64，
+        # 升级或下载抖动时同一会话的账号粘性与原生任务会丢。
+        await _inline_remote_images(payload.messages, transport=transport)
         # 带工具结果的轮次允许直接收尾：客户端常在每轮都传
         # tool_choice=required，模型拿到结果后正常回答，此时再强制
         # 调用会被判成“没调工具”，进而换号重建任务。
@@ -4064,9 +4190,12 @@ def create_openai_router(
             raise HTTPException(
                 status_code=400, detail="response_format must be url or b64_json"
             )
-        size = (body.size or media_gen.IMAGE_STANDARD_SIZE).strip()
-        if size not in media_gen.IMAGE_SIZES:
-            raise HTTPException(status_code=400, detail="unsupported size")
+        size = media_gen.normalize_image_size(
+            body.size or media_gen.IMAGE_STANDARD_SIZE
+        )
+        size_error = media_gen.image_size_error(size)
+        if size_error:
+            raise HTTPException(status_code=400, detail=size_error)
         references = ([body.image] if body.image else []) + list(
             body.reference_images
         )

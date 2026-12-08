@@ -148,9 +148,89 @@ def test_upload_image_failure_returns_empty() -> None:
     assert upload(httpx.MockTransport(handler), data_url) == ""
 
 
-def test_upload_image_skips_remote_url() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
-        raise AssertionError("remote urls must not be fetched")
+def test_upload_image_fetches_remote_url(monkeypatch) -> None:
+    calls: list[str] = []
 
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.host == "img.example":
+            return httpx.Response(
+                200,
+                headers={"content-type": "image/png"},
+                content=solid_png(2),
+            )
+        if request.url.path.endswith("/api/ide/v1/get_resource_upload_url"):
+            return httpx.Response(
+                200,
+                json={
+                    "session_key": "session-1",
+                    "upload_hosts": ["upload.example"],
+                    "store_infos": [
+                        {"store_uri": "tos/img/a_2x2.trae", "auth": "auth-1"}
+                    ],
+                },
+            )
+        if request.url.host == "upload.example":
+            return httpx.Response(200, json={"success": 0})
+        if request.url.path.endswith("/api/ide/v1/commit_resource_upload_result"):
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    # 远程下载要解析公网地址；测试里不依赖真实 DNS
+    monkeypatch.setattr(ide_upload, "_host_is_public", lambda host: True)
     ide_upload.clear_cache()
-    assert upload(httpx.MockTransport(handler), "https://example.com/a.png") == ""
+    assert upload(httpx.MockTransport(handler), "https://img.example/a.png") == (
+        "tos/img/a_2x2.trae"
+    )
+    assert "https://img.example/a.png" in calls
+
+
+def test_upload_image_follows_remote_redirect(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.host == "img.example":
+            if request.url.path == "/a.png":
+                return httpx.Response(302, headers={"location": "/b.png"})
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/octet-stream"},
+                content=solid_png(2),
+            )
+        if request.url.path.endswith("/api/ide/v1/get_resource_upload_url"):
+            return httpx.Response(
+                200,
+                json={
+                    "upload_hosts": ["upload.example"],
+                    "store_infos": [
+                        {"store_uri": "tos/img/a_2x2.trae", "auth": "auth-1"}
+                    ],
+                },
+            )
+        if request.url.host == "upload.example":
+            return httpx.Response(200, json={"success": 0})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(ide_upload, "_host_is_public", lambda host: True)
+    ide_upload.clear_cache()
+    assert upload(httpx.MockTransport(handler), "https://img.example/a.png") == (
+        "tos/img/a_2x2.trae"
+    )
+    assert "https://img.example/a.png" in calls
+    assert "https://img.example/b.png" in calls
+
+
+def test_upload_image_rejects_private_remote_url(monkeypatch) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover
+        raise AssertionError("private urls must not be fetched")
+
+    monkeypatch.setattr(ide_upload, "_host_is_public", lambda host: False)
+    ide_upload.clear_cache()
+    assert upload(httpx.MockTransport(handler), "http://127.0.0.1/a.png") == ""
+
+
+def test_host_is_public_blocks_private_addresses() -> None:
+    assert ide_upload._host_is_public("127.0.0.1") is False
+    assert ide_upload._host_is_public("10.1.2.3") is False
+    assert ide_upload._host_is_public("8.8.8.8") is True

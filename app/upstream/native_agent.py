@@ -29,6 +29,7 @@ from .ide_chat import (
     VIDEO_BLOCK_TYPES,
     UpstreamError,
     attachment_text,
+    image_block_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -190,6 +191,140 @@ def last_user_content(messages: Iterable[Mapping[str, Any]]) -> Any:
     return content
 
 
+def _content_has_images(content: Any) -> bool:
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(part, Mapping)
+        and str(part.get("type") or "").lower()
+        in {"image_url", "image", "input_image"}
+        for part in content
+    )
+
+
+def _tail_user_indexes(items: list[Mapping[str, Any]]) -> list[int]:
+    """尾部连续用户消息的下标；遇到 assistant / tool / system 即停。
+
+    只有紧贴请求末尾的用户消息才是本轮输入。隔了一轮回答的旧图属于历史，
+    再挂成本轮附件会让模型把它当成刚发来的图（v0.8.x 修过同一问题）。
+    """
+
+    indexes: list[int] = []
+    for position in range(len(items) - 1, -1, -1):
+        if str(items[position].get("role") or "").lower() != "user":
+            break
+        indexes.append(position)
+    indexes.reverse()
+    return indexes
+
+
+def last_user_image(
+    messages: Iterable[Mapping[str, Any]],
+) -> tuple[int, Any]:
+    """本轮附带的图片：尾部用户块里最近一条带图消息，返回 (下标, content)。
+
+    客户端常把图片和问题拆成两条用户消息，所以尾部整块都要看；中间隔了
+    assistant / tool 的更早图片属于历史，不能当本轮附件。没有时返回
+    ``(-1, None)``。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    for position in reversed(_tail_user_indexes(items)):
+        if _content_has_images(items[position].get("content")):
+            return position, items[position].get("content")
+    return -1, None
+
+
+# 重放时工具结果里的图片单独作为本轮附件，正文只留引用文字。
+TOOL_IMAGE_PLACEHOLDER = "[工具结果图片 #{index}，已作为本轮附件]"
+TOOL_IMAGE_BROKEN = "[工具结果图片，加载失败]"
+
+
+def _current_tool_indexes(items: list[Mapping[str, Any]]) -> list[int]:
+    """本轮工具结果的下标：最后一条 assistant 之后的 tool / function 消息。
+
+    更早的工具结果属于历史，重挂会把旧截图当成本轮附件，也会重复上传。
+    """
+
+    last_assistant = -1
+    for index, message in enumerate(items):
+        if str(message.get("role") or "").lower() == "assistant":
+            last_assistant = index
+    return [
+        index
+        for index in range(last_assistant + 1, len(items))
+        if str(items[index].get("role") or "").lower() in {"tool", "function"}
+    ]
+
+
+def tool_image_urls(messages: Iterable[Mapping[str, Any]]) -> list[str]:
+    """按出现顺序收集本轮工具结果里的图片地址，同一地址只算一次。"""
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    urls: list[str] = []
+    for index in _current_tool_indexes(items):
+        content = items[index].get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, Mapping):
+                continue
+            url = image_block_url(part)
+            if url and url not in urls:
+                urls.append(url)
+    return urls
+
+
+def mark_tool_images(
+    messages: Iterable[Mapping[str, Any]], uploaded: Mapping[str, str]
+) -> list[Mapping[str, Any]]:
+    """把本轮工具结果里的图片块换成引用文字，不再丢图也不留 base64。
+
+    ``uploaded`` 是「地址 → 上游引用编号」，空串表示上传失败。编号按
+    附件提交顺序分配，正文引用与附件一一对应。只处理本轮工具结果，
+    历史工具消息原样返回。
+    """
+
+    order = {url: index + 1 for index, url in enumerate(uploaded)}
+    items = [message for message in messages if isinstance(message, Mapping)]
+    current = set(_current_tool_indexes(items))
+    result: list[Mapping[str, Any]] = []
+    for index, message in enumerate(items):
+        if index not in current:
+            result.append(message)
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            result.append(message)
+            continue
+        blocks: list[Any] = []
+        changed = False
+        for part in content:
+            url = image_block_url(part) if isinstance(part, Mapping) else ""
+            if not url:
+                blocks.append(part)
+                continue
+            changed = True
+            index = order.get(url, 0)
+            blocks.append(
+                {
+                    "type": "text",
+                    "text": (
+                        TOOL_IMAGE_PLACEHOLDER.format(index=index)
+                        if uploaded.get(url)
+                        else TOOL_IMAGE_BROKEN
+                    ),
+                }
+            )
+        if not changed:
+            result.append(message)
+            continue
+        copy = dict(message)
+        copy["content"] = blocks
+        result.append(copy)
+    return result
+
+
 def _text_with_image_refs(
     content: Any, refs: "list[dict[str, Any]]", cursor: list[int]
 ) -> str:
@@ -228,14 +363,16 @@ def render_messages(
     limit: int = 0,
     image_refs: Optional[list[dict[str, Any]]] = None,
     stats: Optional[dict[str, Any]] = None,
+    attached_image_index: int = -1,
 ) -> str:
     """把 OpenAI 消息渲染成一段纯文本对话记录。
 
     原生会话在首轮由上游建档，后续工具结果用 commit 续接；只有状态丢失
     （换号、清理、重启）时才回退成这种无状态重放。
 
-    最后一条用户消息的图片随任务附带；历史轮的图片只留 ``[历史图片 #n]``
-    引用，模型需要时调用 view_image 让网关回灌图片内容。
+    本轮附带的图片（``attached_image_index`` 那条用户消息）随任务提交，
+    正文不再留占位；更早的图片保留 ``[历史图片 #n]`` 引用，模型需要时
+    调用 view_image 让网关回灌图片内容。
     """
 
     items = [message for message in messages if isinstance(message, Mapping)]
@@ -248,7 +385,7 @@ def render_messages(
     blocks: list[str] = []
     for index, message in enumerate(items):
         role = str(message.get("role") or "user").lower()
-        if role == "user" and index != last_user:
+        if role == "user" and index not in {last_user, attached_image_index}:
             text = _text_with_image_refs(message.get("content"), refs, cursor)
         else:
             text = _text_of(message.get("content"))
@@ -863,12 +1000,23 @@ def render_summary_prompt(
     summary: str,
     messages: Iterable[Mapping[str, Any]],
     image_refs: Optional[list[dict[str, Any]]] = None,
+    attached_image_index: int = -1,
 ) -> str:
     """压缩后的首轮输入：摘要 + 最近几轮原文。"""
 
     items = [message for message in messages if isinstance(message, Mapping)]
     tail = items[-SUMMARY_TAIL_MESSAGES:]
-    recent = render_messages(tail, SUMMARY_TAIL_CHARS, image_refs=image_refs)
+    # 原下标按截取后的尾巴重新对齐；被截掉的图不在本轮附件里
+    offset = len(items) - len(tail)
+    local_index = (
+        attached_image_index - offset if attached_image_index >= offset else -1
+    )
+    recent = render_messages(
+        tail,
+        SUMMARY_TAIL_CHARS,
+        image_refs=image_refs,
+        attached_image_index=local_index,
+    )
     return f"[上下文摘要]\n{summary}\n\n[最近的对话]\n{recent}"
 
 

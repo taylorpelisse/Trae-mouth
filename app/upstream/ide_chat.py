@@ -832,6 +832,21 @@ def _normalize_image_block(block: Mapping[str, Any]) -> Optional[dict[str, Any]]
     return None
 
 
+def image_block_url(block: Mapping[str, Any]) -> str:
+    """取图片块里的地址；不是图片或取不到时返回空串。
+
+    兼容 OpenAI 的 image_url、Responses 的 input_image 与 Anthropic 的
+    image/source 三种写法，规则与 :func:`_normalize_image_block` 一致。
+    """
+
+    normalized = _normalize_image_block(block)
+    if not normalized:
+        return ""
+    image = normalized.get("image_url") or {}
+    url = image.get("url") if isinstance(image, Mapping) else ""
+    return url if isinstance(url, str) else ""
+
+
 def collect_image_urls(messages: Iterable[Mapping[str, Any]]) -> list[str]:
     """按出现顺序收集所有图片地址（含 data URL），供原生通道上传。"""
 
@@ -845,14 +860,8 @@ def collect_image_urls(messages: Iterable[Mapping[str, Any]]) -> list[str]:
         for part in content:
             if not isinstance(part, Mapping):
                 continue
-            if str(part.get("type") or "").lower() not in IMAGE_BLOCK_TYPES:
-                continue
-            normalized = _normalize_image_block(part)
-            if not normalized:
-                continue
-            image = normalized.get("image_url") or {}
-            url = image.get("url") if isinstance(image, Mapping) else ""
-            if isinstance(url, str) and url:
+            url = image_block_url(part)
+            if url:
                 urls.append(url)
     return urls
 
@@ -1795,6 +1804,67 @@ def _image_blocks(message: Mapping[str, Any]) -> int:
     )
 
 
+def _message_has_images(message: Mapping[str, Any]) -> bool:
+    """消息里是否有图片块（兼容 image_url / image / input_image）。"""
+
+    content = message.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(part, Mapping)
+        and str(part.get("type") or "").lower() in IMAGE_BLOCK_TYPES
+        for part in content
+    )
+
+
+def _tail_user_indexes(messages: list[Mapping[str, Any]]) -> list[int]:
+    """尾部连续用户消息的下标；遇到 assistant / tool / system 即停。
+
+    只有紧贴请求末尾的用户消息才是本轮输入，隔了一轮回答的旧图属于历史。
+    """
+
+    indexes: list[int] = []
+    for position in range(len(messages) - 1, -1, -1):
+        message = messages[position]
+        if not isinstance(message, Mapping):
+            break
+        if str(message.get("role") or "").lower() != "user":
+            break
+        indexes.append(position)
+    indexes.reverse()
+    return indexes
+
+
+def _last_image_user_index(messages: list[Mapping[str, Any]]) -> int:
+    """本轮附带的图片所在消息下标：尾部用户块里最近一条带图消息。
+
+    中间隔了一轮回答的旧图不能算本轮输入；没有返回 -1。
+    """
+
+    for position in reversed(_tail_user_indexes(messages)):
+        if _message_has_images(messages[position]):
+            return position
+    return -1
+
+
+def _current_tool_indexes(messages: list[Mapping[str, Any]]) -> set[int]:
+    """本轮工具结果的下标：最后一条 assistant 之后的 tool / function。"""
+
+    last_assistant = -1
+    for index, message in enumerate(messages):
+        if isinstance(message, Mapping) and str(
+            message.get("role") or ""
+        ).lower() == "assistant":
+            last_assistant = index
+    return {
+        index
+        for index in range(last_assistant + 1, len(messages))
+        if isinstance(messages[index], Mapping)
+        and str(messages[index].get("role") or "").lower()
+        in {"tool", "function"}
+    }
+
+
 def _history_message_size(
     message: Mapping[str, Any], count_reasoning: bool = False
 ) -> int:
@@ -2215,20 +2285,28 @@ def _strip_history_images(
     """预算测量前先丢掉历史轮次的图片。
 
     历史图片按每张 4000 字符计入预算，转换阶段却会被整块丢掉；不先剔除
-    就会按"含图"的大小提前裁正文，白丢历史。最后一条用户消息的图保留。
+    就会按"含图"的大小提前裁正文，白丢历史。本轮附件（尾部用户块里最近
+    一条带图消息、最后一条 assistant 之后的工具结果）保留。
     """
 
-    last_user = -1
-    for index, message in enumerate(messages):
-        if isinstance(message, Mapping) and str(
-            message.get("role") or ""
-        ).lower() == "user":
-            last_user = index
-    if last_user < 0:
-        return list(messages)
+    keep = _last_image_user_index(messages)
+    current_tools = _current_tool_indexes(messages)
     stripped: list[Mapping[str, Any]] = []
     for index, message in enumerate(messages):
-        if index == last_user or not isinstance(message, Mapping):
+        if not isinstance(message, Mapping):
+            stripped.append(message)
+            continue
+        role = str(message.get("role") or "").lower()
+        if role == "user":
+            if index == keep:
+                stripped.append(message)
+                continue
+        elif role in {"tool", "function"}:
+            if index in current_tools:
+                stripped.append(message)
+                continue
+        else:
+            # assistant / system 里的图片本来就不进正文，不占预算也不用裁
             stripped.append(message)
             continue
         content = message.get("content")
@@ -2282,15 +2360,13 @@ def convert_messages(
     converted: list[dict[str, Any]] = []
     call_records: dict[str, dict[str, Any]] = {}
     last_assistant_index = -1
-    last_user_index = -1
+    last_image_user_index = _last_image_user_index(messages)
+    current_tool_indexes = _current_tool_indexes(messages)
     for index, message in enumerate(messages):
         if not isinstance(message, Mapping):
             continue
-        role = str(message.get("role") or "").lower()
-        if role == "assistant":
+        if str(message.get("role") or "").lower() == "assistant":
             last_assistant_index = index
-        elif role == "user":
-            last_user_index = index
     reminder = ""
     if include_completed_calls and tools and tool_choice != "none":
         reminder = _completed_tool_call_reminder(messages)
@@ -2393,24 +2469,27 @@ def convert_messages(
             )
             if rendered_arguments:
                 header += f"arguments: {rendered_arguments}\n"
-            converted.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": header + text,
-                        }
-                    ],
-                }
-            )
+            # 工具结果里的图片不能当成文本丢掉：转成图片块跟在说明后面，
+            # 上游对用户消息里的 image_url 是支持的。只取本轮工具结果，
+            # 历史轮次的截图重挂会被模型当成本轮附件。
+            blocks: list[dict[str, Any]] = [{"type": "text", "text": header + text}]
+            if index in current_tool_indexes and isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, Mapping):
+                        continue
+                    if str(part.get("type") or "").lower() not in IMAGE_BLOCK_TYPES:
+                        continue
+                    normalized = _normalize_image_block(part)
+                    if normalized:
+                        blocks.append(normalized)
+            converted.append({"role": "user", "content": blocks})
             continue
         if role == "user":
             blocks = _content_blocks(content)
-            if index != last_user_index:
-                # 只有最后一条用户消息里的图片是本轮输入；历史图片不再发送，
-                # 否则模型会把旧图算进本轮（原生通道已实测会答错数量和颜色）。
-                # 正文也不留占位，保持上下文是纯文字。
+            if index != last_image_user_index:
+                # 只有最近一条带图片的用户消息里的图是本轮输入；更早的图片
+                # 不再发送，否则模型会把旧图算进本轮（原生通道已实测会答错
+                # 数量和颜色）。正文也不留占位，保持上下文是纯文字。
                 blocks = _drop_history_images(blocks)
             if blocks:
                 converted.append({"role": "user", "content": blocks})

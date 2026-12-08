@@ -2410,6 +2410,110 @@ def test_native_trim_budget_uses_ratio_and_zero_disables() -> None:
     assert budget == 1_500_000
 
 
+def test_inline_remote_images_replaces_success_keeps_failure(monkeypatch) -> None:
+    """远程图片：下载成功换成 data URL，失败保留原地址不阻断请求。"""
+
+    from app.api import openai_routes
+    from app.upstream import ide_upload
+
+    async def fake(url: str, *, transport=None) -> str:
+        if url.endswith("/ok.png"):
+            return "data:image/png;base64,QUJD"
+        return ""
+
+    monkeypatch.setattr(ide_upload, "remote_image_data_url", fake)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看图"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://img.example/ok.png"},
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "https://img.example/bad.png",
+                },
+            ],
+        }
+    ]
+    asyncio.run(openai_routes._inline_remote_images(messages))
+    content = messages[0]["content"]
+    assert content[1]["image_url"]["url"] == "data:image/png;base64,QUJD"
+    assert content[2]["image_url"] == "https://img.example/bad.png"
+
+
+def test_chat_inlines_remote_images_before_text_channel(
+    config, monkeypatch
+) -> None:
+    """文本通道同样要拿到下载后的图片，不能把外链原样丢给上游。"""
+
+    from app.upstream import ide_upload
+
+    seen: list[dict] = []
+    content = sse(
+        ("output", {"response": "看到了"}),
+        ("token_usage", {"prompt_tokens": 3, "completion_tokens": 2}),
+        ("done", {"finish_reason": "stop"}),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "img.example":
+            return httpx.Response(
+                200,
+                headers={"content-type": "image/png"},
+                content=b"\x89PNG\r\n\x1a\nfake",
+            )
+        if request.url.path.endswith("/llm_raw_chat"):
+            seen.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=content,
+            )
+        return httpx.Response(500, text="unexpected request")
+
+    # 测试域名不解析，跳过真实 DNS
+    monkeypatch.setattr(ide_upload, "_host_is_public", lambda host: True)
+    config.api_key = "test-key"
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        prepare(app, client)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "看图"},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "https://img.example/a.png"
+                                },
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert seen, "text channel request missing"
+        urls = [
+            part["image_url"]["url"]
+            for message in seen[-1]["messages"]
+            if isinstance(message.get("content"), list)
+            for part in message["content"]
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        ]
+        assert urls and urls[0].startswith("data:image/png;base64,")
+
+
 def test_history_ratio_is_clamped() -> None:
     from app.api import openai_routes
 

@@ -1285,6 +1285,8 @@ def create_admin_console_router(
             "reasoning_as_content",
             "strict_tool_args",
             "native_early_tool_header",
+            "native_compact_summary",
+            "native_compact_notice",
             "prewarm_catalogs",
             "max_request_bytes",
             "tool_result_max_chars",
@@ -1392,9 +1394,10 @@ def create_admin_console_router(
         prompt = body.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="提示词不能为空")
-        size = body.size.strip()
-        if size not in media_gen.IMAGE_SIZES:
-            raise HTTPException(status_code=400, detail="不支持的图片尺寸")
+        size = media_gen.normalize_image_size(body.size)
+        size_error = media_gen.image_size_error(size)
+        if size_error:
+            raise HTTPException(status_code=400, detail=size_error)
         if len(body.reference_ids) > media_gen.MAX_IMAGE_REFS:
             raise HTTPException(status_code=400, detail="最多上传 2 张参考图")
         if size == media_gen.IMAGE_STANDARD_SIZE and (
