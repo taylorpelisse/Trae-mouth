@@ -47,13 +47,14 @@ function readSettingsTab(): SettingsTab {
     : "general";
 }
 
+// 模型返回：哪些模型族出现在 /v1/models 里；后续 work 等也在这里加
+const MODEL_RESPONSE_KEYS = ["models_list_ide", "models_list_solo"] as const;
+
 const BOOLEAN_KEYS = [
   "reasoning_as_content",
   "strict_tool_args",
   "native_early_tool_header",
   "global_ide",
-  "models_list_ide",
-  "models_list_solo",
   "prewarm_catalogs",
   "native_tools",
   "native_compact_summary",
@@ -692,6 +693,23 @@ export function SettingsPage() {
                 value={values.billing_scan_seconds}
                 onChange={(value) => setField("billing_scan_seconds", value)}
               />
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="模型返回"
+            description="哪些模型族出现在 /v1/models；后续 work 等也在这里加"
+          >
+            <div className="grid gap-3 md:grid-cols-2">
+              {MODEL_RESPONSE_KEYS.map((key) => (
+                <ToggleRow
+                  key={key}
+                  label={BOOLEAN_LABELS[key]}
+                  hint={BOOLEAN_HINTS[key]}
+                  checked={Boolean(values[key])}
+                  onChange={(checked) => setField(key, checked)}
+                />
+              ))}
             </div>
           </SectionCard>
           </>

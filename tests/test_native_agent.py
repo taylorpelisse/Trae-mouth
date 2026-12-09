@@ -2821,6 +2821,221 @@ def test_native_history_store_records_and_clears(config) -> None:
     assert store.get("k") is None
 
 
+def test_native_compact_notice_precedes_summary(config, monkeypatch) -> None:
+    """压缩提示必须先于 AI 总结到达：否则首字被几十秒的总结压住。"""
+
+    import asyncio
+    import threading
+
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    config.native_history_ratio = 0.5
+    config.native_compact_summary = True
+    config.native_compact_notice = True
+    app, _client = make_app(
+        config,
+        seen=seen,
+        commit_events=TOOL_COMMIT,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+    )
+    release = threading.Event()
+    summary_finished = threading.Event()
+
+    async def slow_summary(*args, **kwargs) -> str:
+        await asyncio.to_thread(release.wait, 5)
+        summary_finished.set()
+        return "历史摘要"
+
+    monkeypatch.setattr(native_agent, "summarize_history", slow_summary)
+
+    # TestClient 会把整条响应读完才返回，看不到首字时机：这里直接用 ASGI 传输
+    async def run() -> str:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test", timeout=10
+        ) as stream_client:
+            prepare_account(app)
+            headers = {"Authorization": "Bearer test-key"}
+            first = await stream_client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": "ide-test-model",
+                    "messages": [{"role": "user", "content": "北京天气"}],
+                    "tools": TOOLS,
+                },
+            )
+            assert first.status_code == 200, first.text
+            tool_turn = [
+                {"role": "user", "content": "北京天气"},
+                WEATHER_CALL,
+                WEATHER_RESULT,
+            ]
+            second = await stream_client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": "ide-test-model",
+                    "messages": tool_turn,
+                    "tools": TOOLS,
+                },
+            )
+            assert second.status_code == 200, second.text
+            # 上一轮是空轮：这一轮整段重建，会先跑 AI 总结
+            with app.state.accounts.db.tx() as conn:
+                conn.execute(
+                    "UPDATE native_history SET needs_rebase = 1, "
+                    "prompt_tokens = 40000"
+                )
+            messages = tool_turn + [
+                {"role": "assistant", "content": "北京晴"},
+                {"role": "user", "content": "上海呢"},
+            ]
+            # 响应头之后到底何时出首字，要看真实的逐块收发；ASGITransport
+            # 与 TestClient 都会把整条响应读完才返回，所以这里自己驱动 ASGI。
+            payload = json.dumps(
+                {
+                    "model": "ide-test-model",
+                    "messages": messages,
+                    "tools": TOOLS,
+                    "stream": True,
+                }
+            ).encode("utf-8")
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "headers": [
+                    (b"authorization", b"Bearer test-key"),
+                    (b"content-type", b"application/json"),
+                    (b"host", b"test"),
+                ],
+                "scheme": "http",
+                "path": "/v1/chat/completions",
+                "raw_path": b"/v1/chat/completions",
+                "query_string": b"",
+                "server": ("test", 80),
+                "client": ("127.0.0.1", 12345),
+                "root_path": "",
+            }
+            queue: asyncio.Queue = asyncio.Queue()
+            request_sent = False
+
+            async def receive() -> dict:
+                nonlocal request_sent
+                if not request_sent:
+                    request_sent = True
+                    return {
+                        "type": "http.request",
+                        "body": payload,
+                        "more_body": False,
+                    }
+                await asyncio.sleep(3600)
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict) -> None:
+                await queue.put(message)
+
+            task = asyncio.create_task(app(scope, receive, send))
+            chunks: list[str] = []
+            try:
+                while True:
+                    message = await asyncio.wait_for(queue.get(), 8)
+                    if message["type"] == "http.response.start":
+                        assert message["status"] == 200
+                        continue
+                    chunk = message.get("body", b"").decode()
+                    chunks.append(chunk)
+                    if "正在压缩上下文" in chunk:
+                        # 总结还卡在 5 秒等待里，提示已经到了
+                        assert not summary_finished.is_set()
+                        break
+                    assert message.get("more_body", False), "".join(chunks)
+            finally:
+                release.set()
+                try:
+                    while True:
+                        message = await asyncio.wait_for(queue.get(), 8)
+                        if message["type"] != "http.response.body":
+                            continue
+                        chunks.append(message.get("body", b"").decode())
+                        if not message.get("more_body", False):
+                            break
+                finally:
+                    await task
+            return "".join(chunks)
+
+    out = asyncio.run(run())
+    # 总结完成后照常回答
+    assert summary_finished.is_set()
+    assert "上海多云" in out
+
+
+REASONING_ONLY_CREATE = [
+    ("agent_identity", {"agent_type": "solo_agent"}),
+    ("task_created", {"task_id": "task-1", "agent_run_id": "run-1"}),
+    # thought 为空、只有 reasoning_content：这一轮只产出思考
+    ("thought", {"thought": "", "reasoning_content": "我先规划一下"}),
+    ("turn_completion", {"task_completion": True}),
+]
+
+
+def test_native_recovers_reasoning_only_turn(config) -> None:
+    """只出思考没发调用：同一请求里自动重建一轮，用户不用手动重试。"""
+
+    seen: list[tuple[str, dict]] = []
+    config.reasoning_as_content = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[REASONING_ONLY_CREATE, SECOND_CREATE],
+    )
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "帮我调一下计划"}],
+                "tools": TOOLS,
+                "stream": True,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert '"error"' not in response.text
+        assert "上海多云" in response.text
+    # 第一次只出思考，自动重开了一轮
+    assert len(payloads(seen, "create")) == 2
+
+
+def test_native_recovers_reasoning_only_turn_nonstream(config) -> None:
+    """非流式同样自动重建，不把 502 丢给客户端。"""
+
+    seen: list[tuple[str, dict]] = []
+    config.reasoning_as_content = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[REASONING_ONLY_CREATE, SECOND_CREATE],
+    )
+    with client:
+        prepare_account(app)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "帮我调一下计划"}],
+                "tools": TOOLS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["message"]["content"] == "上海多云"
+    assert len(payloads(seen, "create")) == 2
+
+
 # ---------------------------------------------------------------------------
 # 网关代答：模型调了客户端没有声明的上游内置工具
 

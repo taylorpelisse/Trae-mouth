@@ -209,6 +209,23 @@ def test_rebase_triggers_at_ratio_and_after_empty_turn() -> None:
     assert native_agent.REBASE_HEADROOM < 1
 
 
+def test_error_rebase_only_when_near_threshold() -> None:
+    """错误触发（空轮、只出思考）只在接近阈值时重建，否则只报错。"""
+
+    base = long_history()
+    state = history("c-long", fingerprint(base), ["h1"])
+    state.needs_rebase = True
+    # 远低于阈值：53.7 万 / 79.5 万那种情况，不重建、不总结
+    state.prompt_tokens = 100
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "acc") == []
+    # 接近阈值：照旧重建
+    state.prompt_tokens = 760
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "acc") == ["c-long"]
+    # 从没实测过 token（新会话就返空）：保持旧行为，避免反复撞空轮
+    state.prompt_tokens = 0
+    assert native_agent.rebase_candidates([state], 1000, 0.875, "acc") == ["c-long"]
+
+
 def test_history_store_tracks_prompt_tokens_and_rebase_flag(config) -> None:
     from app.db import Database
 

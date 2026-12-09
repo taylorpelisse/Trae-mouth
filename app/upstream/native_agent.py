@@ -2453,22 +2453,34 @@ def rebase_threshold(input_limit: int, ratio: float) -> int:
     return int(input_limit * ratio)
 
 
+# 错误触发（空轮、只出思考没调用）并不等于上下文已满：实测 53.7 万 / 79.5 万
+# 也会命中，重建等于白花一次整段重放和 AI 总结。只有会话已经接近触发线时
+# 才按错误重建；离得远时继续用原会话续接，让模型在同一上下文里重试一轮。
+REBASE_ERROR_MIN_RATIO = 0.8
+
+
 def rebase_candidates(
     states: Iterable[Optional[NativeHistory]],
     input_limit: int,
     ratio: float,
     account_id: str,
 ) -> list[str]:
-    """需要重建的上游会话（达到占比线，或上一轮返空轮）。"""
+    """需要重建的上游会话（达到占比线，或接近占比线时上一轮出错）。"""
 
     limit = rebase_threshold(input_limit, ratio)
     if limit <= 0:
         return []
+    near = int(limit * REBASE_ERROR_MIN_RATIO)
     stale: list[str] = []
     for state in states:
         if state is None or state.account_id != account_id:
             continue
-        if state.needs_rebase or state.prompt_tokens >= limit:
+        if state.prompt_tokens >= limit:
+            stale.append(state.conversation_id)
+        elif state.needs_rebase and (
+            state.prompt_tokens <= 0 or state.prompt_tokens >= near
+        ):
+            # 从没实测过 token（新建会话就返空）时保持旧行为，避免反复撞空轮
             stale.append(state.conversation_id)
     return stale
 
