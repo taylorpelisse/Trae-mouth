@@ -171,6 +171,10 @@ class Config:
     # 工具结果之后夹带用户输入时，不再整段重放，而是引用服务端历史、只发
     # 「工具结果 + 追加输入」。依赖 native_server_history；关掉即恢复整段重放。
     native_followup_history: bool = True
+    # 服务端会话闲置超过这么多秒就不再续接，按新会话重放。新任务复用同一句
+    # 开场时，旧会话可能被误判成同一条（实测闲置 8 小时后串到上一个任务）；
+    # 24 小时以内仍然支持隔夜续聊。0 表示不做时间限制。
+    native_history_ttl: int = 24 * 3600
     # 上下文接近上限时先用模型总结成要点、再新建会话继续，替代直接截断。
     # 触发线提前到 0.85，避免撞上游自己的压缩线。
     native_compact_summary: bool = False
@@ -300,6 +304,9 @@ class Config:
             native_server_history=_env_bool("TRAE_MOUTH_NATIVE_SERVER_HISTORY", False),
             native_followup_history=_env_bool(
                 "TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY", True
+            ),
+            native_history_ttl=_env_int(
+                "TRAE_MOUTH_NATIVE_HISTORY_TTL", 24 * 3600
             ),
             native_compact_summary=_env_bool(
                 "TRAE_MOUTH_NATIVE_COMPACT_SUMMARY", False

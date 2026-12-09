@@ -2118,6 +2118,9 @@ def create_openai_router(
         """打开原生工具通道；不可用时抛 NativeUnavailable 交给文本通道。"""
 
         server_history = bool(getattr(config, "native_server_history", False))
+        # 闲置超过这个时长就不再续接：客户端换新任务时可能撞上同一个会话键
+        # （第一句相同），接上去会带着旧任务的上下文回答。
+        history_ttl = int(getattr(config, "native_history_ttl", 0) or 0)
         # 工具结果后夹带用户输入：引用服务端历史续接同一会话，而不是整段重放
         followup_history = server_history and bool(
             getattr(config, "native_followup_history", True)
@@ -2168,7 +2171,12 @@ def create_openai_router(
         subagent = native_agent.subagent_target(payload.tools, back_map)
         # 同一个 key 下可能有并行分支各自留着原生任务；优先选与本次工具结果
         # 匹配得最多的那一条，匹配不上再退回最近使用的一条（用于识别追加提问）。
-        sessions = native_store.list(conversation_key)
+        # 闲置超过 ttl 的任务不再参与：它可能属于另一个会话（第一句相同）。
+        sessions = [
+            item
+            for item in native_store.list(conversation_key)
+            if native_agent.state_is_fresh(item, history_ttl)
+        ]
         session = sessions[0] if sessions else None
         matched, contents = [], {}
         for candidate in sessions:
@@ -2421,6 +2429,7 @@ def create_openai_router(
                         payload.messages,
                         record.id,
                         allow_tool_tail=followup_history,
+                        ttl=history_ttl,
                     )
                     if (
                         plan.mode == "replay"
@@ -2438,7 +2447,11 @@ def create_openai_router(
                             None,
                         )
                         plan = native_agent.plan_followup_turn(
-                            follow_state, followup, payload.messages, record.id
+                            follow_state,
+                            followup,
+                            payload.messages,
+                            record.id,
+                            ttl=history_ttl,
                         )
                     if plan.mode in {"incremental", "anchor", "bridge", "followup"}:
                         # 续接都依赖服务端仍留着那些历史条目；缺了就退回重放。

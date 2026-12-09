@@ -2001,6 +2001,25 @@ class HistoryPlan:
 HISTORY_ID_LIMIT = 950
 
 
+# 服务端会话闲置超过这么久就不再续接。客户端换新任务时常用同一句开场
+# （比如同一个说明文件路径），只靠内容判断会把旧任务认成同一条会话
+# （实测闲置 8 小时后串到上一个任务的上下文）；24 小时内仍支持隔夜续聊，
+# 更久就整段重放、重新起算。0 表示不做时间限制。
+HISTORY_IDLE_TTL = 24 * 3600
+
+
+def state_is_fresh(state: Any, ttl: int, now: Optional[int] = None) -> bool:
+    """会话状态是否还值得续接；ttl <= 0 表示不限制。"""
+
+    if ttl <= 0:
+        return True
+    updated = int(getattr(state, "updated_at", 0) or 0)
+    if updated <= 0:
+        # 老记录没有时间戳：按可用处理，避免升级后集体断掉续接
+        return True
+    return (now or int(time.time())) - updated <= ttl
+
+
 def _mark_of(value: Mapping[str, Any]) -> str:
     return json.dumps(dict(value), sort_keys=True, ensure_ascii=False)
 
@@ -2012,27 +2031,30 @@ def same_conversation_root(
     """这次请求是不是同一条对话的延续。
 
     客户端跨任务复用同一个会话 id 时，新开一句「你好」也会落进老会话的
-    状态里；续接前必须确认根对得上：本次的第一条用户消息在历史里，或者
-    非系统消息至少一半能在历史里找到（客户端压缩过历史的情况）。
+    状态里；续接前必须确认根对得上。助手回复的指纹只记调用 id、不记正文
+    （客户端回传时可能裁掉思考段），不能当证据。
+
+    带新用户输入的请求要求至少两条用户消息/工具结果能对上：新任务常用
+    同一句开场（比如同一个说明文件路径），只对上这一句不足以证明是同
+    一条会话。只跟新工具结果的续轮放宽到一条：工具结果不会凭空出现在
+    别的会话里。
     """
 
     known = {_mark_of(item) for item in covered if isinstance(item, Mapping)}
     rows = [item for item in items if isinstance(item, Mapping)]
     if not known or not rows:
         return False
+    matched = 0
+    has_new_user = False
     for item in rows:
-        if str(item.get("role") or "").lower() == "user":
-            if _mark_of(message_fingerprint(item)) in known:
-                return True
-            break
-    total = hit = 0
-    for item in rows:
-        if str(item.get("role") or "").lower() in {"system", "developer"}:
+        role = str(item.get("role") or "").lower()
+        if role in {"system", "developer", "assistant"}:
             continue
-        total += 1
         if _mark_of(message_fingerprint(item)) in known:
-            hit += 1
-    return total >= 2 and hit * 2 >= total
+            matched += 1
+        elif role == "user":
+            has_new_user = True
+    return matched >= (2 if has_new_user else 1)
 
 
 def anchor_tail(
@@ -2223,7 +2245,8 @@ def bridge_tail(
     if marks[-1] in covered:
         return None
     # 必须确认是同一条对话：新任务复用同一个会话 id 时，一句「你好」不能
-    # 挂到老会话上，否则模型会带着上一个任务的上下文回答。
+    # 挂到老会话上，否则模型会带着上一个任务的上下文回答。根判定已经要求
+    # 至少两条用户/工具消息对得上，这里不再重复统计。
     if not same_conversation_root(covered, items):
         return None
     return items
@@ -2235,12 +2258,15 @@ def plan_history_turn_multi(
     account_id: str,
     payload_chars: int = 0,
     allow_tool_tail: bool = True,
+    ttl: int = 0,
 ) -> tuple[HistoryPlan, Optional[NativeHistory]]:
     """在同一个 key 的多个上游会话里挑一条能续接的。
 
-    优先级：前缀顺延（增量）> 压缩后锚定 > 短片桥接。同一档里取历史覆盖
-    最长的那条。history_id 超过上限的会话不再续接（上游会裁掉早期内容），
-    让调用方新建一条重新起算。
+    优先级：前缀顺延（增量）> 压缩后锚定 > 短片桥接。同一档里优先最近活跃
+    的会话，其次才比历史覆盖长度。闲置超过 ``ttl`` 秒的会话不参与续接：
+    客户端换新任务时可能撞上同一个会话键，接上去会带着旧任务的上下文回答。
+    history_id 超过上限的会话不再续接（上游会裁掉早期内容），让调用方新建
+    一条重新起算。
     """
 
     items = [message for message in messages if isinstance(message, Mapping)]
@@ -2251,6 +2277,7 @@ def plan_history_turn_multi(
         and state.history_ids
         and state.account_id == account_id
         and len(state.history_ids) <= HISTORY_ID_LIMIT
+        and state_is_fresh(state, ttl)
     ]
     if not items or not usable:
         return HistoryPlan(), None
@@ -2269,7 +2296,16 @@ def plan_history_turn_multi(
             ),
             best,
         )
-    ordered = sorted(usable, key=lambda state: len(state.covered), reverse=True)
+    # 多条会话都能接时优先最近活跃的那条：新任务常与旧任务共用第一句，
+    # 按历史长度排会让闲置很久的大会话抢走本轮。
+    ordered = sorted(
+        usable,
+        key=lambda state: (
+            int(getattr(state, "updated_at", 0) or 0),
+            len(state.covered),
+        ),
+        reverse=True,
+    )
     # 历史对得上、末尾是新工具结果：只发新增的尾巴（正常工具轮）。
     # 关掉「工具结果续聊」时退回整段重放，保持开关语义。
     if allow_tool_tail:
@@ -2377,6 +2413,7 @@ def plan_followup_turn(
     session: Optional[NativeSession],
     messages: Iterable[Mapping[str, Any]],
     account_id: str,
+    ttl: int = 0,
 ) -> HistoryPlan:
     """工具结果后夹带用户输入时的续接方案；接不了就返回重放。"""
 
@@ -2388,6 +2425,8 @@ def plan_followup_turn(
         or session.account_id != account_id
         or state.conversation_id != session.conversation_id
         or len(state.history_ids) > HISTORY_ID_LIMIT
+        or not state_is_fresh(state, ttl)
+        or not state_is_fresh(session, ttl)
     ):
         return HistoryPlan()
     tail = followup_tail(session, messages)

@@ -2090,6 +2090,160 @@ def test_plan_history_turn_stops_near_history_id_limit() -> None:
     )
 
 
+def _turns(count: int) -> list[dict]:
+    """造 count 轮问答；第一轮用说明文件开场（跨会话最容易撞的那句）。"""
+
+    items: list[dict] = []
+    for index in range(count):
+        prompt = "读 .zcode-tangerine.md" if index == 0 else f"第 {index} 个问题"
+        items.append({"role": "user", "content": prompt})
+        items.append({"role": "assistant", "content": f"第 {index} 个回答"})
+    return items
+
+
+def _history(
+    base: list[dict], conversation_id: str, updated_at: int
+) -> native_agent.NativeHistory:
+    return native_agent.NativeHistory(
+        conversation_key="k",
+        conversation_id=conversation_id,
+        account_id="a1",
+        history_ids=[f"h-{conversation_id}"],
+        covered=[native_agent.message_fingerprint(message) for message in base],
+        prompt_tokens=500000,
+        updated_at=updated_at,
+    )
+
+
+def test_bridge_requires_two_matching_messages() -> None:
+    """新任务与旧任务共用第一句时，不能只凭这一句桥接到旧会话。"""
+
+    base = _turns(8)
+    state = _history(base, "old", int(time.time()))
+    # 新会话：第一句相同，后面的问答与历史无关
+    fresh = [
+        base[0],
+        {"role": "assistant", "content": "收到"},
+        {"role": "user", "content": "先列一下今天的计划"},
+    ]
+    assert native_agent.bridge_tail(state, fresh, 500) is None
+    # 真是同一条会话：除第一句外还有一条用户消息能对上
+    same = [
+        base[0],
+        base[2],
+        {"role": "user", "content": "先列一下今天的计划"},
+    ]
+    assert native_agent.bridge_tail(state, same, 500) == same
+
+
+def test_state_is_fresh_honours_ttl() -> None:
+    state = _history(_turns(1), "c", 1000)
+    assert native_agent.state_is_fresh(state, 0, now=10**9) is True
+    assert native_agent.state_is_fresh(state, 100, now=1050) is True
+    assert native_agent.state_is_fresh(state, 100, now=1200) is False
+    # 没有时间戳的老记录不因升级集体失联
+    legacy = _history(_turns(1), "c", 0)
+    assert native_agent.state_is_fresh(legacy, 100, now=10**9) is True
+
+
+def test_plan_history_multi_skips_stale_conversation() -> None:
+    # 闲置超过 ttl 的会话再像也不能接
+    base = _turns(8)
+    messages = [
+        base[0],
+        base[2],
+        {"role": "user", "content": "先列一下今天的计划"},
+    ]
+    now = int(time.time())
+    stale = _history(base, "stale", now - native_agent.HISTORY_IDLE_TTL - 60)
+    plan, picked = native_agent.plan_history_turn_multi(
+        [stale], messages, "a1", payload_chars=500, ttl=native_agent.HISTORY_IDLE_TTL
+    )
+    assert plan.mode == "replay" and picked is None
+    fresh = _history(base, "fresh", now)
+    plan, picked = native_agent.plan_history_turn_multi(
+        [fresh], messages, "a1", payload_chars=500, ttl=native_agent.HISTORY_IDLE_TTL
+    )
+    assert plan.mode == "anchor" and picked is not None
+    assert picked.conversation_id == "fresh"
+
+
+def test_plan_history_multi_prefers_recent_over_longer() -> None:
+    # 两条都能接时选最近活跃的，不选历史更长的旧会话
+    recent_base = _turns(8)
+    long_base = _turns(12)
+    messages = [
+        recent_base[0],
+        recent_base[2],
+        {"role": "user", "content": "先列一下今天的计划"},
+    ]
+    now = int(time.time())
+    recent = _history(recent_base, "recent", now)
+    longer = _history(long_base, "longer", now - 3600)
+    plan, picked = native_agent.plan_history_turn_multi(
+        [longer, recent], messages, "a1", payload_chars=500
+    )
+    assert plan.mode == "anchor"
+    assert picked is not None and picked.conversation_id == "recent"
+
+
+def test_native_ignores_stale_session_on_commit(config) -> None:
+    """闲置超过 24 小时的原生任务不再回灌工具结果。"""
+
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(config, CREATE_EVENTS, seen=seen)
+    with client:
+        prepare_account(app)
+        first = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+            },
+        )
+        assert first.status_code == 200, first.text
+        with app.state.accounts.db.tx() as conn:
+            conn.execute(
+                "UPDATE native_sessions SET updated_at = ?",
+                (int(time.time()) - native_agent.HISTORY_IDLE_TTL - 60,),
+            )
+        second = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            json={
+                "model": "ide-test-model",
+                "messages": [
+                    {"role": "user", "content": "北京天气"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city":"北京"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": "晴 25 度",
+                    },
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert second.status_code == 200, second.text
+        assert [kind for kind, _ in seen if kind == "commit"] == []
+        assert len([kind for kind, _ in seen if kind == "create"]) == 2
+
+
 def test_followup_tail_only_accepts_results_then_user_input() -> None:
     session = native_agent.NativeSession(
         conversation_key="k",
