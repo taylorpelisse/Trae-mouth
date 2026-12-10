@@ -390,7 +390,7 @@ export function PlaygroundPage() {
           description="选择账号、模型和测试项"
         >
           <div className="flex flex-col gap-4">
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3">
               <div className="flex flex-col gap-1.5">
                 <Label>模型</Label>
                 <Select value={model} onValueChange={setModel}>

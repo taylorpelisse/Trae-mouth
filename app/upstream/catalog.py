@@ -9,6 +9,41 @@ from ..accounts.models import DeviceProfile
 from ..config import Config
 
 
+# 上游把 VersionCode 当模型配置的分区键（config opt 里有 AppId/Function/
+# ConfigName/VersionCode/IdeVersion/AgentType），chat_v3 与 solo_agent 各一套；
+# 拿别的通道的值去查就是 4001 config item is empty。所以按通道分别取值。
+_CHANNEL_VERSION_SETTINGS = {
+    "ide": "ide_version_code",
+    "chat_v3": "ide_version_code",
+    "solo": "solo_version_code",
+    "solo_agent": "solo_version_code",
+    "remote": "remote_version_code",
+    "solo_agent_remote": "remote_version_code",
+    "work": "work_version_code",
+    "solo_work_remote": "work_version_code",
+}
+# web 通道官方不发版本码；值为 0 或空时这个头整个不出现在请求里。
+_WEB_CHANNELS = {
+    "solo_agent_remote",
+    "solo_work_remote",
+}
+
+
+def channel_version_code(
+    config: Config, function: str = "", channel: str = ""
+) -> str:
+    """这个通道该发的 VersionCode；空串表示不发该头。"""
+
+    key = (channel or function or "chat_v3").strip()
+    field = _CHANNEL_VERSION_SETTINGS.get(key)
+    if field is None:
+        if key in _WEB_CHANNELS:
+            return ""
+        field = "ide_version_code"
+    value = str(getattr(config, field, "") or "").strip()
+    return "" if value in {"", "0"} else value
+
+
 def ide_headers(
     config: Config,
     token: str,
@@ -16,9 +51,12 @@ def ide_headers(
     device: DeviceProfile,
     function: str = "chat_v3",
     request_id: str = "",
+    channel: str = "",
 ) -> dict[str, str]:
     trace = uuid.uuid4().hex
-    return {
+    # 版本与版本码跟随全局设置，不读账号设备档案：改一处配置即全部账号生效，
+    # 也不用刷库（版本码本就不参与账号绑定）。
+    headers = {
         "Authorization": f"Cloud-IDE-JWT {token}",
         "X-Cloudide-Token": token,
         "X-Ide-Token": token,
@@ -26,12 +64,10 @@ def ide_headers(
         "Accept": "application/json",
         "X-App-Id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
         "X-App-Version": "default",
-        "X-App-Version-Code": device.ide_version_code or config.ide_version_code,
-        "X-Ide-Version": device.ide_version or config.ide_version,
-        "X-Ide-Version-Code": device.ide_version_code or config.ide_version_code,
+        "X-Ide-Version": str(getattr(config, "ide_version", "") or ""),
         "X-Ide-Version-Type": "stable",
         "X-Plugin-Channel": "desktop",
-        "X-App-Function": function,
+        # 文本通道硬要求这个头：删掉就是 4001 param is invalid（实测）
         "X-Ide-Function": function,
         "X-Request-Id": request_id or str(uuid.uuid4()),
         "X-Custom-Trace-Id": trace,
@@ -43,13 +79,19 @@ def ide_headers(
         "X-Device-Brand": device.device_model or device.brand,
         "X-Device-Type": device.os_name or device.device_type or "windows",
         "X-Os-Version": device.os_version or "Windows 11 Pro",
-        "X-Uid": user_id,
         "User-Agent": "",
     }
+    version_code = channel_version_code(config, function, channel)
+    if version_code:
+        headers["X-App-Version-Code"] = version_code
+        headers["X-Ide-Version-Code"] = version_code
+    return headers
 
 
-def web_headers(config: Config, token: str, user_id: str) -> dict[str, str]:
-    return {
+def web_headers(
+    config: Config, token: str, user_id: str, channel: str = ""
+) -> dict[str, str]:
+    headers = {
         "Authorization": f"Cloud-IDE-JWT {token}",
         "Content-Type": "application/json",
         "X-Trae-Client-Type": "web",
@@ -63,6 +105,11 @@ def web_headers(config: Config, token: str, user_id: str) -> dict[str, str]:
             "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
         ),
     }
+    if channel:
+        version_code = channel_version_code(config, channel=channel)
+        if version_code:
+            headers["X-IDE-Version-Code"] = version_code
+    return headers
 
 
 def _walk_models(node: Any) -> list[dict[str, Any]]:
@@ -96,7 +143,7 @@ def fetch_web_models(
 ) -> dict[str, Any]:
     url = (
         f"{config.web_api_base}/models"
-        "?functions=solo_agent_remote%2Csolo_work_remote%2Csolo_design_remote"
+        "?functions=solo_agent_remote%2Csolo_work_remote"
         "&show_custom_model=true"
     )
     with httpx.Client(timeout=30, transport=transport) as client:

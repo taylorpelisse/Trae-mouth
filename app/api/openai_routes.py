@@ -49,9 +49,79 @@ LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 NATIVE_UNSUPPORTED: dict[tuple[str, str], float] = {}
 NATIVE_UNSUPPORTED_TTL = 600
 
+# 上游 4031（不带 message）表示这个账号已经没有这个模型：日额度耗尽或权益
+# 被摘除。按 (账号, 模型) 记到次日 0 点，选号时直接跳过，避免每个请求都先在
+# 坏号上失败一次再换号（实测 4 个号被摘除后，minimax-m4 的每轮请求都在
+# 它们身上白烧两次重试）。额度按自然日重置，过点自动再试一次，不用重启。
+MODEL_DETACHED: dict[tuple[str, str], float] = {}
+# 4031 只是「这个号没有这个模型」，换号就能解决。单次请求里最多少试这么多
+# 个号，不要因为连续报同一个错误就提前收手。
+MODEL_DETACHED_ACCOUNT_TRIES = 10
+
+
+def _next_midnight(now: float | None = None) -> float:
+    """下一个本地 0 点的时间戳。跨月、跨年由 mktime 自己进位。"""
+
+    local = time.localtime(time.time() if now is None else now)
+    return time.mktime(
+        (local.tm_year, local.tm_mon, local.tm_mday + 1, 0, 0, 0, 0, 0, -1)
+    )
+
+
+def model_detached(account_id: str, model: str) -> bool:
+    """这个账号与模型最近是否被上游摘掉（4031）。"""
+
+    key = (str(account_id or ""), str(model or ""))
+    until = MODEL_DETACHED.get(key)
+    if until is None:
+        return False
+    if until <= time.time():
+        MODEL_DETACHED.pop(key, None)
+        return False
+    return True
+
+
+def note_model_detached(account_id: str, model: str) -> None:
+    key = (str(account_id or ""), str(model or ""))
+    until = _next_midnight()
+    if key not in MODEL_DETACHED:
+        logger.warning(
+            "model %s detached for account %s; skip until next midnight (%ds)",
+            model,
+            account_id,
+            max(0, int(until - time.time())),
+        )
+    MODEL_DETACHED[key] = until
+
+
+def detached_models_for(account_id: str) -> list[str]:
+    """这个账号当前被摘除的模型，供后台账号列表标记。"""
+
+    now = time.time()
+    found: list[str] = []
+    for (account, model), until in list(MODEL_DETACHED.items()):
+        if account != str(account_id or ""):
+            continue
+        if until <= now:
+            MODEL_DETACHED.pop((account, model), None)
+            continue
+        found.append(model)
+    return sorted(set(found))
+
+
 # 带工具却只出思考、没有任何正文或调用：模型把输出额度耗在思考里。除了报错，
 # 同一请求里自动重建一轮把答案追回来，客户端不必手动重发（实测重试即可恢复）。
 _REASONING_ONLY_ERROR = "model returned reasoning but no tool call"
+# 调用写到一半被输出额度截断、参数写坏、还原不出声明过的工具：同请求重建一轮
+# 让模型重写，比直接把 length/502 丢给客户端更接近「任务继续」。
+_NATIVE_REWRITE_ERRORS = frozenset(
+    {
+        _REASONING_ONLY_ERROR,
+        "tool call output was truncated before completion",
+        "model returned a tool call with invalid arguments",
+        "model returned an unrecognized tool call",
+    }
+)
 
 
 class EmptyUpstreamError(UpstreamError):
@@ -187,6 +257,46 @@ def _nearest_reasoning_level(
 
 def _should_failover_status(status_code: int) -> bool:
     return status_code in {0, 401, 403, 429} or status_code >= 500
+
+
+# 换号后原生任务与服务端历史都留在原账号上，这一轮只能整段重放。一次请求
+# 里重放一次就够：再换号再重放等于每换一次把全量上下文重发一遍（实测 5
+# 秒内三次 50 万字符），而且上游往往给出同一个错误。
+MAX_SWITCH_REPLAYS = 1
+
+
+def _state_owner_accounts(
+    native_store: Any,
+    history_store: Any,
+    conversation_key: str,
+    ttl: int = 0,
+) -> set[str]:
+    """这条会话的原生任务 / 服务端历史留在哪些账号上。"""
+
+    owners: set[str] = set()
+    for store in (native_store, history_store):
+        try:
+            for item in store.list(conversation_key):
+                account_id = str(getattr(item, "account_id", "") or "")
+                # 过期的状态本来就续不上、必然整段重放，不算归属，
+                # 否则它会把一次正常的重放误判成「又要重放」。
+                if account_id and native_agent.state_is_fresh(item, ttl):
+                    owners.add(account_id)
+        except Exception:  # noqa: BLE001
+            logger.debug("failed to list conversation state", exc_info=True)
+    return owners
+
+
+def _switch_replay_blocked(
+    owners: set[str], account_id: str, switch_replays: int
+) -> bool:
+    """这一轮又要整段重放，而本次请求已经重放过一次。"""
+
+    return (
+        bool(owners)
+        and account_id not in owners
+        and switch_replays >= MAX_SWITCH_REPLAYS
+    )
 
 
 def _credits_exhausted(exc: BaseException) -> bool:
@@ -401,6 +511,33 @@ def remember_history_ratio(
     _HISTORY_RATIOS[conversation_key] = (ratio, time.time())
 
 
+def _replay_over_budget(
+    conversation_key: str,
+    messages: Any,
+    input_limit: int,
+    ratio: float,
+) -> bool:
+    """整段重放时，本轮真实 prompt 是否已经超过重建线。
+
+    续不上任何服务端历史（tail_shape、前缀对不上）时只能整段重放，槽位里
+    记的 token 早和客户端当前历史脱节，不能再拿它判断。这里按本轮要发的
+    消息实测字符 × 同会话实测比例换算；没有实测比例时不猜，交给原逻辑。
+    """
+
+    limit = native_agent.rebase_threshold(input_limit, ratio)
+    if limit <= 0:
+        return False
+    chars_per_token, source = _history_ratio(conversation_key)
+    if source != "measured" or chars_per_token <= 0:
+        return False
+    rendered = sum(
+        ide_chat._history_message_size(item, False)
+        for item in messages or []
+        if isinstance(item, Mapping)
+    )
+    return rendered > limit * chars_per_token
+
+
 def _native_trim_budget(
     prompt: str, token_budget: int, configured: int, measured_ratio: float = 0.0
 ) -> tuple[int, bool]:
@@ -541,6 +678,8 @@ class OpenAIStreamTranslator:
         self.emitted_reasoning = False
         self.saw_done = False
         self.queue_continue = False
+        # 本轮是否出现过排队通知：排队导致的超时属于上游繁忙，不算账号故障。
+        self.queue_seen = False
         self.content_filtered = False
         self.tools_expected = tools_expected
         self.dropped_truncated_call = False
@@ -557,6 +696,12 @@ class OpenAIStreamTranslator:
         self.max_tokens = max(0, int(max_tokens or 0))
         self._content_tokens = 0.0
         self.truncated = False
+
+    @property
+    def opened_calls(self) -> bool:
+        """是否已经把调用头提前下发给客户端（下过就不能再整轮重试）。"""
+
+        return bool(self._opened_calls)
 
     def _clip(self, delta: str) -> str:
         """按剩余输出额度裁剪文本增量；返回空串表示已用尽。"""
@@ -642,8 +787,12 @@ class OpenAIStreamTranslator:
         name = str(item.get("name") or "")
         if not call_id or not name or call_id in self._opened_calls:
             return
-        if self.tool_schemas and name not in self.tool_schemas:
-            # 未声明的工具在 _expand_calls 里本来就会被丢弃，不提前开
+        if self.tool_schemas:
+            if name not in self.tool_schemas:
+                # 未声明的工具在 _expand_calls 里本来就会被丢弃，不提前开
+                return
+        elif not self.tools_expected:
+            # 没声明任何工具（只带图片的原生请求）：不开调用头
             return
         self._opened_calls.add(call_id)
         index = self._assign_index(call_id)
@@ -730,6 +879,15 @@ class OpenAIStreamTranslator:
         """
 
         if not self.tool_schemas:
+            if not self.tools_expected:
+                # 没声明任何工具（原生通道只为图片而开）：模型自造的调用不能
+                # 透传，客户端那里没有这个工具，只会报「未知工具」。
+                logger.info(
+                    "dropped tool call without declared tools model=%s name=%s",
+                    self.model,
+                    name,
+                )
+                return []
             return [(name, arguments)]
         if name in self.tool_schemas:
             return [(name, arguments)]
@@ -891,16 +1049,23 @@ class OpenAIStreamTranslator:
             code = data.get("code")
             if code not in (None, "", 0):
                 message = f"{message} (code {code})"
-            raise UpstreamError(message, status_code=_upstream_error_status(data))
+            raise UpstreamError(
+                message,
+                status_code=_upstream_error_status(data),
+                account_fault=_upstream_account_fault(data),
+                code=str(code or ""),
+            )
         if name == "token_usage":
             self.usage = map_usage(data.get("usage") or data)
             return chunks
         if name == "request_wait_in_queue":
+            self.queue_seen = True
             return chunks
         if name == "queue_continue":
             # The upstream asked the client to retry the same queued request.
             # Do not silently finish with an empty assistant turn.
             self.queue_continue = True
+            self.queue_seen = True
             return chunks
         if name == "content_security":
             self.content_filtered = True
@@ -1199,6 +1364,7 @@ class OpenAIStreamTranslator:
                 raise UpstreamError(
                     "upstream requested a queued retry before completing the turn",
                     status_code=503,
+                    account_fault=False,
                 )
             else:
                 raise UpstreamError(
@@ -1331,17 +1497,46 @@ class OpenAIStreamTranslator:
 
 _UPSTREAM_STATUS_RE = re.compile(r"error code[:\s]+(\d{3})")
 
+# 上游业务码分类（码表来自客户端 3.4.30 判定 + 云端真实报错）。
+# 请求侧问题：模型不存在、参数非法、请求体过大——换号没用，也不该冷却账号。
+_REQUEST_CODES = {"400", "4001", "4023", "1005", "413"}
+# 繁忙/瞬时：排队重试、服务暂不可用——可以换号，但账号本身是好的。
+_BUSY_CODES = {"991210", "9090"}
+# 非账号故障：模型服务、签名、网络、自定义模型连通性。
+_NON_ACCOUNT_CODES = _REQUEST_CODES | _BUSY_CODES | {
+    "3003",
+    "9102",
+    "400006",
+    "400007",
+    "400008",
+    "995000",
+}
+_REQUEST_MARKERS = (
+    "param is invalid",
+    "invalid param",
+    "invalidparameter",
+    "invalid_parameter",
+    "invalid_request_error",
+    "model is unknown",
+    "config item is empty",
+    "failed to select model",
+    "model service is unavailable",
+)
+
 
 def _upstream_error_status(data: Mapping[str, Any]) -> int:
     """Classify an upstream SSE error as a request or account problem."""
 
     code = str(data.get("code") or "")
     message = str(data.get("message") or data.get("error") or "").lower()
-    if (
-        code in {"400", "4001"}
-        or "param is invalid" in message
-        or "invalid param" in message
-    ):
+    if code in {"401", "403"}:
+        return int(code)
+    # 客户端把 1002 归为 auth；1001 是“无法验证你”，20403 是设备不匹配。
+    if code in {"1001", "1002", "20403"}:
+        return 401
+    if code == "429":
+        return 429
+    if code in _REQUEST_CODES or any(marker in message for marker in _REQUEST_MARKERS):
         return 400
     # The provider's own error is often wrapped in the SSE message text.
     embedded = _UPSTREAM_STATUS_RE.search(message)
@@ -1351,12 +1546,21 @@ def _upstream_error_status(data: Mapping[str, Any]) -> int:
             return 400
         if status in {401, 403, 429}:
             return status
-    if any(
-        marker in message
-        for marker in ("invalidparameter", "invalid_parameter", "invalid_request_error")
-    ):
-        return 400
+    if code in _BUSY_CODES:
+        return 503
     return 502
+
+
+def _upstream_account_fault(data: Mapping[str, Any]) -> bool:
+    """这次失败该不该算到账号头上；算才进冷却或重登。"""
+
+    code = str(data.get("code") or "")
+    if code in _NON_ACCOUNT_CODES:
+        return False
+    message = str(data.get("message") or data.get("error") or "").lower()
+    if any(marker in message for marker in _REQUEST_MARKERS):
+        return False
+    return True
 
 
 async def _chain_events(
@@ -1380,6 +1584,27 @@ async def _notice_stream(
         yield event
 
 
+QUEUE_NOTICE = "上游模型繁忙，等待返回…"
+
+
+async def _queue_notice_stream(
+    rest: AsyncIterator[dict[str, Any]], notice: str = QUEUE_NOTICE
+) -> AsyncIterator[dict[str, Any]]:
+    """上游要求排队时，先给客户端一条提示，不要对着空白等首字。
+
+    排队通知本身不是载荷，预检会一直等到有内容为止（实测能超过 60 秒）；
+    这里在第一条排队通知之后再补一条思考提示，它本身就是载荷，预检立即
+    结束、响应头随之下发。只提示一次，正文和历史都不受影响。
+    """
+
+    announced = False
+    async for event in rest:
+        if not announced and str(event.get("event") or "") == "request_wait_in_queue":
+            announced = True
+            yield {"event": "reasoning_delta", "data": {"delta": notice}}
+        yield event
+
+
 async def _preflight_stream(
     stream: AsyncIterator[dict[str, Any]],
     timeout: int,
@@ -1387,9 +1612,19 @@ async def _preflight_stream(
     """Buffer until the first payload, treating a bare finish as empty."""
 
     buffered: list[dict[str, Any]] = []
-    for _ in range(20):
+    # 排队通知不占用 20 个事件的预检预算，否则排满 20 次就会被当成空响应。
+    budget = 20
+    guard = 0
+    queue_seen = False
+    while budget > 0 and guard < 500:
+        guard += 1
         try:
-            event = await asyncio.wait_for(stream.__anext__(), timeout=timeout)
+            # 排队之后不再套首字超时：上游只是忙，继续等，不换号也不冷却。
+            # 超时会取消 __anext__，等于把上游流关掉，排队就白排了。
+            if queue_seen:
+                event = await stream.__anext__()
+            else:
+                event = await asyncio.wait_for(stream.__anext__(), timeout=timeout)
         except asyncio.TimeoutError as exc:
             raise UpstreamError(
                 f"upstream first token timeout after {timeout}s",
@@ -1400,15 +1635,28 @@ async def _preflight_stream(
         buffered.append(event)
         name = str(event.get("event") or "")
         data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
+        if name == "request_wait_in_queue":
+            queue_seen = True
+            continue
+        budget -= 1
         if name == "error":
+            code = str(data.get("code") or "")
             message = str(data.get("message") or data.get("error") or "upstream error")
+            # 首字前就把码拼上：文本通道的 4031 / 1005 原本只剩一句
+            # “upstream error”，下游无法区分是账号失去模型还是普通 5xx。
+            if code:
+                message = f"{message} (code {code})"
             raise UpstreamError(
-                message, status_code=_upstream_error_status(data)
+                message,
+                status_code=_upstream_error_status(data),
+                account_fault=_upstream_account_fault(data),
+                code=code,
             )
         if name == "queue_continue":
             raise UpstreamError(
                 "upstream requested a queued retry before first token",
                 status_code=503,
+                account_fault=False,
             )
         if name in {"done", "workflow_finish", "turn_completion"}:
             # A terminal event before any payload means the model produced
@@ -1751,7 +1999,9 @@ def create_openai_router(
             "ok": True,
             "version": version,
             "uptime_seconds": max(0, now - started_at) if started_at else 0,
-            "mode": "IDE" if getattr(config, "global_ide", True) else "REMOTE",
+            "mode": (
+                "IDE / SOLO" if getattr(config, "global_ide", True) else "自适应"
+            ),
             "native_tools": native,
             "tool_execution": "client",
             # 上游端点：只给域名与路径，不含任何令牌；便于核对当前指向
@@ -1760,7 +2010,7 @@ def create_openai_router(
                 "gateway": str(getattr(config, "model_gateway", "")),
                 "web_api": str(getattr(config, "web_api_base", "")),
                 "usage_api": str(getattr(config, "usage_api_host", "")),
-                "channels": ["ide", "solo", "work", "remote", "design"],
+                "channels": ["ide", "solo", "work", "remote"],
             },
             # 工具桥接能力：工具始终在调用方执行，服务端只做协议转换
             "tools": {
@@ -1827,7 +2077,9 @@ def create_openai_router(
         # Web 通道只在关闭全局 IDE 时可用；它们的模型与 ide/solo 重叠，
         # 而且不支持工具和图片，不参与列表开关。
         if not getattr(config, "global_ide", True):
-            group_order.extend(["remote", "work", "design"])
+            for channel in ("remote", "work"):
+                if getattr(config, f"models_list_{channel}", True):
+                    group_order.append(channel)
 
         def absorb(catalog: dict[str, Any]) -> None:
             nonlocal fetched_at
@@ -2118,6 +2370,7 @@ def create_openai_router(
         image_key: str,
         effective_effort: str,
         request_id: str,
+        explicit_key: bool = True,
     ) -> AsyncIterator[dict[str, Any]]:
         """打开原生工具通道；不可用时抛 NativeUnavailable 交给文本通道。"""
 
@@ -2212,8 +2465,12 @@ def create_openai_router(
             native_store.clear(conversation_key, session.conversation_id)
             session = None
             matched, contents = [], {}
-        if session is not None and native_agent.builtin_subagent_pending(
-            session.pending
+        # 没命中任何待回灌调用时 session 只是「最近更新的那条」，可能是
+        # 同键下另一条会话的任务；此时不能否决也不能清掉它。
+        if (
+            session is not None
+            and matched
+            and native_agent.builtin_subagent_pending(session.pending)
         ):
             # 内置 Task 是上游的服务端子代理：commit 它的结果会让上游另起一个
             # 子代理（subagent_create，描述为空），父任务收不到结果。这类轮次
@@ -2222,6 +2479,39 @@ def create_openai_router(
             native_store.clear(conversation_key, session.conversation_id)
             session = None
             matched, contents = [], {}
+        # 客户端压缩历史后，待回灌的工具结果可能整条被裁掉：commit 无从下手，
+        # 整段重放又会丢任务状态（实测模型直接写一段总结收尾）。能确认是同一
+        # 条对话时，补一条「结果未回传」，用服务端历史继续。
+        rescue_tail: Optional[list[Mapping[str, Any]]] = None
+        if (
+            server_history
+            and followup_history
+            and session is not None
+            and not matched
+            and session.pending
+            and record.id == session.account_id
+            and not native_agent.builtin_subagent_pending(session.pending)
+        ):
+            rescue_state = next(
+                (
+                    item
+                    for item in history_store.list(conversation_key)
+                    if item.conversation_id == session.conversation_id
+                ),
+                None,
+            )
+            rescue_tail = native_agent.dropped_pending_tail(
+                rescue_state, session, payload.messages
+            )
+            if rescue_tail:
+                replay_reason = "pending_dropped"
+                followup = session
+                native_store.clear(conversation_key, session.conversation_id)
+                matched, contents = [], {}
+                logger.info(
+                    "native pending results dropped by client; "
+                    "continuing on server history"
+                )
         # 客户端常把图片和问题拆成两条用户消息：取最近一条带图片的用户消息
         # 作为本轮附件；只认最后一条会把图丢掉。
         image_index, image_content = native_agent.last_user_image(payload.messages)
@@ -2361,20 +2651,55 @@ def create_openai_router(
             # 否则首字会被整段总结（实测 27s）压住。
             if server_history:
                 states = history_store.list(conversation_key)
-                stale = native_agent.rebase_candidates(
-                    states, input_limit, trigger_ratio, record.id
+                # 先按本地状态选出这一轮真要续接的槽位，再判断要不要重建。
+                # 客户端自己压缩过上下文后，早先那个大槽位已经和当前消息对不上，
+                # 把整个键下所有超线槽位都算进来会逼着每轮整段重放并重新总结
+                # （实测 26.2 万上下文被一条 79.9 万的旧记录顶到重建）。
+                plan, state = native_agent.plan_history_turn_multi(
+                    states,
+                    payload.messages,
+                    record.id,
+                    allow_tool_tail=followup_history,
+                    ttl=history_ttl,
+                    # 客户端没给会话 id 时同一个键下可能挤着好几条会话，
+                    # 桥接会把新会话挂到旧历史上，只能整段重放。
+                    allow_bridge=explicit_key,
                 )
-                rebasing = bool(stale)
-                if rebasing and compact_mode:
-                    target = max(
-                        (
-                            item
-                            for item in states
-                            if item.conversation_id in stale
-                        ),
-                        key=lambda item: item.prompt_tokens,
-                        default=None,
+                if rescue_tail:
+                    # 待回灌结果已经补出来了：优先用它续接。anchor 会把这次
+                    # 请求当成普通追问，那个工具调用就一直悬在服务端。
+                    plan = native_agent.HistoryPlan()
+                stale = native_agent.rebase_candidates(
+                    [state], input_limit, trigger_ratio, record.id
+                )
+                # 续不上任何槽位时只能整段重放：用本轮真实渲染量判超线，超了
+                # 就按重建处理（清掉对不上的槽位、收紧预算）。否则每轮硬裁几
+                # 百万字符，上游常以空轮收场，然后一直回退文本通道。
+                replay_rebase = (
+                    not stale
+                    # 能补结果续接时不用重放，客户端视图多大都不影响这一轮
+                    and not rescue_tail
+                    and plan.mode == "replay"
+                    and _replay_over_budget(
+                        conversation_key,
+                        payload.messages,
+                        input_limit,
+                        trigger_ratio,
                     )
+                )
+                if replay_rebase:
+                    stale = [
+                        item.conversation_id
+                        for item in states
+                        if item.account_id == record.id
+                    ]
+                    logger.info(
+                        "native replay over budget; rebasing %d stale slot(s)",
+                        len(stale),
+                    )
+                rebasing = bool(stale) or replay_rebase
+                if rebasing and compact_mode:
+                    target = state
                     if target is not None and getattr(
                         config, "native_compact_notice", False
                     ):
@@ -2448,15 +2773,8 @@ def create_openai_router(
                         "rebase_summary" if summary_text else "rebase"
                     )
                 else:
-                    # 服务端历史续聊：同一 key 下可能有多个上游会话（并行分支），
-                    # 逐个试前缀顺延 / 压缩锚定 / 短片桥接，选最合适的一条。
-                    plan, state = native_agent.plan_history_turn_multi(
-                        states,
-                        payload.messages,
-                        record.id,
-                        allow_tool_tail=followup_history,
-                        ttl=history_ttl,
-                    )
+                    # 续接方案在判断「要不要重建」前就算好了：这里直接用，
+                    # 不再按同一批状态重算一遍。
                     if (
                         plan.mode == "replay"
                         and followup is not None
@@ -2479,6 +2797,20 @@ def create_openai_router(
                             record.id,
                             ttl=history_ttl,
                         )
+                        if plan.mode in {"replay", "anchor"} and rescue_tail:
+                            # 结果被压缩裁掉时 followup_tail 对不上，用补出来的
+                            # 尾巴接回同一条服务端历史。
+                            plan = native_agent.plan_dropped_pending_turn(
+                                follow_state,
+                                followup,
+                                rescue_tail,
+                                record.id,
+                                ttl=history_ttl,
+                            )
+                            if plan.mode == "followup":
+                                logger.info(
+                                    "native continuing after dropped tool results"
+                                )
                     if plan.mode in {"incremental", "anchor", "bridge", "followup"}:
                         # 续接都依赖服务端仍留着那些历史条目；缺了就退回重放。
                         missing = await native_agent.query_history(
@@ -2839,7 +3171,21 @@ def create_openai_router(
                     # 会话压回预算内，而不是继续贴着上游压缩线续接。
                     native_store.clear(conversation_key, turn_conversation)
                     if server_history:
-                        history_store.mark_rebase(conversation_key, turn_conversation)
+                        # 客户端历史已经和这些槽位脱节：只标记刚建的新会话没用，
+                        # 其它槽位下一轮照样「续不上」→ 继续整段重放。
+                        try:
+                            for item in history_store.list(conversation_key):
+                                if item.account_id == record.id:
+                                    history_store.mark_rebase(
+                                        conversation_key, item.conversation_id
+                                    )
+                            history_store.mark_rebase(
+                                conversation_key, turn_conversation
+                            )
+                        except Exception:
+                            logger.debug(
+                                "failed to mark stale history slots", exc_info=True
+                            )
                     raise native_agent.NativeUnavailable(
                         "native turn finished without any payload"
                     )
@@ -3139,6 +3485,8 @@ def create_openai_router(
                 except native_agent.NativeUnavailable as exc:
                     # 提示已经发出，回退文本通道来不及了：按上游错误收尾
                     raise UpstreamError(str(exc), status_code=502) from exc
+                if payload.stream:
+                    inner = _queue_notice_stream(inner)
                 try:
                     async for event in inner:
                         yield event
@@ -3148,6 +3496,9 @@ def create_openai_router(
             return deferred_stream(), turn
 
         stream = await prepare()
+        if payload.stream:
+            # 排队等首字时先发一条「上游模型繁忙」，别让客户端对着空白等
+            stream = _queue_notice_stream(stream)
         if compact_notice:
             stream = _notice_stream(stream, compact_notice)
         return stream, turn
@@ -3313,9 +3664,14 @@ def create_openai_router(
         refreshed: set[str] = set()
         attempts = 0
         last_error: Optional[BaseException] = None
+        # 全部尝试都失败时也要能定位账号：以前这些记录写的是空串，
+        # 4031/502 在后台根本查不到是哪个号出的问题。
+        last_account_id = ""
         last_catalog: dict[str, Any] = {}
         last_failure: Optional[tuple[int, str]] = None
         same_failure = 0
+        switch_replays = 0
+        detached_tries = 0
 
         def repeated_failure(exc: UpstreamError) -> bool:
             """Stop failover when consecutive accounts report the same error."""
@@ -3334,6 +3690,31 @@ def create_openai_router(
                 last_failure = signature
                 same_failure = 1
             return same_failure >= 2
+
+        def handle_detached(record: Any, exc: UpstreamError) -> bool:
+            """4031：这个号已经没有这个模型，换下一个号继续试。
+
+            这类错误按「账号 × 模型」记到次日 0 点，对当前请求只意味着换号。
+            连续两个号报同一个 4031 不代表请求本身有问题，提前收手会把后面
+            健康的号白白丢掉（实测第二次就停，正好撞在另一批坏号上）。
+            最多试 MODEL_DETACHED_ACCOUNT_TRIES 个号。
+
+            返回 True 表示继续换号，False 表示到达上限、按原逻辑收尾。
+            """
+
+            nonlocal allowed_attempts, detached_tries, switch_replays
+            note_model_detached(record.id, payload.model)
+            detached_tries += 1
+            if detached_tries >= MODEL_DETACHED_ACCOUNT_TRIES:
+                return False
+            # 不占普通换号预算：默认只允许 2 次，不够穿过一批坏号。
+            allowed_attempts = max(
+                allowed_attempts, min(len(active), attempts + 1)
+            )
+            # 会话状态挂在被摘除的号上时，「已整段重放」会跳过其余候选；
+            # 每个 4031 补回一次重放额度，让换号真的能落到健康号上。
+            switch_replays = max(0, switch_replays - 1)
+            return True
 
         def retry_after_auth_error(record: Any, status_code: int) -> bool:
             """Refresh an account once on 401/403 and let the loop retry it."""
@@ -3372,6 +3753,14 @@ def create_openai_router(
             if record is None:
                 break
             exclude.add(record.id)
+            # 4031 摘除过的账号不再选：换号重试只会在它身上再失败一次。
+            if model_detached(record.id, payload.model):
+                logger.info(
+                    "skipping account %s: model %s detached",
+                    record.id,
+                    payload.model,
+                )
+                continue
             catalog, resolved = _resolve(record.id, payload.model, prefer_max)
             last_catalog = catalog
             if not resolved:
@@ -3386,6 +3775,34 @@ def create_openai_router(
                 )
 
             attempts += 1
+            last_account_id = record.id
+            logger.info(
+                "attempt %d/%d account=%s", attempts, allowed_attempts, record.id
+            )
+            # 会话的原生任务 / 服务端历史不在本次账号上时，这一轮只能整段重放；
+            # 一次请求里只重放一次，再换号也是把全量上下文重发一遍。
+            owners = _state_owner_accounts(
+                native_store,
+                history_store,
+                conversation_key,
+                int(getattr(config, "native_history_ttl", 0) or 0),
+            )
+            if owners and record.id not in owners:
+                if _switch_replay_blocked(owners, record.id, switch_replays):
+                    logger.warning(
+                        "skipping account %s: conversation state lives on %s "
+                        "and this request already replayed the full history",
+                        record.id,
+                        ",".join(sorted(owners)),
+                    )
+                    # 只跳过这个账号：状态所在的账号若还可用，后面能
+                    # 便宜地续上；都不在就按原样以 503 收尾。
+                    continue
+                switch_replays += 1
+                logger.info(
+                    "conversation state lives on %s; full replay",
+                    ",".join(sorted(owners)),
+                )
             entry = resolved.get("entry") or {}
             context_window = int(
                 entry.get("max_context") or entry.get("context_window") or 0
@@ -3458,7 +3875,7 @@ def create_openai_router(
                     raise HTTPException(
                         status_code=400,
                         detail=(
-                            "work/design/remote channels do not support downstream "
+                            "work/remote channels do not support downstream "
                             "tool calls; use the default IDE model id for tools"
                         ),
                     )
@@ -3479,6 +3896,7 @@ def create_openai_router(
                             image_key,
                             effective_effort,
                             request_id,
+                            explicit_key=explicit_key,
                         )
                         native_used = True
                         transport_used = "native"
@@ -3494,6 +3912,19 @@ def create_openai_router(
                         stream = None
                     except UpstreamError as exc:
                         last_error = exc
+                        logger.warning(
+                            "native open failed: status=%s error=%s "
+                            "attempt=%d/%d account=%s",
+                            exc.status_code,
+                            str(exc)[:200],
+                            attempts,
+                            allowed_attempts,
+                            record.id,
+                        )
+                        if getattr(exc, "code", "") == "4031" and handle_detached(
+                            record, exc
+                        ):
+                            continue
                         if _should_failover_status(exc.status_code):
                             if repeated_failure(exc):
                                 break
@@ -3560,6 +3991,9 @@ def create_openai_router(
                             transport=transport,
                             client=async_client,
                         )
+                if not native_used and payload.stream:
+                    # 文本/web 通道也会排队：和原生通道一致，先给客户端一条提示
+                    stream = _queue_notice_stream(stream)
                 tools_expected = (
                     not web
                     and bool(payload.tools)
@@ -3637,6 +4071,7 @@ def create_openai_router(
                             image_key,
                             effective_effort,
                             request_id,
+                            explicit_key=explicit_key,
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
@@ -3668,9 +4103,9 @@ def create_openai_router(
                         try:
                             await consume_native(translator)
                         except UpstreamError as exc:
-                            # 只出思考没调用：重建一轮能救回来就不报错
+                            # 只出思考、调用被截断/写坏：同请求重建一轮让模型重写
                             if (
-                                str(exc) != _REASONING_ONLY_ERROR
+                                str(exc) not in _NATIVE_REWRITE_ERRORS
                                 or not await recover_native_turn()
                             ):
                                 raise
@@ -3684,6 +4119,10 @@ def create_openai_router(
                             allowed_attempts = max(allowed_attempts, attempts + 1)
                             continue
                         last_error = exc
+                        if getattr(exc, "code", "") == "4031" and handle_detached(
+                            record, exc
+                        ):
+                            continue
                         if _should_failover_status(exc.status_code):
                             if repeated_failure(exc):
                                 break
@@ -3760,6 +4199,10 @@ def create_openai_router(
                     buffered, ok = await _preflight(stream)
                 except UpstreamError as exc:
                     last_error = exc
+                    if getattr(exc, "code", "") == "4031" and handle_detached(
+                        record, exc
+                    ):
+                        continue
                     if _should_failover_status(exc.status_code):
                         if repeated_failure(exc):
                             break
@@ -3828,7 +4271,13 @@ def create_openai_router(
                     except UpstreamError as exc:
                         if (
                             not recovered
-                            and str(exc) == _REASONING_ONLY_ERROR
+                            and str(exc) in _NATIVE_REWRITE_ERRORS
+                            # 调用头已经发出去了就不能整轮重试：客户端会收到
+                            # 一个永远补不齐参数的孤立调用。
+                            and (
+                                str(exc) == _REASONING_ONLY_ERROR
+                                or not translator.opened_calls
+                            )
                             and await recover_native_turn()
                         ):
                             # 只出思考没调用：同一请求里重建一轮，客户端无感
@@ -3847,6 +4296,25 @@ def create_openai_router(
                                 exc = retry_exc
                         status_code = exc.status_code
                         error_text = str(exc)
+                        # 诊断：区分「上游中途掐断」和「收尾判定」——正文或
+                        # 思考已经下发过就只可能是前者。
+                        logger.warning(
+                            "stream aborted: status=%s error=%s attempt=%d/%d "
+                            "account=%s transport=%s content_chars=%d "
+                            "reasoning_chars=%d calls=%d saw_done=%s",
+                            status_code,
+                            error_text[:200],
+                            attempts,
+                            allowed_attempts,
+                            record.id,
+                            transport_used,
+                            len(translator.visible or ""),
+                            len(translator.reasoning.text or ""),
+                            len(translator.calls),
+                            translator.saw_done,
+                        )
+                        if getattr(exc, "code", "") == "4031":
+                            note_model_detached(record.id, payload.model)
                         if exc.account_fault:
                             note_failure(record, exc.status_code, str(exc), exc)
                         yield _sse(
@@ -3976,7 +4444,7 @@ def create_openai_router(
             _record_usage(
                 request_id=request_id,
                 auth=auth,
-                account_id="",
+                account_id=last_account_id,
                 model=payload.model,
                 status=last_error.status_code,
                 usage=None,
@@ -3992,7 +4460,7 @@ def create_openai_router(
             _record_usage(
                 request_id=request_id,
                 auth=auth,
-                account_id="",
+                account_id=last_account_id,
                 model=payload.model,
                 status=last_error.status_code,
                 usage=None,
@@ -4009,7 +4477,7 @@ def create_openai_router(
         _record_usage(
             request_id=request_id,
             auth=auth,
-            account_id="",
+            account_id=last_account_id,
             model=payload.model,
             status=503,
             usage=None,

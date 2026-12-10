@@ -56,7 +56,7 @@ from .model_health import ModelHealthStore, probe_all
 from .pools import PoolStore
 from .media_gen import MediaService
 from .admin_console import create_admin_console_router
-from .api.openai_routes import create_openai_router
+from .api.openai_routes import create_openai_router, detached_models_for
 from .api import responses_routes
 from .api_keys import ApiKeyStore
 from .admin_tokens import AdminTokenStore, TOKEN_PREFIX, scope_to_role
@@ -78,7 +78,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.4.12"
+VERSION = "1.5.0"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -496,6 +496,12 @@ PERSISTED_SETTING_KEYS = (
     "keepalive_time",
     "credit_refresh_times",
     "catalog_refresh_time",
+    # 版本号与各通道版本码（上游用 VersionCode 查模型配置分区）
+    "ide_version",
+    "ide_version_code",
+    "solo_version_code",
+    "remote_version_code",
+    "work_version_code",
 )
 
 
@@ -525,7 +531,7 @@ def _apply_persisted_settings(config: Config, db: Database) -> None:
         config.refresh_window = max(1, min(24 * 14, hours)) * 3600
 
 
-WEB_CATALOG_GROUPS = ("remote", "work", "design")
+WEB_CATALOG_GROUPS = ("remote", "work")
 
 
 def _merge_snapshots(
@@ -533,7 +539,7 @@ def _merge_snapshots(
 ) -> Optional[dict[str, Any]]:
     """把 IDE 与 Web 两份快照拼成一份目录。
 
-    IDE 快照是主体；Web 快照只补两件事：非 IDE 通道用的 remote/work/design 分组，
+    IDE 快照是主体；Web 快照只补两件事：非 IDE 通道用的 remote/work 分组，
     以及比 IDE 更完整的推理档位。
     """
     if not isinstance(ide, dict) and not isinstance(web, dict):
@@ -995,7 +1001,7 @@ def create_app(
             "version": VERSION,
             "accounts": len(rows),
             "active": sum(1 for row in rows if row.status == STATUS_ACTIVE),
-            "mode": "IDE" if config.global_ide else "R / W / IDE",
+            "mode": "IDE / SOLO" if config.global_ide else "自适应",
             "time": now_ts(),
         }
 
@@ -1214,7 +1220,12 @@ def create_app(
     # -- account reads ---------------------------------------------------
     @app.get("/admin/api/accounts")
     def list_accounts(_: str = Depends(current_admin)) -> dict[str, Any]:
-        rows = [row.to_public() for row in accounts.list()]
+        rows = []
+        for record in accounts.list():
+            row = record.to_public()
+            # 被上游 4031 摘除的模型：账号状态仍是正常，只在列表上打个标记。
+            row["detached_models"] = detached_models_for(record.id)
+            rows.append(row)
         return {"ok": True, "accounts": rows, "server_time": now_ts()}
 
     @app.post("/admin/api/accounts/order")
@@ -1745,6 +1756,13 @@ def create_app(
             "native_compact_notice": config.native_compact_notice,
             "models_list_ide": config.models_list_ide,
             "models_list_solo": config.models_list_solo,
+            "models_list_remote": config.models_list_remote,
+            "models_list_work": config.models_list_work,
+            "ide_version": config.ide_version,
+            "ide_version_code": config.ide_version_code,
+            "solo_version_code": config.solo_version_code,
+            "remote_version_code": config.remote_version_code,
+            "work_version_code": config.work_version_code,
             "allow_local_import": config.allow_local_import,
             "client_id": config.trae_client_id,
             "checkin_auto": config.checkin_auto,

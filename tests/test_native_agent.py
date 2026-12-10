@@ -3382,3 +3382,466 @@ def test_native_uploads_multiple_images(config) -> None:
         create = next(payload for kind, payload in seen if kind == "create")
         parts = create["user_input"]["messages"]
         assert [part["type"] for part in parts] == ["text", "image", "image"]
+
+
+def _consume_native_error(data: dict) -> None:
+    import asyncio
+
+    async def events():
+        yield {"event": "error", "data": data}
+
+    async def consume() -> None:
+        turn = native_agent.NativeTurn(conversation_id="c")
+        async for _event in native_agent.adapt(events(), turn, {}):
+            pass
+
+    asyncio.run(consume())
+
+
+def test_native_error_code_4031_is_not_account_fault() -> None:
+    """4031 不带 message，只能按码归类；算成账号故障会冷却健康账号。"""
+
+    from app.upstream.ide_chat import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        _consume_native_error({"code": 4031})
+    assert caught.value.account_fault is False
+    assert "4031" in str(caught.value)
+    # 调用方靠这个属性把「账号已失去该模型」记成 4031 限流；丢了就会
+    # 退回按普通 502 换号，每个请求都在坏号上白烧一次。
+    assert caught.value.code == "4031"
+
+
+def test_native_invalid_tool_call_error_is_not_account_fault() -> None:
+    """上游把工具调用写坏也当错误返回：换号重放没用，不该冷却账号。"""
+
+    from app.upstream.ide_chat import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        _consume_native_error(
+            {
+                "code": 4000,
+                "message": (
+                    "consecutive invalid tool call 5 times, "
+                    "last invalid tool: Bash"
+                ),
+            }
+        )
+    assert caught.value.account_fault is False
+
+
+def test_native_unknown_error_code_still_counts_as_account_fault() -> None:
+    from app.upstream.ide_chat import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        _consume_native_error({"code": 9999, "message": "token expired"})
+    assert caught.value.account_fault is True
+
+
+def test_error_is_account_fault_classification() -> None:
+    assert native_agent.error_is_account_fault("4031", "") is False
+    assert native_agent.error_is_account_fault(1005, "") is False
+    assert native_agent.error_is_account_fault("9090", "") is False
+    assert native_agent.error_is_account_fault("", "Param Is Invalid.") is False
+    assert (
+        native_agent.error_is_account_fault(
+            "", "consecutive invalid tool call 5 times, last invalid tool: Bash"
+        )
+        is False
+    )
+    assert native_agent.error_is_account_fault("4011", "rate limited") is True
+
+
+def test_detached_model_skips_account_after_4031(config) -> None:
+    """4031 后该账号不再被选中：下一次请求不再先在它身上失败一次。"""
+
+    from app.api import openai_routes
+
+    openai_routes.MODEL_DETACHED.clear()
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        CREATE_EVENTS,
+        seen=seen,
+        create_queue=[[("error", {"code": 4031})]],
+    )
+    config.account_failover_limit = 2
+    with client:
+        prepare_account(app)
+        with app.state.accounts.db.read() as conn:
+            row = conn.execute(
+                "SELECT id FROM accounts ORDER BY rowid LIMIT 1"
+            ).fetchone()
+        pinned = row["id"]
+        token = make_jwt({"data": {"id": "user-2"}, "exp": 4102444800})
+        app.state.accounts.add_manual(
+            token=token,
+            user_id="user-2",
+            refresh_token="refresh-2",
+            token_expires_at=int(time.time()) + 86400,
+            device=build_device(),
+        )
+        payload = {
+            "model": "ide-test-model",
+            "messages": [{"role": "user", "content": "北京天气"}],
+            "tools": TOOLS,
+        }
+        headers = {
+            "Authorization": "Bearer test-key",
+            "x-trae-account-id": pinned,
+        }
+
+        first = client.post("/v1/chat/completions", headers=headers, json=payload)
+        assert first.status_code == 200, first.text
+        assert openai_routes.model_detached(pinned, "ide-test-model")
+        creates = sum(1 for kind, _ in seen if kind == "create")
+        assert creates == 2
+
+        second = client.post("/v1/chat/completions", headers=headers, json=payload)
+        assert second.status_code == 200, second.text
+        # 只暄一次 create：被摘除的账号直接跳过，不再白烧一次重试
+        assert sum(1 for kind, _ in seen if kind == "create") == creates + 1
+
+
+def test_detached_model_keeps_failing_over_until_healthy(config) -> None:
+    """4031 是「这个号没有这个模型」，要一直换到健康号，不能第二次就收手。"""
+
+    from app.api import openai_routes
+
+    openai_routes.MODEL_DETACHED.clear()
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[
+            [("error", {"code": 4031})],
+            [("error", {"code": 4031})],
+            CREATE_EVENTS,
+        ],
+    )
+    config.account_failover_limit = 2
+    try:
+        with client:
+            prepare_account(app)
+            for index in (2, 3):
+                app.state.accounts.add_manual(
+                    token=make_jwt(
+                        {"data": {"id": f"user-{index}"}, "exp": 4102444800}
+                    ),
+                    user_id=f"user-{index}",
+                    refresh_token=f"refresh-{index}",
+                    token_expires_at=int(time.time()) + 86400,
+                    device=build_device(),
+                )
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "ide-test-model",
+                    "messages": [{"role": "user", "content": "北京天气"}],
+                    "tools": TOOLS,
+                },
+            )
+            assert response.status_code == 200, response.text
+            # 前两个号被摘除后继续换号，第三个号成功
+            assert sum(1 for kind, _ in seen if kind == "create") == 3
+    finally:
+        openai_routes.MODEL_DETACHED.clear()
+
+
+def test_detached_model_failover_stops_at_ten_accounts(config) -> None:
+    """全池都没这个模型时，最多试 10 个号就收手，不无限换号。"""
+
+    from app.api import openai_routes
+
+    openai_routes.MODEL_DETACHED.clear()
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[[("error", {"code": 4031})] for _ in range(12)],
+    )
+    config.account_failover_limit = 2
+    try:
+        with client:
+            prepare_account(app)
+            for index in range(2, 13):
+                app.state.accounts.add_manual(
+                    token=make_jwt(
+                        {"data": {"id": f"user-{index}"}, "exp": 4102444800}
+                    ),
+                    user_id=f"user-{index}",
+                    refresh_token=f"refresh-{index}",
+                    token_expires_at=int(time.time()) + 86400,
+                    device=build_device(),
+                )
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "ide-test-model",
+                    "messages": [{"role": "user", "content": "北京天气"}],
+                    "tools": TOOLS,
+                },
+            )
+            assert response.status_code == 502, response.text
+            assert sum(1 for kind, _ in seen if kind == "create") == 10
+    finally:
+        openai_routes.MODEL_DETACHED.clear()
+
+
+def test_stale_slot_does_not_force_rebase(config, monkeypatch) -> None:
+    """客户端压缩后，对不上当前消息的旧大槽位不该把新一轮顶到重建 + 总结。"""
+
+    seen: list[tuple[str, dict]] = []
+    config.native_server_history = True
+    config.native_history_ratio = 0.5
+    config.native_compact_summary = True
+    config.native_compact_notice = True
+    app, client = make_app(
+        config,
+        seen=seen,
+        commit_events=TOOL_COMMIT,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+        query_response={"missing": [], "code": None, "message": None},
+    )
+    summaries: list[object] = []
+
+    async def fake_summary(*args, **kwargs) -> str:
+        summaries.append(args)
+        return "历史摘要"
+
+    monkeypatch.setattr(native_agent, "summarize_history", fake_summary)
+
+    headers = {"Authorization": "Bearer test-key"}
+    with client:
+        prepare_account(app)
+        first = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "北京天气"}],
+                "tools": TOOLS,
+            },
+        )
+        assert first.status_code == 200, first.text
+        call = first.json()["choices"][0]["message"]["tool_calls"][0]
+        tool_turn = [
+            {"role": "user", "content": "北京天气"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call["id"],
+                        "type": "function",
+                        "function": call["function"],
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": call["id"], "content": "晴 25 度"},
+        ]
+        second = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": "ide-test-model", "messages": tool_turn, "tools": TOOLS},
+        )
+        assert second.status_code == 200, second.text
+
+        with app.state.accounts.db.read() as conn:
+            row = conn.execute(
+                "SELECT conversation_key, account_id, conversation_id "
+                "FROM native_history"
+            ).fetchone()
+        assert row is not None
+        current = row["conversation_id"]
+        # 造一条早已对不上当前消息、token 远超阈值的旧槽位：按旧逻辑它会把
+        # 这一轮直接顶成「重建 + 总结」，即使真正要续接的是那条小会话。
+        stale_covered = [
+            native_agent.message_fingerprint(
+                {"role": "user", "content": "另一个早就结束的任务"}
+            )
+        ]
+        with app.state.accounts.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO native_history(conversation_key, conversation_id, "
+                "account_id, history_ids, covered, prompt_tokens, needs_rebase, "
+                "updated_at) VALUES(?,?,?,?,?,?,0,?)",
+                (
+                    row["conversation_key"],
+                    "stale-big",
+                    row["account_id"],
+                    json.dumps(["stale-h1"]),
+                    json.dumps(stale_covered, ensure_ascii=False),
+                    900000,
+                    int(time.time()),
+                ),
+            )
+
+        messages = tool_turn + [
+            {"role": "assistant", "content": "北京晴"},
+            {"role": "user", "content": "上海呢"},
+        ]
+        third = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": "ide-test-model", "messages": messages, "tools": TOOLS},
+        )
+        assert third.status_code == 200, third.text
+        assert summaries == []
+        with app.state.accounts.db.read() as conn:
+            left = conn.execute(
+                "SELECT COUNT(*) AS n FROM native_history WHERE conversation_id = ?",
+                (current,),
+            ).fetchone()["n"]
+        assert left == 1
+
+
+def test_model_detached_expires_at_next_midnight() -> None:
+    from app.api import openai_routes
+
+    openai_routes.MODEL_DETACHED.clear()
+    openai_routes.note_model_detached("acc", "m")
+    assert openai_routes.model_detached("acc", "m") is True
+    # 记到本地次日 0 点（额度按自然日重置），不是固定若干小时
+    until = openai_routes.MODEL_DETACHED[("acc", "m")]
+    local = time.localtime(until)
+    assert (local.tm_hour, local.tm_min, local.tm_sec) == (0, 0, 0)
+    assert until > time.time()
+    assert until - time.time() <= 26 * 3600
+
+    openai_routes.MODEL_DETACHED[("acc", "m")] = time.time() - 1
+    assert openai_routes.model_detached("acc", "m") is False
+    assert ("acc", "m") not in openai_routes.MODEL_DETACHED
+
+
+def _rescue_fixtures():
+    covered = [
+        native_agent.message_fingerprint({"role": "user", "content": "a"}),
+        native_agent.message_fingerprint({"role": "user", "content": "b"}),
+        native_agent.message_fingerprint({"role": "assistant", "content": "ok"}),
+        native_agent.message_fingerprint(
+            {"role": "tool", "tool_call_id": "call_1", "content": "晴"}
+        ),
+    ]
+    state = native_agent.NativeHistory(
+        conversation_key="k",
+        conversation_id="c1",
+        account_id="a1",
+        history_ids=["h1", "h2"],
+        covered=covered,
+        prompt_tokens=100,
+    )
+    session = native_agent.NativeSession(
+        conversation_key="k",
+        conversation_id="c1",
+        task_id="t1",
+        account_id="a1",
+        pending=[{"id": "call_1", "name": "get_weather", "arguments": "{}"}],
+    )
+    return state, session
+
+
+def test_dropped_pending_tail_fills_missing_result() -> None:
+    """压缩视图丢了工具结果：补说明 + 新用户输入，接着用服务端历史。"""
+
+    state, session = _rescue_fixtures()
+    messages = [
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "b"},
+        {"role": "user", "content": "继续"},
+    ]
+    tail = native_agent.dropped_pending_tail(state, session, messages)
+    assert tail is not None
+    assert [item["role"] for item in tail] == ["tool", "user"]
+    assert tail[0]["tool_call_id"] == "call_1"
+    assert "未回传" in tail[0]["content"]
+    assert tail[1]["content"] == "继续"
+
+    plan = native_agent.plan_dropped_pending_turn(state, session, tail, "a1")
+    assert plan.mode == "followup"
+    assert plan.conversation_id == "c1"
+    assert plan.history_ids == ["h1", "h2"]
+
+
+def test_dropped_pending_tail_rejects_new_task() -> None:
+    state, session = _rescue_fixtures()
+    assert (
+        native_agent.dropped_pending_tail(
+            state, session, [{"role": "user", "content": "你好"}]
+        )
+        is None
+    )
+    longer = [
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "b"},
+        {"role": "user", "content": "c"},
+        {"role": "user", "content": "d"},
+        {"role": "user", "content": "e"},
+    ]
+    assert native_agent.dropped_pending_tail(state, session, longer) is None
+
+
+def test_tool_call_dropped_without_declared_tools() -> None:
+    """没声明工具时（原生只为图片而开）模型自造的调用不能透传。"""
+
+    from app.api.openai_routes import OpenAIStreamTranslator
+
+    translator = OpenAIStreamTranslator("m", tools_expected=False, tool_schemas={})
+    assert translator._expand_calls("Bash", {"command": "ls"}) == []
+
+
+def test_dropped_pending_result_continues_on_server_history(config) -> None:
+    """客户端压缩视图把工具结果裁掉后，不整段重放，补结果继续服务端会话。"""
+
+    config.native_server_history = True
+    config.native_history_ratio = 0.875
+    seen: list[tuple[str, dict]] = []
+    app, client = make_app(
+        config,
+        seen=seen,
+        create_queue=[FIRST_CREATE, SECOND_CREATE],
+        query_response={"missing": [], "code": None, "message": None},
+    )
+    headers = {"Authorization": "Bearer test-key"}
+    with client:
+        prepare_account(app)
+        first = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "ide-test-model",
+                "messages": [
+                    {"role": "user", "content": "a"},
+                    {"role": "user", "content": "b"},
+                    {"role": "user", "content": "北京天气"},
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert first.status_code == 200, first.text
+        with app.state.accounts.db.read() as conn:
+            row = conn.execute("SELECT pending FROM native_sessions").fetchone()
+        assert row is not None and "call_1" in row["pending"]
+
+        # 第二轮：客户端压缩视图，工具结果整条不见了，只剩新指令
+        second = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "ide-test-model",
+                "messages": [
+                    {"role": "user", "content": "a"},
+                    {"role": "user", "content": "b"},
+                    {"role": "user", "content": "继续"},
+                ],
+                "tools": TOOLS,
+            },
+        )
+        assert second.status_code == 200, second.text
+        creates = [payload for kind, payload in seen if kind == "create"]
+        assert len(creates) == 2
+        followup = creates[-1]
+        assert followup["history_id_list"] == ["h1", "h2"]
+        assert "未回传" in json.dumps(followup, ensure_ascii=False)

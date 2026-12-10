@@ -59,7 +59,7 @@ def collect_models(
         if global_ide:
             if channel not in {"ide", "solo"}:
                 continue
-        elif channel not in {"remote", "work", "design", "ide", "solo"}:
+        elif channel not in {"remote", "work", "ide", "solo"}:
             continue
         for entry in group.get("models") or []:
             if not isinstance(entry, Mapping):

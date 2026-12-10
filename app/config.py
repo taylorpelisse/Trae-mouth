@@ -146,6 +146,9 @@ class Config:
     # 模型 id 统一带通道前缀（ide- / solo-），关闭后仍可按前缀调用。
     models_list_ide: bool = True
     models_list_solo: bool = True
+    # web 通道默认不进 /v1/models：只在关闭 web 通道（global_ide=False）后由用户按需开启
+    models_list_remote: bool = False
+    models_list_work: bool = False
     # 原生工具通道默认开启；原生不可用时自动回退提示词桥接
     native_tools: bool = True
     # 原生 agent 通道单账号的最小发起间隔。默认不等待：真实客户端没有这个
@@ -230,9 +233,18 @@ class Config:
     usage_api_host: str = "https://api5-normal.mchost.guru"
     login_plugin_version: str = "2.3.24254"
     login_app_version: str = "0.1.7"
-    native_app_version: str = "2.3.105403"
-    ide_version: str = "3.4.22"
+    native_app_version: str = "2.3.113839"
+    ide_version: str = "3.4.30"
+    # 版本码按通道分开：上游把 VersionCode 当模型配置的分区键，
+    # chat_v3 与 solo_agent 各一套，填成别的通道的值就是
+    # 4001 config item is empty。web 通道没有版本码，填 0 表示不发。
+    # 20260212 虽然客户端在用，但上游 chat_v3 分区里没有 __max（1M）变体，
+    # 而网关 prefer_max=True 会优先选 __max，结果一律 4023 model unknown；
+    # 20261118 的目录才包含 1M 变体，所以 IDE / solo 都先锁 20261118。
     ide_version_code: str = "20261118"
+    solo_version_code: str = "20261118"
+    remote_version_code: str = "0"
+    work_version_code: str = "0"
 
     public_base_url: str = ""
     # auto：按请求协议决定（反代需可信对端透传 X-Forwarded-Proto）；
@@ -286,6 +298,8 @@ class Config:
             global_ide=_env_bool("TRAE_MOUTH_GLOBAL_IDE", True),
             models_list_ide=_env_bool("TRAE_MOUTH_MODELS_IDE", True),
             models_list_solo=_env_bool("TRAE_MOUTH_MODELS_SOLO", True),
+            models_list_remote=_env_bool("TRAE_MOUTH_MODELS_REMOTE", False),
+            models_list_work=_env_bool("TRAE_MOUTH_MODELS_WORK", False),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),
             native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
             native_retries=_env_int("TRAE_MOUTH_NATIVE_RETRIES", 3),
@@ -362,9 +376,12 @@ class Config:
             ),
             login_plugin_version=_env("TRAE_LOGIN_PLUGIN_VERSION", "2.3.24254"),
             login_app_version=_env("TRAE_LOGIN_APP_VERSION", "0.1.7"),
-            native_app_version=_env("TRAE_NATIVE_APP_VERSION", "2.3.105403"),
-            ide_version=_env("TRAE_IDE_VERSION", "3.4.22"),
+            native_app_version=_env("TRAE_NATIVE_APP_VERSION", "2.3.113839"),
+            ide_version=_env("TRAE_IDE_VERSION", "3.4.30"),
             ide_version_code=_env("TRAE_IDE_VERSION_CODE", "20261118"),
+            solo_version_code=_env("TRAE_SOLO_VERSION_CODE", "20261118"),
+            remote_version_code=_env("TRAE_REMOTE_VERSION_CODE", "0"),
+            work_version_code=_env("TRAE_WORK_VERSION_CODE", "0"),
             public_base_url=_env("TRAE_MOUTH_PUBLIC_BASE_URL").rstrip("/"),
             cookie_secure=_env_tristate("TRAE_MOUTH_COOKIE_SECURE", "auto"),
             image_history_ttl=_env_int(

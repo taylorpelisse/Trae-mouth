@@ -231,11 +231,18 @@ class AccountRouter:
         reason: str,
     ) -> None:
         reason = str(reason or "")[:500]
+        # 原因统一带上状态码：账号页据此显示「冷却（429）」，不用打开详情猜。
+        if status_code <= 0:
+            detail = reason or "连接失败"
+        elif "HTTP " not in reason:
+            detail = f"HTTP {status_code} {reason}".strip()
+        else:
+            detail = reason
         if status_code in {401, 403}:
             self.store.set_status(
                 account.id,
                 STATUS_RELOGIN,
-                reason or f"HTTP {status_code}",
+                detail,
                 actor="account-router",
             )
             return
@@ -243,7 +250,7 @@ class AccountRouter:
             self.store.set_status(
                 account.id,
                 STATUS_COOLDOWN,
-                reason or f"HTTP {status_code}",
+                detail,
                 cooldown_until=now_ts() + self.cooldown,
                 actor="account-router",
             )

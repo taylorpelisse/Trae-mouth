@@ -349,7 +349,7 @@ export function DashboardPage() {
 
   const healthRows = useMemo(
     () => [
-      ["运行模式", health.data?.mode || "IDE"],
+      ["运行模式", health.data?.mode || "IDE / SOLO"],
       ["账号总数", String(rows.length)],
       ["启用账号", String(enabled)],
       ["粘性会话", String(metrics.data?.upstream?.sticky_sessions ?? 0)],

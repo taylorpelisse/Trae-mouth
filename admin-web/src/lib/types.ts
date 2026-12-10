@@ -2,7 +2,6 @@ export type AccountStatus =
   | "active"
   | "cooldown"
   | "relogin_required"
-  | "invalid"
   | "disabled";
 
 export type Account = {
@@ -34,6 +33,8 @@ export type Account = {
   credits?: number | null;
   /** 所属账号池；空字符串表示未分组 */
   pool_id: string;
+  /** 被上游 4031 摘除的模型；账号本身仍是正常状态 */
+  detached_models?: string[];
 };
 
 export type AccountPool = {

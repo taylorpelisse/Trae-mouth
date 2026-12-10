@@ -744,20 +744,20 @@ def test_model_listing_reads_snapshot_without_requesting_upstream(config, env) -
         assert refreshed["models"]
         wait_job(env.app, "catalogs")
         assert len(env.upstream.paths(CATALOG_BATCH)) == 1
-        # 第一次拉目录时顺带取 Web 部分（3 个请求）
-        assert len(env.upstream.paths("/api/remote/v1/models")) == 3
+        # 第一次拉目录时顺带取 Web 部分（2 个请求）
+        assert len(env.upstream.paths("/api/remote/v1/models")) == 2
 
         # 定时刷新（非强制）：IDE 与 Web 都还在有效期内，一个请求都不发
         run(env.app.state.maintenance.run("catalogs", "auto"))
         assert len(env.upstream.paths(CATALOG_BATCH)) == 1
-        assert len(env.upstream.paths("/api/remote/v1/models")) == 3
+        assert len(env.upstream.paths("/api/remote/v1/models")) == 2
 
         # 手动刷新是强制的：连 Web 一起重拉
         env.client.get("/admin/api/models?refresh=1", headers=admin)
         time.sleep(0.2)
         wait_job(env.app, "catalogs")
         assert len(env.upstream.paths(CATALOG_BATCH)) == 2
-        assert len(env.upstream.paths("/api/remote/v1/models")) == 6
+        assert len(env.upstream.paths("/api/remote/v1/models")) == 4
 
 
 def test_model_listing_fetches_one_account_when_nothing_is_cached(config, env) -> None:

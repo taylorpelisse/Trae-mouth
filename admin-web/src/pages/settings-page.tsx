@@ -47,8 +47,13 @@ function readSettingsTab(): SettingsTab {
     : "general";
 }
 
-// 模型返回：哪些模型族出现在 /v1/models 里；后续 work 等也在这里加
-const MODEL_RESPONSE_KEYS = ["models_list_ide", "models_list_solo"] as const;
+// 模型返回：哪些通道的模型出现在 /v1/models 里；r / w 只在 web 通道启用时可用
+const MODEL_RESPONSE_KEYS = [
+  "models_list_ide",
+  "models_list_solo",
+  "models_list_remote",
+  "models_list_work",
+] as const;
 
 const BOOLEAN_KEYS = [
   "reasoning_as_content",
@@ -698,18 +703,28 @@ export function SettingsPage() {
 
           <SectionCard
             title="模型返回"
-            description="哪些模型族出现在 /v1/models；后续 work 等也在这里加"
+            description="哪些通道的模型出现在 /v1/models；关闭 web 通道时 remote / work 不可用"
           >
             <div className="grid gap-3 md:grid-cols-2">
-              {MODEL_RESPONSE_KEYS.map((key) => (
-                <ToggleRow
-                  key={key}
-                  label={BOOLEAN_LABELS[key]}
-                  hint={BOOLEAN_HINTS[key]}
-                  checked={Boolean(values[key])}
-                  onChange={(checked) => setField(key, checked)}
-                />
-              ))}
+              {MODEL_RESPONSE_KEYS.map((key) => {
+                const webChannel =
+                  key === "models_list_remote" || key === "models_list_work";
+                const disabled = webChannel && Boolean(values.global_ide);
+                return (
+                  <ToggleRow
+                    key={key}
+                    label={BOOLEAN_LABELS[key]}
+                    hint={
+                      disabled
+                        ? "关闭 web 通道时不返回该通道的模型"
+                        : BOOLEAN_HINTS[key]
+                    }
+                    checked={disabled ? false : Boolean(values[key])}
+                    disabled={disabled}
+                    onChange={(checked) => setField(key, checked)}
+                  />
+                );
+              })}
             </div>
           </SectionCard>
           </>
@@ -728,6 +743,38 @@ export function SettingsPage() {
                 value={values.model_gateway}
                 onChange={(value) => setField("model_gateway", value)}
               />
+              <div className="grid gap-3 md:grid-cols-2">
+                <TextField
+                  label="IDE 版本"
+                  hint="X-Ide-Version 头；实测 3.4.30 可正常使用"
+                  value={values.ide_version}
+                  onChange={(value) => setField("ide_version", value)}
+                />
+                <TextField
+                  label="IDE 版本码"
+                  hint="chat_v3 / 模型目录 / 上传 / 图片视频；改动后自动重拉目录"
+                  value={values.ide_version_code}
+                  onChange={(value) => setField("ide_version_code", value)}
+                />
+                <TextField
+                  label="Solo 版本码"
+                  hint="solo_agent 文本与原生通道；实测只有 20261118 能查到配置"
+                  value={values.solo_version_code}
+                  onChange={(value) => setField("solo_version_code", value)}
+                />
+                <TextField
+                  label="Remote 版本码"
+                  hint="remote- 通道；0 或留空表示不发这个头"
+                  value={values.remote_version_code}
+                  onChange={(value) => setField("remote_version_code", value)}
+                />
+                <TextField
+                  label="Work 版本码"
+                  hint="work- 通道；0 或留空表示不发这个头"
+                  value={values.work_version_code}
+                  onChange={(value) => setField("work_version_code", value)}
+                />
+              </div>
               <div className="grid grid-cols-2 gap-3">
                 <NumberField
                   label="刷新间隔（秒）"
@@ -948,9 +995,11 @@ const BOOLEAN_LABELS: Record<string, string> = {
   reasoning_as_content: "推理内容回退正文",
   strict_tool_args: "严格工具参数",
   native_early_tool_header: "工具调用提前显示",
-  global_ide: "全局 IDE",
+  global_ide: "关闭 web 通道",
   models_list_ide: "模型列表包含 IDE",
   models_list_solo: "模型列表包含 SOLO",
+  models_list_remote: "模型列表包含 Remote",
+  models_list_work: "模型列表包含 Work",
   native_tools: "原生工具通道",
   native_compact_summary: "AI 总结压缩",
   native_compact_notice: "压缩提示",
@@ -963,9 +1012,11 @@ const BOOLEAN_HINTS: Record<string, string> = {
   reasoning_as_content: "仅返回推理时回退为正文",
   strict_tool_args: "按 schema 校验和修复工具参数",
   native_early_tool_header: "参数生成期间先显示工具名，避免这段完全空白；参数被截断时本轮按错误收尾，不会执行空参数",
-  global_ide: "开启后只能使用 IDE / SOLO 通道；Web 通道需要关闭它",
+  global_ide: "开启后只走 IDE / SOLO，remote / work 不可用；关闭它才启用 web 通道",
   models_list_ide: "关闭后 /v1/models 不返回 ide- 前缀的模型；手写 ide- 仍可调用",
   models_list_solo: "开启后 /v1/models 追加 solo- 前缀的 SOLO 模型（含独占的 auto 档）",
+  models_list_remote: "开启后 /v1/models 追加 remote- 前缀的模型；关闭 web 通道时该项不可用",
+  models_list_work: "开启后 /v1/models 追加 work- 前缀的模型；关闭 web 通道时该项不可用",
   native_tools: "工具走 /api/agent/v3 原生调用，失败自动退回文本通道",
   native_compact_summary: "上下文接近上限（0.85）时先用模型总结成要点、新建会话继续，通常降到原来的 2%~5%；总结失败自动退回截断重放",
   native_compact_notice: "压缩或截断期间给客户端发一条思考提示（正在压缩上下文），只走 reasoning，不进正文和历史",
@@ -1210,19 +1261,30 @@ function ToggleRow({
   hint,
   checked,
   onChange,
+  disabled = false,
 }: {
   label: string;
   hint: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
+  disabled?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-tile border border-border bg-canvas px-3 py-2.5">
+    <div
+      className={`flex items-center justify-between gap-3 rounded-tile border border-border bg-canvas px-3 py-2.5${
+        disabled ? " opacity-50" : ""
+      }`}
+    >
       <div>
-        <p className="text-13 text-ink">{label}</p>
+        <p className={`text-13 ${disabled ? "text-muted" : "text-ink"}`}>{label}</p>
         <p className="mt-0.5 text-xs text-muted">{hint}</p>
       </div>
-      <Switch checked={checked} onCheckedChange={onChange} />
+      <Switch
+        checked={checked}
+        onCheckedChange={onChange}
+        disabled={disabled}
+        aria-disabled={disabled}
+      />
     </div>
   );
 }

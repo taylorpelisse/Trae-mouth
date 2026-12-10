@@ -50,8 +50,8 @@ class TokenRefresher:
         transport: Optional[httpx.BaseTransport] = None,
         client_id: str = "ono9krqynydwx5",
         app_version: str = "0.1.7",
-        ide_version: str = "3.4.22",
-        ide_version_code: str = "20261118",
+        ide_version: str = "3.4.30",
+        ide_version_code: str = "20260212",
         use_device_info: bool = True,
     ) -> None:
         self.store = store

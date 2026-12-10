@@ -484,6 +484,56 @@ def test_chat_queue_continue_reports_retryable_error(config) -> None:
         assert "retry" in response.text
 
 
+def test_chat_queue_wait_announces_on_stream(config) -> None:
+    """排队等首字时先发一条提示，不要对着空白连接干等。"""
+
+    content = sse(
+        ("request_wait_in_queue", {}),
+        ("text_delta", {"delta": "hi"}),
+        ("done", {"finish_reason": "stop"}),
+    )
+    app, client = make_client(config, content, [])
+    with client:
+        prepare(app, client)
+        response = client.post(
+            "/v1/chat/completions",
+            headers=auth(config),
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        )
+        assert response.status_code == 200
+        assert "上游模型繁忙" in response.text
+        assert "hi" in response.text
+
+
+def test_queue_notice_stream_prepends_only_once() -> None:
+    """连续多条排队通知只提示一次，后面的事件原样透传。"""
+
+    import asyncio
+
+    from app.api import openai_routes
+
+    async def events():
+        yield {"event": "request_wait_in_queue", "data": {}}
+        yield {"event": "request_wait_in_queue", "data": {}}
+        yield {"event": "text_delta", "data": {"delta": "hi"}}
+
+    async def collect():
+        return [event async for event in openai_routes._queue_notice_stream(events())]
+
+    out = asyncio.run(collect())
+    assert out[0]["event"] == "reasoning_delta"
+    assert "上游模型繁忙" in out[0]["data"]["delta"]
+    assert [item["event"] for item in out[1:]] == [
+        "request_wait_in_queue",
+        "request_wait_in_queue",
+        "text_delta",
+    ]
+
+
 def test_chat_content_security_maps_to_filter(config) -> None:
     content = sse(
         ("content_security", {"message": "blocked"}),
@@ -1002,6 +1052,39 @@ def test_preflight_returns_on_first_payload() -> None:
     buffered, ok = asyncio.run(_preflight_stream(events(), 5))
     assert ok is True
     assert buffered[-1]["data"]["response"] == "hi"
+
+
+def test_preflight_keeps_waiting_while_queued() -> None:
+    """排队超过单次等待上限也继续等：换号解决不了上游繁忙。"""
+
+    async def events():
+        yield {"event": "request_wait_in_queue", "data": {}}
+        await asyncio.sleep(0.15)
+        yield {"event": "output", "data": {"response": "hi"}}
+
+    # 单次等待上限 0.05s，比排队间隔短；旧逻辑会在这里抛 503
+    buffered, ok = asyncio.run(_preflight_stream(events(), 0.05))
+    assert ok is True
+    assert buffered[-1]["data"]["response"] == "hi"
+
+
+def test_replay_over_budget_uses_measured_ratio() -> None:
+    """整段重放的超线判定看本轮真实渲染量，没有实测比例时不猜。"""
+
+    from app.api import openai_routes
+
+    openai_routes._HISTORY_RATIOS.clear()
+    big = [{"role": "user", "content": "x" * 10000}]
+    small = [{"role": "user", "content": "x" * 100}]
+    try:
+        # 没有实测比例：无法换算，不触发
+        assert openai_routes._replay_over_budget("conv", big, 1000, 0.5) is False
+        # 实测 3 字符/token，重建线 500 token → 1500 字符
+        openai_routes.remember_history_ratio("conv", 3000, 1000)
+        assert openai_routes._replay_over_budget("conv", big, 1000, 0.5) is True
+        assert openai_routes._replay_over_budget("conv", small, 1000, 0.5) is False
+    finally:
+        openai_routes._HISTORY_RATIOS.clear()
 
 
 def test_upstream_param_error_is_request_level() -> None:
@@ -2562,3 +2645,57 @@ def test_history_ratio_is_clamped() -> None:
     openai_routes.remember_history_ratio("c", 1000, 100)
     assert openai_routes._HISTORY_RATIOS["c"][0] == 4.0
     openai_routes._HISTORY_RATIOS.clear()
+
+
+def test_switch_replay_is_capped_and_ignores_stale_state(config) -> None:
+    """换号后的整段重放一次请求里只放行一次；过期状态不算归属。"""
+
+    from app.api import openai_routes
+    from app.db import Database
+    from app.upstream import native_agent
+
+    db = Database(config.db_path)
+    db.migrate()
+    sessions = native_agent.NativeSessionStore(db)
+    history = native_agent.NativeHistoryStore(db)
+
+    # 没有状态：这是新会话，不拦
+    assert openai_routes._state_owner_accounts(sessions, history, "k") == set()
+    assert openai_routes._switch_replay_blocked(set(), "acc-2", 9) is False
+
+    sessions.save(
+        native_agent.NativeSession(
+            conversation_key="k",
+            conversation_id="c1",
+            task_id="t1",
+            account_id="acc-1",
+            pending=[{"id": "x", "name": "read_file", "arguments": "{}"}],
+        )
+    )
+    history.record("k", "c1", "acc-1", ["h1"], [{"role": "user", "content": "hi"}])
+    owners = openai_routes._state_owner_accounts(sessions, history, "k")
+    assert owners == {"acc-1"}
+    # 状态就在这个账号上：永远不拦
+    assert openai_routes._switch_replay_blocked(owners, "acc-1", 9) is False
+    # 状态在别的账号上：第一次放行（整段重放），第二次拦
+    assert openai_routes._switch_replay_blocked(owners, "acc-2", 0) is False
+    assert (
+        openai_routes._switch_replay_blocked(
+            owners, "acc-2", openai_routes.MAX_SWITCH_REPLAYS
+        )
+        is True
+    )
+
+    # 过期的状态续不上、本来就要整段重放，不算归属
+    stale = int(time.time()) - 7200
+    with db.tx() as conn:
+        conn.execute(
+            "UPDATE native_sessions SET updated_at = ? WHERE conversation_key = ?",
+            (stale, "k"),
+        )
+        conn.execute(
+            "UPDATE native_history SET updated_at = ? WHERE conversation_key = ?",
+            (stale, "k"),
+        )
+    assert openai_routes._state_owner_accounts(sessions, history, "k", 3600) == set()
+    assert openai_routes._state_owner_accounts(sessions, history, "k", 0) == {"acc-1"}

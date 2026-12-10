@@ -127,8 +127,8 @@ const STATUS_OPTIONS = [
   { value: "all", label: "全部" },
   { value: "ok", label: "正常" },
   { value: "cooling", label: "冷却" },
-  { value: "error", label: "异常" },
-  { value: "attention", label: "注意" },
+  { value: "error", label: "需重登" },
+  { value: "attention", label: "停用" },
 ];
 
 // 账号池下拉的三个固定选项；其余选项是各个池，值就是池 id
@@ -141,26 +141,32 @@ function accountHealth(account: Account) {
     return { key: "attention", label: "已停用", detail: "已停用", tone: "pending" as const };
   }
   if (account.status === "cooldown") {
+    // 原因里带状态码（HTTP 429 / HTTP 502 …），直接显示出来：不打开详情
+    // 也能区分「被限流」和「服务端故障」两类冷却。
+    const code = /HTTP\s*(\d{3})/.exec(account.status_reason || "")?.[1];
     return {
       key: "cooling",
-      label: "冷却中",
+      label: code ? `冷却（${code}）` : "冷却中",
       detail: account.status_reason || "风控/配额冷却",
       tone: "warning" as const,
     };
   }
-  if (
-    account.status === "relogin_required" ||
-    account.status === "invalid" ||
-    account.last_error
-  ) {
+  if (account.status === "relogin_required" || account.status === "invalid") {
     return {
       key: "error",
-      label: "异常",
-      detail: account.last_error || account.status_reason || "需要重新登录",
+      label: "需重登",
+      detail: account.status_reason || "需要重新登录",
       tone: "danger" as const,
     };
   }
-  return { key: "ok", label: "正常", detail: "可用", tone: "success" as const };
+  // 请求 / 上游 / 模型输出类失败不改账号状态：last_error 只作详情，
+  // 不把健康账号表面成「异常」。
+  return {
+    key: "ok",
+    label: "正常",
+    detail: account.last_error || "可用",
+    tone: "success" as const,
+  };
 }
 
 function AccountValidity({ account }: { account: Account }) {
@@ -193,6 +199,11 @@ function describeExpiry(expireAt: number): string {
   if (hours < 1) return "不到1小时";
   if (hours < 24) return `${hours}小时`;
   return `${Math.floor(hours / 24)}天`;
+}
+
+/** 模型名去掉通道前缀，账号列表只展示模型本身。 */
+function modelDisplayName(model: string): string {
+  return model.replace(/^(ide|solo|remote|work|design)[-:/]/i, "");
 }
 
 export function AccountsPage() {
@@ -779,27 +790,59 @@ export function AccountsPage() {
                       {account.user_id || account.id}
                     </TableCell>
                     <TableCell className="text-center">
-                      <Hint label={health.detail}>
-                        <span className="inline-flex items-center gap-1.5">
-                          <span
-                            className={cn(
-                              "h-1.5 w-1.5 rounded-full",
-                              health.tone === "success"
-                                ? "bg-success"
-                                : health.tone === "warning"
-                                  ? "bg-warning"
-                                  : health.tone === "danger"
-                                    ? "bg-danger"
-                                    : "bg-muted",
-                            )}
-                          />
-                          {health.label}
-                          {account.status !== "disabled" &&
-                          account.model_requests_enabled === false ? (
-                            <span className="text-muted">·仅签到</span>
-                          ) : null}
-                        </span>
-                      </Hint>
+                      <span className="inline-flex items-center justify-center gap-1.5">
+                        <Hint label={health.detail}>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "h-1.5 w-1.5 rounded-full",
+                                health.tone === "success"
+                                  ? "bg-success"
+                                  : health.tone === "warning"
+                                    ? "bg-warning"
+                                    : health.tone === "danger"
+                                      ? "bg-danger"
+                                      : "bg-muted",
+                              )}
+                            />
+                            {health.label}
+                            {account.status !== "disabled" &&
+                            account.model_requests_enabled === false ? (
+                              <span className="text-muted">·仅签到</span>
+                            ) : null}
+                          </span>
+                        </Hint>
+                        {account.detached_models?.length ? (
+                          <TooltipProvider delayDuration={100}>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  aria-label="模型受限"
+                                  className="text-warning transition-colors hover:text-danger"
+                                >
+                                  <CircleAlert className="h-3.5 w-3.5" />
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent
+                                side="left"
+                                className="rounded-card px-3.5 py-3"
+                              >
+                                <p className="text-xs font-medium text-ink">
+                                  模型受限
+                                </p>
+                                <ul className="mt-2 flex flex-col gap-1.5 text-xs text-muted">
+                                  {(account.detached_models ?? []).map((model) => (
+                                    <li key={model}>
+                                      {modelDisplayName(model)}·次日0点
+                                    </li>
+                                  ))}
+                                </ul>
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        ) : null}
+                      </span>
                     </TableCell>
                     <TableCell className="text-center tabular-nums">
                       {credits.has(account.id) ? (
@@ -1022,12 +1065,6 @@ export function AccountsPage() {
                         : "—",
                     ],
                     ["语言", deviceInfo.language || "—"],
-                    [
-                      "IDE 版本",
-                      deviceInfo.ide_version
-                        ? `${deviceInfo.ide_version} / ${deviceInfo.ide_version_code || "—"}`
-                        : "—",
-                    ],
                     ["应用版本", deviceInfo.app_version || "—"],
                     ["设备公钥", deviceInfo.public_key ? "已生成" : "缺失"],
                   ].map(([label, value]) => (
@@ -1189,7 +1226,6 @@ const LOG_EVENT_META: Record<string, { label: string; tone: LogTone }> = {
   status_active: { label: "恢复可用", tone: "success" },
   status_cooldown: { label: "进入冷却", tone: "warning" },
   status_relogin_required: { label: "需要重新登录", tone: "danger" },
-  status_invalid: { label: "已失效", tone: "danger" },
   status_disabled: { label: "已停用", tone: "pending" },
 };
 

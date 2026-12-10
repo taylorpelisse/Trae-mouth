@@ -141,8 +141,8 @@ def test_fetch_catalog_groups_and_capabilities(config) -> None:
         transport=httpx.MockTransport(handler),
     )
     groups = catalog["groups"]
-    assert set(groups) == {"ide", "solo", "remote", "work", "design"}
-    assert catalog["model_count"] == 5
+    assert set(groups) == {"ide", "solo", "remote", "work"}
+    assert catalog["model_count"] == 4
 
     ide = groups["ide"]["models"][0]
     assert ide["config_name"] == "glm-5.4"
@@ -242,10 +242,10 @@ def test_fetch_catalog_uses_one_batch_request_for_ide(config) -> None:
 
     # IDE 部分只发一个请求，结果与逐个功能查询完全相同
     assert seen.count(model_catalog.IDE_BATCH_PATH) == 1
-    assert len(seen) == 4  # 批量目录 1 个 + Web 目录 3 个
-    # 批量接口不可用时：3 个 Web + 1 次失败的批量 + 3 个逐个查询
-    assert len(single_seen) == 7
-    for group in ("ide", "solo", "remote", "work", "design"):
+    assert len(seen) == 3  # 批量目录 1 个 + Web 目录 2 个
+    # 批量接口不可用时：2 个 Web + 1 次失败的批量 + 3 个逐个查询
+    assert len(single_seen) == 6
+    for group in ("ide", "solo", "remote", "work"):
         assert catalog["groups"][group] == reference["groups"][group]
 
 

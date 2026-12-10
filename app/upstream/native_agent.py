@@ -23,7 +23,7 @@ from typing import Any, AsyncIterator, Iterable, Mapping, Optional
 import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .catalog import ide_headers
+from .catalog import channel_version_code, ide_headers
 from .ide_chat import (
     FILE_BLOCK_TYPES,
     VIDEO_BLOCK_TYPES,
@@ -713,11 +713,8 @@ def build_create_body(
     session_id: str = "",
     history_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    ide_version = (
-        getattr(device, "ide_version", "")
-        or getattr(config, "ide_version", "")
-        or "3.4.25"
-    )
+    # 与请求头一致：版本跟随全局设置，不读账号设备档案。
+    ide_version = getattr(config, "ide_version", "") or "3.4.30"
     # 官方客户端：conversation_id 整个会话不变，session_id 每个任务新建，
     # user_input.id 等于 session_id。不走服务端历史时两者沿用同一个值。
     session_id = session_id or conversation_id
@@ -899,19 +896,20 @@ def build_commit_body(
 # HTTP / SSE
 
 def _headers(config: Any, token: str, user_id: str, device: Any, pin: str, at: int) -> dict[str, str]:
-    headers = ide_headers(config, token, user_id, device, "chat_v3")
+    # 请求体走的是 solo_agent（function / agent_type 都是 solo_agent），
+    # 版本码必须按 solo 通道取；X-Ide-Function 仍保持 chat_v3（实测必需）。
+    headers = ide_headers(
+        config, token, user_id, device, "chat_v3", channel="solo_agent"
+    )
     # HTTP 头大小写不敏感，同一个 dict 里用不同大小写放同名头，httpx 会原样发成
     # 多条互相矛盾的重复头（版本头、User-Agent、Accept、Request-Id 都踩过）。
     # 统一压成小写键再覆盖，保证每种头只出现一次。
     merged: dict[str, str] = {key.lower(): value for key, value in headers.items()}
     merged.update({key.lower(): value for key, value in EXTRA_HEADERS.items()})
-    ide_version = getattr(device, "ide_version", "") or getattr(config, "ide_version", "")
-    merged["x-app-version"] = ide_version or "3.4.25"
-    merged["x-app-version-code"] = str(
-        getattr(device, "ide_version_code", "")
-        or getattr(config, "ide_version_code", "")
-        or "20261118"
-    )
+    merged["x-app-version"] = str(getattr(config, "ide_version", "") or "3.4.30")
+    version_code = channel_version_code(config, channel="solo_agent")
+    if version_code:
+        merged["x-app-version-code"] = version_code
     merged["user-agent"] = "TraeClient/TTNet"
     merged["accept"] = "text/event-stream"
     merged["connection"] = "keep-alive"
@@ -919,7 +917,6 @@ def _headers(config: Any, token: str, user_id: str, device: Any, pin: str, at: i
     merged["x-custom-trace-id"] = uuid.uuid4().hex
     merged["x-request-pin"] = pin
     merged["x-requested-at"] = str(at)
-    merged["x-uid"] = user_id
     return merged
 
 
@@ -1145,6 +1142,15 @@ async def stream_native(
                     )
                 if status == 400 or status in {404, 405, 410, 501}:
                     # 参数或路由不兼容：重试也是同样结果
+                    if status == 400:
+                        # 400 最常见的原因就是 masticate 主密钥被上游轮换或签名不匹配，
+                        # 单独打一条可检索的告警，免得只能靠人工翻日志。
+                        logger.warning(
+                            "native masticate suspect: path=%s status=%s detail=%s",
+                            path,
+                            status,
+                            detail[:200],
+                        )
                     raise NativeUnavailable(
                         f"native HTTP {status}: {detail}", deterministic=True
                     )
@@ -1255,6 +1261,12 @@ async def call_json(
             if index == 0 and response.status_code in {404, 405, 410, 501}:
                 continue
             logger.debug("native %s HTTP %s", path, response.status_code)
+            if response.status_code == 400:
+                logger.warning(
+                    "native masticate suspect: path=%s status=%s",
+                    path,
+                    response.status_code,
+                )
             return None
         return None
     finally:
@@ -1637,21 +1649,51 @@ async def adapt(
                 logger.info("native history compacted: %s", summary)
             else:
                 logger.debug("native history: %s", summary)
+        if name in {"request_wait_in_queue", "queue_continue"}:
+            # 排队通知透传给预检层：它决定是继续等还是按「上游繁忙」换号，
+            # 不能当未知事件丢掉，更不能因此把账号打进冷却。
+            yield event
+            continue
         if name == "error":
             code = str(data.get("code") or "")
             message = str(data.get("message") or data.get("error") or "").strip()
             if not message:
                 message = f"native error {code}".strip()
-            if code == "4001":
+            # 诊断：码和原文都要进日志，否则只剩一句「native error 4031」判不了因。
+            logger.warning(
+                "native upstream error: code=%s message=%s", code, message[:300]
+            )
+            lowered = message.lower()
+            request_side = code in {"400", "4001", "4023"} or any(
+                marker in lowered
+                for marker in (
+                    "param is invalid",
+                    "invalid parameter",
+                    "invalidparameter",
+                    "model is unknown",
+                    "config item is empty",
+                    "failed to select model",
+                    "model service is unavailable",
+                )
+            )
+            if request_side:
+                # 参数/模型配置问题：原生通道走不通，回退文本通道，
+                # 不换号、不冷却。
                 raise NativeUnavailable(
                     f"native request rejected: {message}", deterministic=True
                 )
-            # 1005 是模型/套餐不可用（extra 里带 plan），不是账号故障，
-            # 不能因此把账号打进冷却。
+            if code in {"9090", "991210"}:
+                # 上游繁忙/可重试：换号即可，账号本身没问题，不冷却。
+                raise UpstreamError(
+                    message, status_code=503, account_fault=False
+                )
+            # 非账号故障：模型服务(3003)、签名(9102)、自定义模型(400006-8)、
+            # 内部错误(995000)、模型/套餐不可用(1005)，以及不带 message 的 4031。
             raise UpstreamError(
                 message,
                 status_code=502,
-                account_fault=code not in {"1005"},
+                account_fault=error_is_account_fault(code, message),
+                code=code,
             )
         if name == "task_created":
             turn.task_id = str(data.get("task_id") or turn.task_id)
@@ -2259,6 +2301,7 @@ def plan_history_turn_multi(
     payload_chars: int = 0,
     allow_tool_tail: bool = True,
     ttl: int = 0,
+    allow_bridge: bool = True,
 ) -> tuple[HistoryPlan, Optional[NativeHistory]]:
     """在同一个 key 的多个上游会话里挑一条能续接的。
 
@@ -2267,6 +2310,9 @@ def plan_history_turn_multi(
     客户端换新任务时可能撞上同一个会话键，接上去会带着旧任务的上下文回答。
     history_id 超过上限的会话不再续接（上游会裁掉早期内容），让调用方新建
     一条重新起算。
+    ``allow_bridge`` 关掉时不做短片桥接：桥接只数命中条数、不校验内容，
+    同一个键下挤着好几条会话时会把新会话的短视图挂到旧历史上，由调用方
+    决定敢不敢桥接。
     """
 
     items = [message for message in messages if isinstance(message, Mapping)]
@@ -2330,7 +2376,7 @@ def plan_history_turn_multi(
     chars = int(payload_chars or 0)
     if chars <= 0 and len(items) <= 64:
         chars = sum(len(_text_of(message.get("content"))) + 24 for message in items)
-    if 0 < chars <= BRIDGE_MAX_CHARS:
+    if allow_bridge and 0 < chars <= BRIDGE_MAX_CHARS:
         for state in ordered:
             bridged = bridge_tail(state, items, chars)
             if bridged is not None:
@@ -2408,6 +2454,92 @@ def followup_tail(
     return items[first:]
 
 
+# 客户端压缩历史后，待回灌的工具结果可能整条被裁掉。commit 无从下手，整段
+# 重放又会丢掉任务状态（实测表现为模型写一段总结就收尾）。补一条结果说明再
+# 用服务端历史继续，比换一条新会话便宜，也不会让模型误以为任务已经结束。
+DROPPED_RESULT_NOTE = "（工具结果未回传：客户端压缩了历史，请基于已知信息继续。）"
+
+
+def dropped_pending_tail(
+    state: Optional[NativeHistory],
+    session: Optional[NativeSession],
+    messages: Iterable[Mapping[str, Any]],
+) -> Optional[list[Mapping[str, Any]]]:
+    """压缩视图把待回灌结果裁掉时，用来续接服务端历史的尾巴。
+
+    只在能确认是同一条对话时返回：根指纹对得上，且客户端视图不比服务端
+    历史长。补出来的结果按 pending 顺序排在前面，新增的用户输入接在最后。
+    """
+
+    if state is None or session is None or not session.pending:
+        return None
+    items = [message for message in messages if isinstance(message, Mapping)]
+    # 只有「客户端视图比服务端历史短」才是压缩；变长说明是正常追加，
+    # 待回灌结果缺失另有原因，交给原逻辑处理。
+    if not items or len(items) > len(state.covered):
+        return None
+    if not same_conversation_root(state.covered, items):
+        return None
+    pending_ids = [
+        str(item.get("id") or "")
+        for item in session.pending
+        if isinstance(item, Mapping) and str(item.get("id") or "")
+    ]
+    if not pending_ids:
+        return None
+    provided: dict[str, Any] = {}
+    for message in items:
+        if str(message.get("role") or "").lower() != "tool":
+            continue
+        call_id = str(message.get("tool_call_id") or "")
+        if call_id in pending_ids:
+            provided[call_id] = message.get("content")
+    tail: list[Mapping[str, Any]] = [
+        {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": provided.get(call_id) or DROPPED_RESULT_NOTE,
+        }
+        for call_id in pending_ids
+    ]
+    known = {_mark_of(item) for item in state.covered if isinstance(item, Mapping)}
+    fresh_user: Optional[Mapping[str, Any]] = None
+    for message in items:
+        if str(message.get("role") or "").lower() != "user":
+            continue
+        if _mark_of(message_fingerprint(message)) not in known:
+            fresh_user = message
+    if fresh_user is not None:
+        tail.append(fresh_user)
+    return tail
+
+
+def plan_dropped_pending_turn(
+    state: Optional[NativeHistory],
+    session: Optional[NativeSession],
+    tail: Optional[list[Mapping[str, Any]]],
+    account_id: str,
+    ttl: int = 0,
+) -> HistoryPlan:
+    """把补出来的工具结果接回同一条服务端历史；条件不够就返回重放。"""
+
+    if (
+        state is None
+        or session is None
+        or not state.history_ids
+        or not tail
+        or state.account_id != account_id
+        or session.account_id != account_id
+        or state.conversation_id != session.conversation_id
+        or len(state.history_ids) > HISTORY_ID_LIMIT
+        or not state_is_fresh(state, ttl)
+    ):
+        return HistoryPlan()
+    return HistoryPlan(
+        "followup", state.conversation_id, list(state.history_ids), tail
+    )
+
+
 def plan_followup_turn(
     state: Optional[NativeHistory],
     session: Optional[NativeSession],
@@ -2483,6 +2615,45 @@ def rebase_candidates(
             # 从没实测过 token（新建会话就返空）时保持旧行为，避免反复撞空轮
             stale.append(state.conversation_id)
     return stale
+
+
+# 上游 error 事件里与账号无关的码。算成账号故障会把健康账号打进冷却，
+# 并触发换号整段重放（实测 4031 一天冷却三个账号、5 秒内重放三次 50 万
+# 字符）。4031 不带 message，只能按码归类。
+NON_ACCOUNT_ERROR_CODES = frozenset(
+    {
+        "1005",
+        "3003",
+        "9102",
+        "400006",
+        "400007",
+        "400008",
+        "995000",
+        "4031",
+        "9090",
+        "991210",
+    }
+)
+# 上游把「工具调用写坏」也当错误返回：这是请求/模型侧问题，换号重放没用。
+NON_ACCOUNT_ERROR_MARKERS = (
+    "invalid tool call",
+    "param is invalid",
+    "invalid parameter",
+    "invalidparameter",
+    "model is unknown",
+    "config item is empty",
+    "failed to select model",
+    "model service is unavailable",
+)
+
+
+def error_is_account_fault(code: Any, message: Any) -> bool:
+    """上游 error 事件该不该算到账号头上；算才冷却、才换号重放。"""
+
+    if str(code or "") in NON_ACCOUNT_ERROR_CODES:
+        return False
+    lowered = str(message or "").lower()
+    return not any(marker in lowered for marker in NON_ACCOUNT_ERROR_MARKERS)
 
 
 # 带工具却只出思考（或干脆什么都没出）时，长上下文往往已经贴着上游压缩线；

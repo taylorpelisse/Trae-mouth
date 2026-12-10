@@ -105,6 +105,22 @@ def test_router_marks_failures_and_skips_cooldown(tmp_path) -> None:
     assert router.choose() is None
 
 
+def test_cooldown_reason_carries_status_code(tmp_path) -> None:
+    """冷却原因要带状态码：账号页靠它显示「冷却（429）」。"""
+
+    store, first, second = make_store(tmp_path)
+    router = AccountRouter(store, affinity_ttl=3600, cooldown=60)
+
+    router.mark_failure(store.get(first), 429, "rate limited")
+    assert store.get(first).status == STATUS_COOLDOWN
+    assert store.get(first).status_reason == "HTTP 429 rate limited"
+
+    # 上游文案里已经带了 HTTP 码，不再重复拼一个
+    router.mark_failure(store.get(second), 502, "native HTTP 502: boom")
+    assert store.get(second).status_reason == "native HTTP 502: boom"
+
+
+
 def test_router_recovers_expired_cooldown(tmp_path) -> None:
     store, first, _second = make_store(tmp_path)
     router = AccountRouter(store, affinity_ttl=3600, cooldown=60)

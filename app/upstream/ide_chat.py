@@ -722,13 +722,21 @@ def _extract_native_tool_calls(
 
 class UpstreamError(RuntimeError):
     def __init__(
-        self, message: str, status_code: int = 502, *, account_fault: bool = True
+        self,
+        message: str,
+        status_code: int = 502,
+        *,
+        account_fault: bool = True,
+        code: str = "",
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         # False when the model's own output is unusable: the account is fine
         # and must not be cooled down for it.
         self.account_fault = account_fault
+        # 上游业务码。文本通道在首字预检阶段只有兜底文案，调用方靠它区分
+        # 「账号已失去这个模型」(4031) 和普通 5xx。
+        self.code = str(code or "")
 
 
 def _content_text(content: Any) -> str:
@@ -2534,9 +2542,8 @@ def _attach_tail_note(
 WEB_AGENT_TYPES = {
     "remote": "solo_agent_remote",
     "work": "solo_work_remote",
-    "design": "solo_design_remote",
 }
-MODEL_CHANNELS = ("ide", "solo", "work", "remote", "design")
+MODEL_CHANNELS = ("ide", "solo", "work", "remote")
 
 
 def split_model_prefix(model: str) -> tuple[str, str]:

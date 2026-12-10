@@ -150,6 +150,9 @@ def create_admin_console_router(
             "upstream_connect_timeout": 30,
             "ide_version": config.ide_version,
             "ide_version_code": config.ide_version_code,
+            "solo_version_code": config.solo_version_code,
+            "remote_version_code": config.remote_version_code,
+            "work_version_code": config.work_version_code,
             "catalog_function": "chat_v3",
             "allow_unknown_models": False,
             "native_tools": config.native_tools,
@@ -185,6 +188,8 @@ def create_admin_console_router(
             "global_ide": config.global_ide,
             "models_list_ide": config.models_list_ide,
             "models_list_solo": config.models_list_solo,
+            "models_list_remote": config.models_list_remote,
+            "models_list_work": config.models_list_work,
             "prewarm_catalogs": config.prewarm_catalogs,
             "max_request_bytes": config.max_request_bytes,
             "tool_result_max_chars": config.tool_result_max_chars,
@@ -501,7 +506,7 @@ def create_admin_console_router(
                 if config.global_ide:
                     if channel not in {"ide", "solo"}:
                         continue
-                elif channel not in {"remote", "work", "design", "ide", "solo"}:
+                elif channel not in {"remote", "work", "ide", "solo"}:
                     continue
                 for entry in group.get("models") or []:
                     if not isinstance(entry, dict):
@@ -1014,6 +1019,8 @@ def create_admin_console_router(
             "global_ide",
             "models_list_ide",
             "models_list_solo",
+            "models_list_remote",
+            "models_list_work",
             "native_tools",
             "prewarm_catalogs",
             "max_request_bytes",
@@ -1034,6 +1041,13 @@ def create_admin_console_router(
             "keepalive_time",
             "credit_refresh_times",
             "catalog_refresh_time",
+            # 版本号与各通道版本码：上游把 VersionCode 当模型配置分区键，
+            # 所以按通道分开配置，0 或留空表示该通道不发版本码头。
+            "ide_version",
+            "ide_version_code",
+            "solo_version_code",
+            "remote_version_code",
+            "work_version_code",
         }
         unknown = [key for key in values if key not in allowed]
         if unknown:
@@ -1201,6 +1215,8 @@ def create_admin_console_router(
                 "native_early_tool_header",
                 "models_list_ide",
                 "models_list_solo",
+                "models_list_remote",
+                "models_list_work",
                 "prewarm_catalogs",
                 "native_compact_summary",
                 "native_compact_notice",
@@ -1261,6 +1277,34 @@ def create_admin_console_router(
                     )
                 config.catalog_refresh_time = text
                 values[key] = text
+            elif key in {
+                "ide_version",
+                "ide_version_code",
+                "solo_version_code",
+                "remote_version_code",
+                "work_version_code",
+            }:
+                text = str(value or "").strip()
+                if key == "ide_version":
+                    if text and not (text.replace(".", "").isdigit() and "." in text):
+                        raise HTTPException(
+                            status_code=400, detail="版本号需写成 3.4.30 这种格式"
+                        )
+                elif text and not text.isdigit():
+                    raise HTTPException(
+                        status_code=400,
+                        detail="版本码只能填数字；0 或留空表示该通道不发版本码头",
+                    )
+                setattr(config, key, text)
+                values[key] = text
+                if key.endswith("version_code"):
+                    # 目录快照是按版本码分区抓的，换了版本码必须作废重抓，
+                    # 否则旧快照里的 __max 变体在新分区不存在，会一律 model unknown。
+                    catalog_cache.invalidate()
+                    try:
+                        maintenance.start_manual("catalogs")
+                    except Exception:
+                        pass
             changed.append(key)
         persist_map = {
             "account_max_concurrency": "default_concurrency",
@@ -1272,6 +1316,13 @@ def create_admin_console_router(
             "global_ide",
             "models_list_ide",
             "models_list_solo",
+            "models_list_remote",
+            "models_list_work",
+            "ide_version",
+            "ide_version_code",
+            "solo_version_code",
+            "remote_version_code",
+            "work_version_code",
             "native_tools",
             "default_concurrency",
             "account_cooldown",

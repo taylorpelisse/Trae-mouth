@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import zipfile
 
 import httpx
@@ -26,6 +27,40 @@ def setup_admin(client: TestClient) -> dict[str, str]:
     )
     assert response.status_code == 200, response.text
     return {"X-CSRF-Token": response.cookies.get("tm_csrf", "")}
+
+
+def test_account_list_reports_detached_models(config) -> None:
+    """被上游摘除的模型要在账号列表里标出来，账号本身仍是正常状态。"""
+
+    from app.api import openai_routes
+
+    openai_routes.MODEL_DETACHED.clear()
+    client = make_client(config)
+    try:
+        with client:
+            headers = setup_admin(client)
+            token = make_jwt({"data": {"id": "detached-1"}, "exp": 4102444800})
+            account = client.post(
+                "/admin/api/accounts/import/manual",
+                json={"token": token},
+                headers=headers,
+            ).json()["account"]
+            openai_routes.note_model_detached(account["id"], "ide-minimax-m4")
+
+            rows = client.get("/admin/api/accounts", headers=headers).json()["accounts"]
+            row = next(item for item in rows if item["id"] == account["id"])
+            assert row["status"] == "active"
+            assert row["detached_models"] == ["ide-minimax-m4"]
+
+            # 到期后不再展示，也不再影响选号
+            openai_routes.MODEL_DETACHED[(account["id"], "ide-minimax-m4")] = (
+                time.time() - 1
+            )
+            rows = client.get("/admin/api/accounts", headers=headers).json()["accounts"]
+            row = next(item for item in rows if item["id"] == account["id"])
+            assert row["detached_models"] == []
+    finally:
+        openai_routes.MODEL_DETACHED.clear()
 
 
 def test_setup_login_csrf(config) -> None:

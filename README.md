@@ -134,13 +134,12 @@ location / {
 
 ### 能力总览
 
-| 通道 | 前缀 | 工具调用 | 1M 上下文 |
-| --- | --- | --- | --- |
-| **IDE** | 默认 | 支持 | 支持 |
-| Solo | `solo/` | — | — |
-| Remote | `remote/` | — | — |
-| Work | `work/` | — | — |
-| Design | `design/` | — | — |
+| 通道 | 前缀 | 工具调用 | 多模态 | 1M 上下文 |
+| --- | --- | --- | --- | --- |
+| **IDE** | 默认 | 支持（原生优先，失败退文本桥） | 支持 | 支持 |
+| Solo | `solo-` | 支持（原生优先，失败退文本桥） | 支持 | — |
+| Remote | `remote-` | 不支持（带 `tools` 直接 400） | 不支持（纯文本） | — |
+| Work | `work-` | 不支持（带 `tools` 直接 400） | 不支持（纯文本） | — |
 
 下游协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages，均支持流式与工具调用，思考内容放在 `reasoning_content`。
 
@@ -148,9 +147,9 @@ location / {
 <summary><strong>切换通道</strong></summary>
 
 ```dotenv
-# 全局 IDE（默认开启）：模型 ID 直接写，所有请求走 IDE 通道
+# 关闭 web 通道（默认开启）：模型 ID 直接写，所有请求走 IDE / SOLO
 TRAE_MOUTH_GLOBAL_IDE=1
-# 关闭后用前缀选通道：remote/<模型 ID>、work/<模型 ID> …
+# 关闭后用前缀选通道：remote-<模型 ID>、work-<模型 ID>
 # 也可以用请求头 X-Trae-Channel
 ```
 
@@ -208,6 +207,7 @@ TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY=1 # 工具结果后夹带用户输入时引�
 - **图片** — 按官方流程上传换取引用，只上传最后一条用户消息里的图片
 - **附件** — PDF、docx / xlsx / pptx、文本在网关侧解析为文本随消息提交
 - **不支持** — 扫描版 PDF、旧版 `.doc` / `.xls` / `.ppt`、音视频
+- **Web 通道（Remote / Work）仅纯文本** — 图片、附件、音视频块会被直接丢弃（不报错、不上传）；需要多模态请用 `ide-` / `solo-` 模型。上游协议本身支持 `type:"image", data:{image_id}` 与 `type:"attachment"`，网关尚未实现，留待后续接入
 
 ### 账号池
 
@@ -318,7 +318,7 @@ curl http://127.0.0.1:18792/v1/videos/generations \
 | `TRAE_MOUTH_ADMIN_PASSWORD` | — | 管理员初始密码，留空则首次访问时创建 |
 | `TRAE_MOUTH_ALLOW_LOCAL_IMPORT` | `1` | 允许读本机 Trae `storage.json`，公网置 0 |
 | `TRAE_MOUTH_NATIVE_TOOLS` | `1` | 原生工具通道 |
-| `TRAE_MOUTH_GLOBAL_IDE` | `1` | 全局 IDE |
+| `TRAE_MOUTH_GLOBAL_IDE` | `1` | 关闭 web 通道；开启后只走 IDE / SOLO，Remote / Work 不可用 |
 | `TRAE_MOUTH_FIRST_TOKEN_TIMEOUT` | `60` | 等待上游首字超时（秒） |
 | `TRAE_MOUTH_MIN_ACCOUNT_CREDITS` | `100` | 最低积分闸值，0 不限制 |
 | `TRAE_MOUTH_UPDATE_REPO` | `taylorpelisse/Trae-mouth` | 在线更新源，显式留空则不联网 |
@@ -377,7 +377,8 @@ curl http://127.0.0.1:18792/metrics     # Prometheus 文本格式
 
 - 单实例运行：同一 `data/` 目录有文件锁，不支持多 worker 或多机共享
 - 账号令牌 AES-256-GCM 加密存储；管理端 HttpOnly Cookie + CSRF，写操作校验；登录按用户名 + IP 限流
-- Web 通道（Solo / Remote / Work / Design）不支持下游工具
+- Web 通道（Remote / Work）不支持下游工具：带 `tools` 且 `tool_choice` 不为 `none` 时直接返回 400，不会退文本桥
+- Web 通道（Remote / Work）目前只支持纯文本：图片、附件、音视频块被静默丢弃；需要多模态请用 `ide-` / `solo-` 模型
 - 历史图片不重复上传，正文保留引用；模型需要查看旧图时通过 view_image 回灌图片内容
 - 带 `tools` 但模型只产出思考时，网关返回错误（`model returned reasoning but no tool call`），由客户端重试或换号；不再把思考镜像成正文
 - 多账号模型信息是合并视图：上下文取最大值，推理能力取并集

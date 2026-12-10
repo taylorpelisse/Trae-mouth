@@ -296,3 +296,34 @@ def test_sessions_coexist_and_are_picked_by_pending(config) -> None:
         )[0]
     ]
     assert [item.conversation_id for item in mine] == ["c1"]
+
+
+def test_bridge_disabled_for_implicit_conversation_key() -> None:
+    """客户端没给会话 id 时不做桥接：同一个键下可能挤着好几条会话。"""
+
+    base = [{"role": "user", "content": "把模拟数据写进本地实例"}] + [
+        {"role": "tool", "tool_call_id": f"t{index}", "content": f"结果 {index}"}
+        for index in range(19)
+    ]
+    state = history("c-long", fingerprint(base), ["h1", "h2", "h3", "h4"])
+    call = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": f"n{index}",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }
+            for index in range(4)
+        ],
+    }
+    view = [base[0], call] + [
+        {"role": "tool", "tool_call_id": f"n{index}", "content": "新结果"}
+        for index in range(3)
+    ]
+    plan, picked = native_agent.plan_history_turn_multi(
+        [state], view, "acc", allow_bridge=False
+    )
+    assert plan.mode == "replay"
+    assert picked is None

@@ -18,7 +18,6 @@ logger = logging.getLogger(__name__)
 WEB_GROUPS = {
     "solo_agent_remote": ("remote", "Remote"),
     "solo_work_remote": ("work", "Work"),
-    "solo_design_remote": ("design", "Solo Web"),
 }
 IDE_GROUPS = {
     "chat_v3": ("ide", "IDE Agent"),
@@ -129,7 +128,7 @@ def to_openai_model(
             "default_effort": openai_effort(reasoning.get("default"), ranks) or None,
         }
     if endpoints:
-        # 该模型可由哪些通道承接（ide / solo / remote / work / design）
+        # 该模型可由哪些通道承接（ide / solo / remote / work）
         entry["endpoints"] = [str(item) for item in endpoints]
     return entry
 
@@ -589,7 +588,7 @@ def fetch_catalog(
     }
 
 
-# 目录快照分两部分：IDE（ide/solo 分组，每天刷一次）与 Web（remote/work/design
+# 目录快照分两部分：IDE（ide/solo 分组，每天刷一次）与 Web（remote/work
 # 分组 + 推理档位提示，一周刷一次）。全局只保留一份，不再按账号各存一份：
 # 模型目录本身与账号无关，只有套餐会限制可见范围，目前所有账号都是 Free。
 IDE_SCOPE = "ide"

@@ -9,7 +9,7 @@ from ..config import Config
 from .catalog import web_headers
 from .ide_chat import TextAccumulator, UpstreamError
 
-WEB_CHANNELS = {"remote", "work", "design"}
+WEB_CHANNELS = {"remote", "work"}
 
 
 def _text(value: Any) -> str:
@@ -204,7 +204,12 @@ async def stream_chat(
     *,
     transport: Optional[httpx.AsyncBaseTransport] = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    headers = web_headers(config, token, user_id)
+    headers = web_headers(
+        config,
+        token,
+        user_id,
+        channel=str(resolved.get("agent_type") or resolved.get("channel") or ""),
+    )
     timeout = httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=30.0)
     client = httpx.AsyncClient(timeout=timeout, transport=transport)
     try:

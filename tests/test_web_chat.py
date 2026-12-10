@@ -32,17 +32,6 @@ def web_catalog() -> dict:
                     }
                 ]
             },
-            "design": {
-                "models": [
-                    {
-                        "config_name": "Design Model",
-                        "display_name": "Design Model",
-                        "functions": ["solo_design_remote"],
-                        "provider_models": [],
-                        "raw": {"name": "Design Model"},
-                    }
-                ]
-            },
         }
     }
 
@@ -64,8 +53,11 @@ def test_resolve_web_channels() -> None:
     assert work["agent_type"] == "solo_work_remote"
     assert work["raw_chat_function"] == "solo_work_remote"
 
-    design = ide_chat.resolve_model(catalog, "design-Design Model")
-    assert design and design["channel"] == "design"
+    # design 通道已下线：前缀不再被识别，按“模型不存在”处理
+    assert ide_chat.split_model_prefix("design-Design Model") == (
+        "",
+        "design-Design Model",
+    )
 
     # 裸模型名不再接受
     assert ide_chat.resolve_model(catalog, "Work Model") is None
