@@ -54,8 +54,14 @@ jobs:
             -x ".git/*" \
                ".github/*" \
                ".env" \
+               ".env.*" \
+               "master.key" \
+               "admin-password.txt" \
+               "*.pem" \
                "assets/*" \
                "data/*" \
+               "backups/*" \
+               "cache/*" \
                "admin-web/node_modules/*" \
                "__pycache__/*" \
                "*/__pycache__/*" \
@@ -64,7 +70,14 @@ jobs:
                "*.db" \
                "*.db-wal" \
                "*.db-shm" \
-               "*.log"
+               "*.db-journal" \
+               "*.log" \
+               "*.zip" \
+               "*.sha256" \
+               ".venv/*" \
+               "venv/*" \
+               "tools/workspace/*" \
+               "trae_mouth.lock"
           cp "$OUT" "${NAME}.zip"
           sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
           echo "ASSET=${NAME}.zip" >> "$GITHUB_ENV"

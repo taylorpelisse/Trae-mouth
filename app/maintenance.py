@@ -21,7 +21,6 @@ import httpx
 from .accounts.store import STATUS_ACTIVE
 from .checkin import normalize_time
 from .upstream import activity
-from .upstream.model_catalog import IDE_SCOPE, WEB_SCOPE
 
 logger = logging.getLogger(__name__)
 
@@ -579,21 +578,29 @@ class AccountMaintenance:
 
     # -- scheduling -------------------------------------------------------
 
+    async def poll_billing(self, now: Optional[dt.datetime] = None) -> int:
+        """检查超过结算窗口仍未到账的成功请求，按模型倍率估算落账。"""
+        now = now or dt.datetime.now()
+        self._last_billing_scan = now.timestamp()
+        window_seconds = max(1, int(getattr(self.config, "billing_window_seconds", 60) or 60))
+        from .api_keys import estimate_stale_credits
+
+        count = estimate_stale_credits(self.db, older_than=window_seconds)
+        if count:
+            logger.info("estimated credits for %s stale request(s)", count)
+        return count
+
     async def tick(self, now: Optional[dt.datetime] = None) -> list[str]:
         """定时调用：到点的任务跑一轮。返回这次启动了哪些任务。"""
         now = now or dt.datetime.now()
         self.refresher.clear_expired_cooldowns()
-        # 按设置扫描长期未结算的成功请求：默认每 60 秒一次，超过结算窗口就估算
+        # 兜底扫描长期未结算的成功请求：默认每 5 秒检查一次，超过结算窗口就估算
         try:
-            scan_seconds = int(getattr(self.config, "billing_scan_seconds", 60) or 60)
-            window_seconds = int(getattr(self.config, "billing_window_seconds", 90) or 90)
+            scan_seconds = max(
+                1, int(getattr(self.config, "billing_scan_seconds", 5) or 5)
+            )
             if now.timestamp() - float(getattr(self, "_last_billing_scan", 0.0)) >= scan_seconds:
-                self._last_billing_scan = now.timestamp()
-                from .api_keys import estimate_stale_credits
-
-                count = estimate_stale_credits(self.db, older_than=window_seconds)
-                if count:
-                    logger.info("estimated credits for %s stale request(s)", count)
+                await self.poll_billing(now)
         except Exception:
             logger.debug("estimate stale credits failed", exc_info=True)
         # 每小时用真实账单校准一次估算系数（样本不足时自动跳过）

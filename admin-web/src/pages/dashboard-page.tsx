@@ -324,13 +324,12 @@ export function DashboardPage() {
   });
 
   const rows = accounts.data?.accounts ?? [];
-  const enabled = rows.filter((row) => row.status !== "disabled").length;
-  const cooling = rows.filter((row) => row.status === "cooldown").length;
-  const abnormal = rows.filter(
-    (row) =>
-      row.status === "relogin_required" ||
-      row.status === "invalid" ||
-      Boolean(row.last_error),
+  const normal = rows.filter(
+    (row) => row.status === "active" && row.model_requests_enabled !== false,
+  ).length;
+  const abnormal = rows.filter((row) => row.status === "cooldown").length;
+  const invalid = rows.filter(
+    (row) => row.status === "relogin_required" || row.status === "invalid",
   ).length;
   const today = metrics.data?.today;
   const trend = metrics.data?.trend ?? [];
@@ -351,14 +350,14 @@ export function DashboardPage() {
     () => [
       ["运行模式", health.data?.mode || "IDE / SOLO"],
       ["账号总数", String(rows.length)],
-      ["启用账号", String(enabled)],
+      ["正常账号", String(normal)],
       ["粘性会话", String(metrics.data?.upstream?.sticky_sessions ?? 0)],
       ["服务版本", health.data?.version || metrics.data?.version || "—"],
     ],
     [
       health.data,
       rows.length,
-      enabled,
+      normal,
       metrics.data?.version,
       metrics.data?.upstream?.sticky_sessions,
     ],
@@ -407,26 +406,26 @@ export function DashboardPage() {
           icon={<Cpu className="h-4 w-4" />}
         />
         <StatCard
-          label="启用账号"
+          label="正常账号"
           loading={accounts.isLoading}
-          value={formatNumber(enabled)}
-          hint="未停用"
+          value={formatNumber(normal)}
+          hint="状态正常"
           tone="success"
           icon={<Users className="h-4 w-4" />}
-        />
-        <StatCard
-          label="冷却账号"
-          loading={accounts.isLoading}
-          value={formatNumber(cooling)}
-          hint="风控/配额冷却中"
-          tone="info"
-          icon={<Clock3 className="h-4 w-4" />}
         />
         <StatCard
           label="异常账号"
           loading={accounts.isLoading}
           value={formatNumber(abnormal)}
-          hint="需重登或最近报错"
+          hint="上游错误 / 风控冷却中"
+          tone="warning"
+          icon={<Clock3 className="h-4 w-4" />}
+        />
+        <StatCard
+          label="失效账号"
+          loading={accounts.isLoading}
+          value={formatNumber(invalid)}
+          hint="需要重新登录"
           tone="danger"
           icon={<TriangleAlert className="h-4 w-4" />}
         />

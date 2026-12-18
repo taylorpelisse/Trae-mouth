@@ -43,7 +43,6 @@ import { Hint } from "../components/ui/hint";
 import { IconAction } from "../components/ui/icon-action";
 import { SegmentedControl } from "../components/ui/segmented";
 import { Input, Textarea } from "../components/ui/input";
-import { Label } from "../components/ui/label";
 import {
   Select,
   SelectContent,
@@ -668,7 +667,7 @@ function ImageGenerationPanel() {
         />
         <div className="flex flex-wrap items-center gap-2">
           <Select value={size} onValueChange={setSize}>
-            <SelectTrigger className="w-64" aria-label="图片尺寸">
+            <SelectTrigger className="w-96 shrink-0" aria-label="图片尺寸">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -1016,7 +1015,7 @@ function VideoGenerationPanel() {
             </SelectContent>
           </Select>
           <Select value={duration} onValueChange={setDuration}>
-            <SelectTrigger className="w-36" aria-label="视频时长">
+            <SelectTrigger className="w-48 shrink-0" aria-label="视频时长">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

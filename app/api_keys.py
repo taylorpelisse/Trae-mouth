@@ -3,7 +3,6 @@ from __future__ import annotations
 import datetime as dt
 import ipaddress
 import json
-import math
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -100,7 +99,14 @@ def _record_from_row(row: Any) -> ApiKeyRecord:
 
 
 def _ip_allowed(allowed_ips: str, client_ip: str) -> bool:
-    rules = [item.strip() for item in str(allowed_ips or "").split(",") if item.strip()]
+    rules = [
+        item.strip()
+        for item in str(allowed_ips or "")
+        .replace("\r", ",")
+        .replace("\n", ",")
+        .split(",")
+        if item.strip()
+    ]
     if not rules:
         return True
     try:
@@ -352,7 +358,7 @@ def calibrate_estimate_coefficients(
     }
 
 
-def estimate_stale_credits(db: Any, *, older_than: int = 90, limit: int = 500) -> int:
+def estimate_stale_credits(db: Any, *, older_than: int = 60, limit: int = 500) -> int:
     """兜底：把超过 ``older_than`` 秒仍未结算的成功请求按估算补上。"""
 
     cutoff = now_ts() - max(0, int(older_than))
@@ -637,7 +643,7 @@ class ApiKeyStore:
                     now,
                 ),
             )
-            # 每日汇总单独累加：调用日志会被裁到 2000 条，趋势和收支不能
+            # 每日汇总单独累加：调用日志会被裁到 10000 条，趋势和收支不能
             # 读日志表，否则数据会随着裁剪凭空变少
             day = dt.date.fromtimestamp(now).isoformat()
             conn.execute(

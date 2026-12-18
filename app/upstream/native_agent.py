@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
 import logging
 import os
@@ -42,10 +41,6 @@ DEFAULT_MASTER_KEY_HEX = (
 
 CREATE_PATH = "/api/agent/v3/create_agent_task"
 COMMIT_PATH = "/api/agent/v3/commit_toolcall_result"
-# 官方客户端在已有会话里发新消息前后的两步：先问服务端缺哪些历史，
-# 轮次结束后告知哪些 history_id 已收到。
-QUERY_HISTORY_PATH = "/api/agent/v3/query_history_state"
-SYNC_HISTORY_PATH = "/api/agent/v3/sync_history_state"
 
 # 模型调了客户端没有声明的上游内置工具时，网关替客户端回灌这条结果，让
 # 模型改走客户端提供的工具或直接回答。不加提示词，只在工具结果里说明。
@@ -58,6 +53,7 @@ UNSUPPORTED_TOOL_RESULT = (
 MAX_AUTO_ROUNDS = 2
 MCP_SERVER = "local"
 VIEW_IMAGE_NAME = "view_image"
+READ_TOOL_RESULT_NAME = "read_tool_result"
 MCP_TOOL_PREFIX = "mcp_local_"
 
 EXTRA_HEADERS = {
@@ -78,7 +74,10 @@ EXTRA_CONFIG = {
     "enable_todo_list": True,
     "enable_core_memory": False,
     "enable_init_command_user_config": False,
-    "enable_chat_memory_user_config": True,
+    # chat_memory 配置在上下文超过约 50 万 token 时会让上游先下发
+    # obtain_context {"contexts":["chat_memory"]} 然后空轮收尾；关掉后
+    # 900k token 的原生请求可正常返回工具调用（实测 prompt_tokens ~898k）。
+    "enable_chat_memory_user_config": False,
     "enable_cloud_memory_client_config": False,
     "disable_exit_plan_mode_tool": True,
     "hooks_configured": False,
@@ -109,10 +108,18 @@ class NativeTurn:
     agent_run_id: str = ""
     request_seq: int = 1
     pending: list[dict[str, Any]] = field(default_factory=list)
-    # 服务端历史：本轮 SSE 里 history 事件给出的 history_id，按出现顺序
-    history_ids: list[str] = field(default_factory=list)
-    missing_history: bool = False
     completed: bool = False
+    # V5 原生协议状态；V3 会话保持空值即可。
+    protocol: str = "v3"
+    context_id: str = ""
+    user_message_id: str = ""
+    history_ids: list[str] = field(default_factory=list)
+    histories: list[dict[str, Any]] = field(default_factory=list)
+    # V5 同一轮里网关已代答/执行的工具结果，需和客户端结果一起回灌。
+    auto_results: list[dict[str, Any]] = field(default_factory=list)
+    # V5 高上下文/已压缩后的请求需要持续带 after_compaction=true，
+    # 否则工具续接时服务端会再次要求压缩并报 5100012。
+    after_compaction: bool = False
 
     @property
     def usage_id(self) -> str:
@@ -711,18 +718,25 @@ def build_create_body(
     effort: str = "",
     image_ids: Optional[list[str]] = None,
     session_id: str = "",
-    history_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     # 与请求头一致：版本跟随全局设置，不读账号设备档案。
     ide_version = getattr(config, "ide_version", "") or "3.4.30"
     # 官方客户端：conversation_id 整个会话不变，session_id 每个任务新建，
-    # user_input.id 等于 session_id。不走服务端历史时两者沿用同一个值。
+    # user_input.id 等于 session_id。
     session_id = session_id or conversation_id
     # 官方客户端的图片写法是先上传拿编号，消息里只留 image_id
     messages: list[dict[str, Any]] = [{"type": "text", "text_content": prompt}]
     for image_id in image_ids or []:
         if image_id:
             messages.append({"type": "image", "image_id": image_id})
+    # query 和 render_context.variables.input 都带 user 输入；大上下文时把
+    # query 截成短预览，避免同一段长文本在请求体里重复三份（模型实际读取
+    # variables.input，实测截短 query 不影响提示词和工具调用）。
+    query_text = (
+        prompt[:200]
+        if len(prompt) > 16000
+        else prompt
+    )
     body: dict[str, Any] = {
         "conversation_id": conversation_id,
         "session_id": session_id,
@@ -734,7 +748,7 @@ def build_create_body(
             "id": session_id,
             "messages": messages,
             "query": json.dumps(
-                [{"type": "text", "data": {"content": prompt}}], ensure_ascii=False
+                [{"type": "text", "data": {"content": query_text}}], ensure_ascii=False
             ),
         },
         "available_tool_list": [],
@@ -747,7 +761,7 @@ def build_create_body(
         "ide_version": ide_version,
         "config_source": int(resolved.get("config_source") or 1),
         "agent_version": "v3",
-        "history_id_list": list(history_ids or []),
+        "history_id_list": [],
         "render_context": {
             "variables": json.dumps({"input": prompt}, ensure_ascii=False),
             "references": {},
@@ -802,6 +816,31 @@ def tool_result_payload(content: Any, is_error: bool = False) -> str:
     )
 
 
+def read_tool_result_entry() -> dict[str, Any]:
+    """读取被回灌上限截断的 V3 工具结果全文分段。"""
+
+    return {
+        "name": READ_TOOL_RESULT_NAME,
+        "description": (
+            "当某条工具结果因过长被截断（正文里有省略提示）时，按 offset/limit "
+            "分段读取该工具调用保存的完整结果。tool_call_id 取省略提示中的调用 id，"
+            "offset 为字符偏移，limit 为本次最多返回的字符数（默认 4000）。"
+        ),
+        "input_schema": json.dumps(
+            {
+                "type": "object",
+                "properties": {
+                    "tool_call_id": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["tool_call_id"],
+            },
+            ensure_ascii=False,
+        ),
+    }
+
+
 def view_image_entry() -> dict[str, Any]:
     """网关自己处理的历史图片查看工具。"""
 
@@ -822,30 +861,49 @@ def view_image_entry() -> dict[str, Any]:
     }
 
 
-# 回灌通道（commit_toolcall_result）里，上游只保留单条工具结果的前约 2 万字符，
-# 超出的部分静默丢弃、没有任何标记。实测 20,000 字符能看到末尾，20,800 起看不到，
-# 计费也封顶在约 1.3 万 token。与其让上游在任意位置硬切，不如网关先按「头 + 尾 +
-# 明确标记」截断：模型知道内容不全，可以用更小的范围分段重读。总量留出余量，
-# 保证标记本身不会被上游二次切掉。
-TOOL_RESULT_LIMIT = 19000
-TOOL_RESULT_HEAD = 13500
-TOOL_RESULT_TAIL = 5000
+# 回灌通道（commit_toolcall_result）里，上游只保留单条工具结果的前约 1.7 万
+# 【字节】，超出的部分静默丢弃、没有任何标记。截断按字节算：实测 ASCII
+# 1.65 万字符可见、1.8 万起看不到；纯中文 1.65 万字符（约 4.9 万字节）看不到，
+# 5500 字（约 1.6 万字节）能看到。旧上限按字符记成 1.9 万，中文结果只能留下
+# 前一半，后半段连「被截断」的提示都到不了模型手里。
+# 与其让上游在任意位置硬切，不如网关先按「头 + 尾 + 明确标记」截断：模型知道
+# 内容不全，可以用更小的范围分段重读。总量留出余量，保证标记本身不会被上游
+# 二次切掉。
+TOOL_RESULT_LIMIT_BYTES = 15000
+TOOL_RESULT_HEAD_BYTES = 10000
+TOOL_RESULT_TAIL_BYTES = 4000
 
 
-def clip_tool_result(text: str) -> str:
-    """单条工具结果超过回灌通道上限时的截断，保留头尾并说明省略了多少。"""
+def clip_tool_result(text: str, *, call_id: str = "") -> str:
+    """单条工具结果超过回灌通道上限时的截断，保留头尾并说明省略了多少。
 
-    if len(text) <= TOOL_RESULT_LIMIT:
+    按字节计量（上游按字节截），但始终切在字符边界上，不会留下半个字。
+    """
+
+    if len(text.encode("utf-8")) <= TOOL_RESULT_LIMIT_BYTES:
         return text
-    head = text[:TOOL_RESULT_HEAD]
-    tail = text[-TOOL_RESULT_TAIL:]
+    head = _cut_bytes(text, TOOL_RESULT_HEAD_BYTES)
+    tail = _cut_bytes(text[::-1], TOOL_RESULT_TAIL_BYTES)[::-1]
     omitted = len(text) - len(head) - len(tail)
+    target = (
+        f"（tool_call_id={call_id}）" if call_id else "（tool_call_id 用当前工具调用 id）"
+    )
     marker = (
         f"\n\n...[工具结果过长，中间已省略 {omitted} 字符（原文共 {len(text)} 字符）。"
-        f"上面是开头，下面是结尾；需要中间内容时请用更小的范围（如偏移、行号、"
-        f"更精确的过滤条件）分段重新获取，不要假设上面就是全部]...\n\n"
+        f"上面是开头，下面是结尾；需要中间内容时请调用 {READ_TOOL_RESULT_NAME} 工具"
+        f"{target}，配合 offset/limit 分段读取，不要假设上面就是全部]...\n\n"
     )
     return head + marker + tail
+
+
+def _cut_bytes(text: str, limit: int) -> str:
+    """取字符串的前 limit 字节，且不切在某个字符的中间。"""
+
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    raw = text.encode("utf-8")[:limit]
+    # 丢掉末尾不完整的多字节序列：decode(errors="ignore") 只会去掉残缺部分
+    return raw.decode("utf-8", errors="ignore")
 
 
 def build_commit_body(
@@ -866,13 +924,14 @@ def build_commit_body(
         call_id = str(item.get("id") or "")
         is_error = call_id in failed_ids
         # 超过上游保留上限时自己先截断，别让上游静默切掉后半段
-        text = clip_tool_result(_text_of(contents.get(call_id, "")))
+        raw_text = _text_of(contents.get(call_id, ""))
+        text = clip_tool_result(raw_text, call_id=call_id)
         result = {
             "toolcall_id": call_id,
             "toolcall_name": str(item.get("name") or ""),
             "toolcall_resp": tool_result_payload(text, is_error=is_error),
             "toolcall_status": "failed" if is_error else "success",
-            "is_truncated": False,
+            "is_truncated": text != raw_text,
             "agent_run_id": str(item.get("agent_run_id") or ""),
         }
         attached = (images or {}).get(call_id)
@@ -895,7 +954,23 @@ def build_commit_body(
 # ---------------------------------------------------------------------------
 # HTTP / SSE
 
-def _headers(config: Any, token: str, user_id: str, device: Any, pin: str, at: int) -> dict[str, str]:
+def _request_clock() -> tuple[int, int]:
+    """同一次取时得到的秒与毫秒：秒用于加密与 X-Requested-At，毫秒给 x-requested-at-ms。"""
+    now = time.time()
+    at = int(now)
+    return at, at * 1000 + int((now - at) * 1000)
+
+
+def _headers(
+    config: Any,
+    token: str,
+    user_id: str,
+    device: Any,
+    pin: str,
+    at: int,
+    *,
+    at_ms: Optional[int] = None,
+) -> dict[str, str]:
     # 请求体走的是 solo_agent（function / agent_type 都是 solo_agent），
     # 版本码必须按 solo 通道取；X-Ide-Function 仍保持 chat_v3（实测必需）。
     headers = ide_headers(
@@ -917,6 +992,9 @@ def _headers(config: Any, token: str, user_id: str, device: Any, pin: str, at: i
     merged["x-custom-trace-id"] = uuid.uuid4().hex
     merged["x-request-pin"] = pin
     merged["x-requested-at"] = str(at)
+    # 官方客户端 3.4.32 起同时带毫秒时间戳（harness cloud-api shared/headers.rs）
+    if at_ms is not None:
+        merged["x-requested-at-ms"] = str(at_ms)
     return merged
 
 
@@ -956,6 +1034,32 @@ async def _iter_sse(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
         event = ""
 
 
+_STREAM_PAYLOAD_EVENTS = frozenset(
+    {
+        "output",
+        "thought",
+        "tool_call",
+        "tool_call_start",
+        "tool_call_delta",
+        "tool_call_done",
+        "text_delta",
+        "reasoning_delta",
+        "done",
+        "task_completion",
+        "chat_done",
+        "turn_completion",
+        "workflow_finish",
+        "request_completion",
+        "error",
+        "content_security",
+    }
+)
+
+
+def _is_stream_payload(event: Mapping[str, Any]) -> bool:
+    return str(event.get("event") or "") in _STREAM_PAYLOAD_EVENTS
+
+
 def _is_rate_limited(event: Mapping[str, Any]) -> bool:
     if event.get("event") != "error":
         return False
@@ -979,99 +1083,6 @@ def _retry_delay(attempt: int) -> float:
     return min(4.0, 0.5 * (2 ** attempt))
 
 
-# 压缩后新会话保留的最近原文：条数与字符上限，防止把刚压缩掉的量又塞回去
-SUMMARY_TAIL_MESSAGES = 8
-SUMMARY_TAIL_CHARS = 20000
-SUMMARY_MAX_CHARS = 12000
-SUMMARY_INSTRUCTION = (
-    "请把以上对话压缩成要点，供后续继续同一个任务使用，按四段输出：\n"
-    "1. 任务目标；\n"
-    "2. 已完成与关键结论；\n"
-    "3. 未完成 / 待办；\n"
-    "4. 重要的文件、命令与参数。\n"
-    "只输出要点，不要客套，不要复述原文。"
-)
-
-
-def render_summary_prompt(
-    summary: str,
-    messages: Iterable[Mapping[str, Any]],
-    image_refs: Optional[list[dict[str, Any]]] = None,
-    attached_image_index: int = -1,
-) -> str:
-    """压缩后的首轮输入：摘要 + 最近几轮原文。"""
-
-    items = [message for message in messages if isinstance(message, Mapping)]
-    tail = items[-SUMMARY_TAIL_MESSAGES:]
-    # 原下标按截取后的尾巴重新对齐；被截掉的图不在本轮附件里
-    offset = len(items) - len(tail)
-    local_index = (
-        attached_image_index - offset if attached_image_index >= offset else -1
-    )
-    recent = render_messages(
-        tail,
-        SUMMARY_TAIL_CHARS,
-        image_refs=image_refs,
-        attached_image_index=local_index,
-    )
-    return f"[上下文摘要]\n{summary}\n\n[最近的对话]\n{recent}"
-
-
-async def summarize_history(
-    config: Any,
-    token: str,
-    user_id: str,
-    device: Any,
-    resolved: Mapping[str, Any],
-    state: NativeHistory,
-    *,
-    transport: Any = None,
-    client: Optional[httpx.AsyncClient] = None,
-) -> str:
-    """在原会话里让模型把历史压缩成要点。
-
-    用 ``history_id_list`` 引用已有历史，不重发正文；请求本身不带工具，避免
-    模型改去发起调用。失败返回空串，由调用方退回硬截断。
-    """
-
-    body = build_create_body(
-        resolved,
-        config,
-        device,
-        conversation_id=state.conversation_id,
-        prompt=SUMMARY_INSTRUCTION,
-        entries=[],
-        session_id=uuid.uuid4().hex[:24],
-        history_ids=list(state.history_ids),
-    )
-    text: list[str] = []
-    reasoning: list[str] = []
-    async for event in stream_native(
-        config,
-        token,
-        user_id,
-        device,
-        body,
-        CREATE_PATH,
-        transport=transport,
-        client=client,
-    ):
-        name = str(event.get("event") or "")
-        data = event.get("data") if isinstance(event.get("data"), Mapping) else {}
-        if name in {"turn_completion", "done", "workflow_finish", "error"}:
-            break
-        # 上游原始事件名不统一（thought/message/content），按字段取正文更稳
-        fragment = data.get("thought") or data.get("content") or data.get("text")
-        if isinstance(fragment, str) and fragment:
-            text.append(fragment)
-            continue
-        reasoning_fragment = data.get("reasoning_content")
-        if isinstance(reasoning_fragment, str) and reasoning_fragment:
-            reasoning.append(reasoning_fragment)
-    summary = ("".join(text).strip() or "".join(reasoning).strip())
-    return summary[:SUMMARY_MAX_CHARS]
-
-
 async def stream_native(
     config: Any,
     token: str,
@@ -1082,6 +1093,7 @@ async def stream_native(
     *,
     transport: Any = None,
     client: Optional[httpx.AsyncClient] = None,
+    retries: Optional[int] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """发送原生请求并逐事件产出。
 
@@ -1098,18 +1110,22 @@ async def stream_native(
     urls = _urls(config, path)
     # 只在新建任务时重试：续接轮（commit）重复提交可能让上游重复处理
     # 同一批工具结果，宁可回退也不重放。0 表示一次失败就回退。
-    retries = retry_count(config) if path == CREATE_PATH else 0
+    if retries is None:
+        retries = retry_count(config) if path == CREATE_PATH else 0
     response: Optional[httpx.Response] = None
     try:
         for attempt in range(retries + 1):
-            at = int(time.time())
+            at, at_ms = _request_clock()
             pin_bytes = os.urandom(8)
             pin = pin_bytes.hex()
             plain = json.dumps(
                 body, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
             encrypted = encrypt_body(plain, pin=pin_bytes, at=at)
-            headers = _headers(config, token, user_id, device, pin, at)
+            headers = _headers(config, token, user_id, device, pin, at, at_ms=at_ms)
+            if path.startswith("/api/agent/v5/"):
+                headers["x-trae-request-id"] = "req_" + uuid.uuid4().hex
+                headers["Accept"] = "text/event-stream"
             response = None
             failure = ""
             # 主地址声明不支持这个接口：属于路由不兼容，重试同样是 404
@@ -1190,6 +1206,10 @@ async def stream_native(
                 if _is_rate_limited(event):
                     rate_limited = True
                     break
+                # 首字/调用或错误事件一到就放行，不再为了凑满 3 个事件
+                # 继续等下一帧，降低首个流式事件的等待时间。
+                if _is_stream_payload(event):
+                    break
             # 4011 是突发限流，等 8 秒只重试一次：继续等下去只会让下游更久。
             # 重试次数设为 0 时同样不重试。
             if rate_limited and attempt < min(retries, 1):
@@ -1212,159 +1232,6 @@ async def stream_native(
             await response.aclose()
         if owned:
             await client.aclose()
-
-
-async def call_json(
-    config: Any,
-    token: str,
-    user_id: str,
-    device: Any,
-    body: Mapping[str, Any],
-    path: str,
-    *,
-    transport: Any = None,
-    client: Optional[httpx.AsyncClient] = None,
-    timeout: float = 10.0,
-) -> Optional[dict[str, Any]]:
-    """发一个加密的 JSON 请求并解析 JSON 响应；任何失败都返回 None。
-
-    只用于 query/sync_history_state 这类辅助接口：它们不可用时调用方
-    退回整段历史重放，不影响主链路，所以不抛异常。
-    """
-
-    owned = client is None
-    if client is None:
-        client = httpx.AsyncClient(timeout=timeout, transport=transport)
-    try:
-        at = int(time.time())
-        pin_bytes = os.urandom(8)
-        plain = json.dumps(
-            body, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-        encrypted = encrypt_body(plain, pin=pin_bytes, at=at)
-        headers = _headers(config, token, user_id, device, pin_bytes.hex(), at)
-        headers["Accept"] = "application/json"
-        for index, url in enumerate(_urls(config, path)):
-            try:
-                response = await client.post(
-                    url, headers=headers, content=encrypted.encode("ascii")
-                )
-            except (httpx.HTTPError, OSError) as exc:
-                logger.debug("native %s failed: %s", path, exc)
-                return None
-            if response.status_code < 400:
-                try:
-                    data = json.loads(response.content.decode("utf-8", "replace"))
-                except ValueError:
-                    return None
-                return data if isinstance(data, dict) else None
-            if index == 0 and response.status_code in {404, 405, 410, 501}:
-                continue
-            logger.debug("native %s HTTP %s", path, response.status_code)
-            if response.status_code == 400:
-                logger.warning(
-                    "native masticate suspect: path=%s status=%s",
-                    path,
-                    response.status_code,
-                )
-            return None
-        return None
-    finally:
-        if owned:
-            await client.aclose()
-
-
-async def query_history(
-    config: Any,
-    token: str,
-    user_id: str,
-    device: Any,
-    history_ids: Iterable[str],
-    *,
-    transport: Any = None,
-    client: Optional[httpx.AsyncClient] = None,
-) -> Optional[list[str]]:
-    """问服务端这些 history_id 缺哪些；接口不可用或响应异常时返回 None。"""
-
-    ids = [str(item) for item in history_ids if item]
-    if not ids:
-        return []
-    data = await call_json(
-        config,
-        token,
-        user_id,
-        device,
-        {"history_id_list": ids},
-        QUERY_HISTORY_PATH,
-        transport=transport,
-        client=client,
-    )
-    if data is None or "missing" not in data:
-        return None
-    missing = data.get("missing")
-    if missing is None:
-        return []
-    if not isinstance(missing, list):
-        return None
-    return list(missing)
-
-
-async def ack_history(
-    config: Any,
-    token: str,
-    user_id: str,
-    device: Any,
-    history_ids: Iterable[str],
-    *,
-    transport: Any = None,
-) -> None:
-    """轮次结束后告知服务端这些 history_id 已收到，与官方客户端一致。"""
-
-    ids = [str(item) for item in history_ids if item]
-    if not ids:
-        return
-    data = await call_json(
-        config,
-        token,
-        user_id,
-        device,
-        {"received": ids, "deleted": [], "missing": []},
-        SYNC_HISTORY_PATH,
-        transport=transport,
-    )
-    logger.debug("native sync_history_state: %s", data)
-
-
-def schedule_ack(
-    config: Any,
-    token: str,
-    user_id: str,
-    device: Any,
-    history_ids: Iterable[str],
-    *,
-    transport: Any = None,
-) -> None:
-    """后台发 sync_history_state；不能拖慢响应，失败只记日志。"""
-
-    ids = [str(item) for item in history_ids if item]
-    if not ids:
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(
-        ack_history(config, token, user_id, device, ids, transport=transport)
-    )
-    task.add_done_callback(_log_task_result)
-
-
-def _log_task_result(task: "asyncio.Task[Any]") -> None:
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.debug("native sync_history_state task failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1537,7 +1404,7 @@ async def adapt(
     ``early_header`` 打开后，工具名一确定就先下发调用头：参数生成期间
     客户端至少能看到「正在调用哪个工具」，不再整段空白。包裹工具
     （``run_mcp``）的真实工具名从半截参数里提取，同样能提前发头；
-    参数本身仍等整轮结束一起下发。
+    参数本身仍等整轮结束一起下发。默认关闭：调用只在参数收齐后整段下发。
     """
 
     calls: dict[str, dict[str, Any]] = {}
@@ -1625,30 +1492,6 @@ async def adapt(
                 name,
                 json.dumps(data, ensure_ascii=False)[:1000],
             )
-        if name == "history":
-            inner = data.get("history_data")
-            source = inner if isinstance(inner, Mapping) else data
-            compacted = bool(
-                source.get("summarized_above") or source.get("micro_compacted")
-            )
-            summary = json.dumps(
-                {
-                    key: source.get(key)
-                    for key in (
-                        "history_id",
-                        "summarized_above",
-                        "micro_compacted",
-                        "token_usage",
-                    )
-                    if key in source
-                },
-                ensure_ascii=False,
-            )
-            # 正常轮次降为 DEBUG，只有上游压缩时才打 INFO，避免长会话刷日志
-            if compacted:
-                logger.info("native history compacted: %s", summary)
-            else:
-                logger.debug("native history: %s", summary)
         if name in {"request_wait_in_queue", "queue_continue"}:
             # 排队通知透传给预检层：它决定是继续等还是按「上游繁忙」换号，
             # 不能当未知事件丢掉，更不能因此把账号打进冷却。
@@ -1663,6 +1506,9 @@ async def adapt(
             logger.warning(
                 "native upstream error: code=%s message=%s", code, message[:300]
             )
+            # 状态原因要保留业务码：账号页直接展示「异常（4011）」等，
+            # 否则只剩 HTTP 502，分不清设备限流还是上游故障。
+            message = error_message_with_code(message, code)
             lowered = message.lower()
             request_side = code in {"400", "4001", "4023"} or any(
                 marker in lowered
@@ -1685,7 +1531,7 @@ async def adapt(
             if code in {"9090", "991210"}:
                 # 上游繁忙/可重试：换号即可，账号本身没问题，不冷却。
                 raise UpstreamError(
-                    message, status_code=503, account_fault=False
+                    message, status_code=503, account_fault=False, code=code
                 )
             # 非账号故障：模型服务(3003)、签名(9102)、自定义模型(400006-8)、
             # 内部错误(995000)、模型/套餐不可用(1005)，以及不带 message 的 4031。
@@ -1699,20 +1545,7 @@ async def adapt(
             turn.task_id = str(data.get("task_id") or turn.task_id)
             turn.agent_run_id = str(data.get("agent_run_id") or turn.agent_run_id)
             continue
-        if name == "history":
-            # 服务端历史条目：每条消息（用户输入、模型输出、工具结果）一个
-            # history_id；下一轮只发新消息时靠这些 ID 引用历史。
-            inner = data.get("history_data")
-            source = inner if isinstance(inner, Mapping) else data
-            history_id = str(source.get("history_id") or "").strip()
-            if history_id and history_id not in turn.history_ids:
-                turn.history_ids.append(history_id)
-            continue
-        if name == "missing_history":
-            # 服务端发现引用的历史它没有。官方客户端会补齐后重试原请求；
-            # 这里只标记，调用方据此丢弃本地历史状态，下一轮退回整段重放。
-            turn.missing_history = True
-            logger.warning("native upstream reported missing history")
+        if name in {"history", "missing_history"}:
             continue
         if name == "tool_call":
             call_id = str(data.get("toolcall_id") or "")
@@ -1743,24 +1576,27 @@ async def adapt(
                     )
             turn.pending = [dict(value) for value in calls.values()]
             # 参数是累计快照（可能是 "{}" 再覆盖成完整值），逐字增量下发会在
-            # 客户端拼出错乱 JSON，所以参数仍留到 flush 时整段发出。调用头默认
-            # 只在快照已是合法 JSON 对象时才发：参数被截断时下游会丢弃这条调用，
-            # 提前发的头会让客户端拿着空参数去执行工具。内置子代理的参数是
-            # 分片补丁，patch 中途不完整，同样不提前发头。没有客户端实现的
-            # 内置工具也不发：这条调用可能由网关代答，不会交到客户端手里。
+            # 客户端拼出错乱 JSON，所以参数一律留到 flush 时整段发出。
+            #
+            # 调用头默认不发（闭环下发）：首帧快照常是 "{}"，按「快照已是合法
+            # 对象」发头会让客户端先拿到空参数的调用，而参数要等整轮结束才
+            # 补上；参数被截断时这条调用会被丢弃，提前发的头还会让客户端拿着
+            # 空参数去执行工具。
             #
             # early_header 打开后放宽为「工具名一确定就发头」：参数生成期间
-            # 客户端至少能看到正在调用哪个工具，不再整段空白。包裹工具
-            # （run_mcp 之类）先从半截参数里取真实工具名，取到就提前发头。
+            # 客户端至少能看到正在调用哪个工具，不再整段空白。内置子代理的参数
+            # 是分片补丁，patch 中途不完整，同样不提前发头。没有客户端实现的
+            # 内置工具也不发：这条调用可能由网关代答，不会交到客户端手里。
+            # 包裹工具（run_mcp 之类）先从半截参数里取真实工具名，取到就提前发头。
             resolved = partial_client_tool(
                 tool_name, str(item.get("arguments") or ""), back_map
             )
             if (
                 call_id not in started
+                and early_header
                 and resolved
                 and not builtin_subagent
                 and _is_client_tool(resolved, back_map, subagent)
-                and (_is_json_object(str(item.get("arguments") or "")) or early_header)
             ):
                 started.add(call_id)
                 yield {
@@ -1817,6 +1653,13 @@ class NativeSession:
     request_seq: int = 1
     pending: list[dict[str, Any]] = field(default_factory=list)
     updated_at: int = 0
+    protocol: str = "v3"
+    context_id: str = ""
+    user_message_id: str = ""
+    history_ids: list[str] = field(default_factory=list)
+    histories: list[dict[str, Any]] = field(default_factory=list)
+    auto_results: list[dict[str, Any]] = field(default_factory=list)
+    after_compaction: bool = False
 
 
 class NativeSessionStore:
@@ -1837,6 +1680,18 @@ class NativeSessionStore:
             pending = json.loads(row["pending"] or "[]")
         except ValueError:
             pending = []
+        try:
+            history_ids = json.loads(row["history_ids"] or "[]")
+        except (ValueError, IndexError):
+            history_ids = []
+        try:
+            histories = json.loads(row["histories"] or "[]")
+        except (ValueError, IndexError):
+            histories = []
+        try:
+            auto_results = json.loads(row["auto_results"] or "[]")
+        except (ValueError, IndexError):
+            auto_results = []
         return NativeSession(
             conversation_key=row["conversation_key"],
             conversation_id=row["conversation_id"],
@@ -1846,6 +1701,13 @@ class NativeSessionStore:
             request_seq=int(row["request_seq"] or 1),
             pending=pending if isinstance(pending, list) else [],
             updated_at=int(row["updated_at"] or 0),
+            protocol=str(row["protocol"] or "v3"),
+            context_id=str(row["context_id"] or ""),
+            user_message_id=str(row["user_message_id"] or ""),
+            history_ids=history_ids if isinstance(history_ids, list) else [],
+            histories=histories if isinstance(histories, list) else [],
+            auto_results=auto_results if isinstance(auto_results, list) else [],
+            after_compaction=bool(row["after_compaction"]),
         )
 
     def get(
@@ -1883,12 +1745,19 @@ class NativeSessionStore:
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO native_sessions(conversation_key, conversation_id, "
-                "task_id, agent_run_id, account_id, request_seq, pending, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(conversation_key, conversation_id) "
+                "task_id, agent_run_id, account_id, request_seq, pending, updated_at, "
+                "protocol, context_id, user_message_id, history_ids, histories, "
+                "auto_results, after_compaction) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(conversation_key, conversation_id) "
                 "DO UPDATE SET task_id=excluded.task_id, "
                 "agent_run_id=excluded.agent_run_id, account_id=excluded.account_id, "
                 "request_seq=excluded.request_seq, pending=excluded.pending, "
-                "updated_at=excluded.updated_at",
+                "updated_at=excluded.updated_at, protocol=excluded.protocol, "
+                "context_id=excluded.context_id, "
+                "user_message_id=excluded.user_message_id, "
+                "history_ids=excluded.history_ids, histories=excluded.histories, "
+                "auto_results=excluded.auto_results, "
+                "after_compaction=excluded.after_compaction",
                 (
                     session.conversation_key,
                     session.conversation_id,
@@ -1898,6 +1767,13 @@ class NativeSessionStore:
                     int(session.request_seq),
                     json.dumps(session.pending, ensure_ascii=False),
                     int(time.time()),
+                    session.protocol or "v3",
+                    session.context_id,
+                    session.user_message_id,
+                    json.dumps(session.history_ids, ensure_ascii=False),
+                    json.dumps(session.histories, ensure_ascii=False),
+                    json.dumps(session.auto_results, ensure_ascii=False),
+                    1 if session.after_compaction else 0,
                 ),
             )
             # 分支数有上限：只留最近用过的几条，避免并发的短请求把表撑大
@@ -1931,125 +1807,6 @@ class NativeSessionStore:
             )
 
 
-# ---------------------------------------------------------------------------
-# 服务端历史续聊
-#
-# 官方客户端在已有会话里发新消息时，create_agent_task 的 user_input 只带
-# 这一句新输入，历史靠 history_id_list 引用服务端存的历史条目；每轮 SSE
-# 用 history 事件回传新增条目的 history_id。网关照此办理：会话 id 固定，
-# 记下每轮收到的 ID，下一轮只发增量。下游每次都回传完整消息，所以要靠
-# 指纹判断「这次的消息是在上次基础上顺延的」，否则整段重放。
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
-
-
-def message_fingerprint(message: Mapping[str, Any]) -> dict[str, Any]:
-    """下游消息的指纹：只记角色和内容哈希，不存正文。
-
-    用户、系统消息比正文（图片比引用地址）；工具结果比 tool_call_id 和
-    正文；assistant 只比工具调用的 id 与名字——回答正文是网关自己生成的，
-    客户端回传时可能被裁掉思考段或改了空白，不作为不一致的依据。
-    """
-
-    role = str(message.get("role") or "user").lower()
-    item: dict[str, Any] = {"role": role}
-    if role == "assistant":
-        calls: list[list[str]] = []
-        for call in message.get("tool_calls") or []:
-            if not isinstance(call, Mapping):
-                continue
-            function = call.get("function")
-            if not isinstance(function, Mapping):
-                function = call
-            calls.append(
-                [str(call.get("id") or ""), str(function.get("name") or "")]
-            )
-        item["calls"] = calls
-        return item
-    if role == "tool":
-        item["tool_call_id"] = str(message.get("tool_call_id") or "")
-    content = message.get("content")
-    item["text"] = _digest(_text_of(content))
-    images: list[str] = []
-    if isinstance(content, list):
-        for part in content:
-            if not isinstance(part, Mapping):
-                continue
-            if str(part.get("type") or "").lower() in {
-                "image_url",
-                "image",
-                "input_image",
-            }:
-                images.append(
-                    json.dumps(part.get("image_url"), sort_keys=True, ensure_ascii=False)
-                )
-    item["images"] = images
-    return item
-
-
-def incremental_tail(
-    covered: Iterable[Mapping[str, Any]],
-    messages: Iterable[Mapping[str, Any]],
-) -> Optional[list[Mapping[str, Any]]]:
-    """已知历史覆盖 ``covered`` 时，``messages`` 里哪些是新一轮的用户输入。
-
-    返回 None 表示不是顺延（历史被改写或压缩、末尾不是新的用户消息），
-    调用方必须整段重放。中间允许夹着不带工具调用的 assistant 回答：那是
-    上一轮服务端生成、已经进了历史的最终回答，不必再发。
-    """
-
-    known = list(covered)
-    items = [message for message in messages if isinstance(message, Mapping)]
-    if not known or len(items) <= len(known):
-        return None
-    marks = [message_fingerprint(message) for message in items]
-    if marks[: len(known)] != known:
-        return None
-    tail = items[len(known) :]
-    for message in tail[:-1]:
-        if (
-            str(message.get("role") or "").lower() == "assistant"
-            and not message.get("tool_calls")
-        ):
-            continue
-        return None
-    if str(tail[-1].get("role") or "").lower() != "user":
-        return None
-    return [
-        message
-        for message in tail
-        if str(message.get("role") or "").lower() == "user"
-    ]
-
-
-@dataclass
-class HistoryPlan:
-    # replay：整段重放、换新会话；incremental：历史原样顺延，只发增量；
-    # anchor：客户端把历史压缩或改写过了，改用服务端历史 + 最后一条新提问续接；
-    # bridge：客户端只发来一小段视图（问答复述、压缩摘要），把这段当尾巴挂到
-    #         服务端历史后面续接；
-    # followup：工具结果之后夹带了用户输入，用服务端历史 + 工具结果和追加输入续接
-    mode: str = "replay"
-    conversation_id: str = ""
-    history_ids: list[str] = field(default_factory=list)
-    tail: list[Mapping[str, Any]] = field(default_factory=list)
-
-
-# 实测历史 ID 超过 990 个（上游 history_message_limit=1000）时上游直接返回空
-# 响应；而只带最近一部分 ID 虽然能用，模型却完全记不得被丢掉的早期内容。
-# 所以接近上限时不续接，换新会话整段重放，让 ID 重新起算。
-HISTORY_ID_LIMIT = 950
-
-
-# 服务端会话闲置超过这么久就不再续接。客户端换新任务时常用同一句开场
-# （比如同一个说明文件路径），只靠内容判断会把旧任务认成同一条会话
-# （实测闲置 8 小时后串到上一个任务的上下文）；24 小时内仍支持隔夜续聊，
-# 更久就整段重放、重新起算。0 表示不做时间限制。
-HISTORY_IDLE_TTL = 24 * 3600
-
-
 def state_is_fresh(state: Any, ttl: int, now: Optional[int] = None) -> bool:
     """会话状态是否还值得续接；ttl <= 0 表示不限制。"""
 
@@ -2060,561 +1817,6 @@ def state_is_fresh(state: Any, ttl: int, now: Optional[int] = None) -> bool:
         # 老记录没有时间戳：按可用处理，避免升级后集体断掉续接
         return True
     return (now or int(time.time())) - updated <= ttl
-
-
-def _mark_of(value: Mapping[str, Any]) -> str:
-    return json.dumps(dict(value), sort_keys=True, ensure_ascii=False)
-
-
-def same_conversation_root(
-    covered: Iterable[Mapping[str, Any]],
-    items: Iterable[Mapping[str, Any]],
-) -> bool:
-    """这次请求是不是同一条对话的延续。
-
-    客户端跨任务复用同一个会话 id 时，新开一句「你好」也会落进老会话的
-    状态里；续接前必须确认根对得上。助手回复的指纹只记调用 id、不记正文
-    （客户端回传时可能裁掉思考段），不能当证据。
-
-    带新用户输入的请求要求至少两条用户消息/工具结果能对上：新任务常用
-    同一句开场（比如同一个说明文件路径），只对上这一句不足以证明是同
-    一条会话。只跟新工具结果的续轮放宽到一条：工具结果不会凭空出现在
-    别的会话里。
-    """
-
-    known = {_mark_of(item) for item in covered if isinstance(item, Mapping)}
-    rows = [item for item in items if isinstance(item, Mapping)]
-    if not known or not rows:
-        return False
-    matched = 0
-    has_new_user = False
-    for item in rows:
-        role = str(item.get("role") or "").lower()
-        if role in {"system", "developer", "assistant"}:
-            continue
-        if _mark_of(message_fingerprint(item)) in known:
-            matched += 1
-        elif role == "user":
-            has_new_user = True
-    return matched >= (2 if has_new_user else 1)
-
-
-def anchor_tail(
-    covered: Iterable[Mapping[str, Any]],
-    messages: Iterable[Mapping[str, Any]],
-) -> Optional[list[Mapping[str, Any]]]:
-    """历史被客户端压缩后，还能安全续接的部分。
-
-    客户端接近上下文上限时会压缩自己的历史（丢中间、留头尾），前缀于是对
-    不上，按原逻辑只能整段重放。实测上游缓存只认严格前缀，重放等于把全部
-    输入重新计费，单价是续接的五倍以上。
-
-    只接受「压缩」不接受「改写」：客户端现有的每条消息都必须能在服务端历
-    史里按顺序找到（子序列）。客户端改掉某条工具结果或用户输入时，服务端
-    历史里是旧内容，续接会让模型看不到修改，必须继续整段重放。
-    最后一条必须是新的用户提问；工具结果与助手回答都由服务端历史承载。
-    """
-
-    items = [message for message in messages if isinstance(message, Mapping)]
-    known = [message for message in covered if isinstance(message, Mapping)]
-    if not items or not known:
-        return None
-    # 新任务也可能复用同一个会话 id：根对不上就不要接老历史
-    if not same_conversation_root(known, items):
-        return None
-    last = items[-1]
-    if str(last.get("role") or "").lower() != "user":
-        return None
-
-    def mark(value: Mapping[str, Any]) -> str:
-        # covered 里存的已经是指纹，不能再算一次；只有下游消息才需要指纹
-        return json.dumps(dict(value), sort_keys=True, ensure_ascii=False)
-
-    known_marks = [mark(item) for item in known]
-    # 客户端当前的已发生消息必须是服务端历史的有序子序列（压缩只丢、不改）
-    cursor = 0
-    for item in items[:-1]:
-        target = mark(message_fingerprint(item))
-        while cursor < len(known_marks) and known_marks[cursor] != target:
-            cursor += 1
-        if cursor >= len(known_marks):
-            return None
-        cursor += 1
-    # 重试同一条提问时不要再发一次：它已经在服务端历史里了
-    if mark(message_fingerprint(last)) in known_marks:
-        return None
-    return [last]
-
-
-# 客户端整段回传历史、末尾是新工具结果时，能当文本重发的最大条数。正常
-# 工具轮只有 1–3 条；超过这个数说明历史被改写或整体换了，必须整段重放。
-CONTINUATION_TAIL_LIMIT = 8
-
-
-def continuation_tail(
-    covered: Iterable[Mapping[str, Any]],
-    messages: Iterable[Mapping[str, Any]],
-) -> Optional[list[Mapping[str, Any]]]:
-    """历史对得上、但末尾多了新内容时，可以只发的新增部分。
-
-    agent 客户端常见的形态是整段回传历史、最后跟一条工具结果。以前只有
-    「末尾是新用户提问」才算续接，其余一律整段重放——会话长到几十万字符
-    时，每个工具轮都要重放一遍，单价是续接的五倍以上。
-
-    这里把规则放宽到工具轮：前面已发生的消息必须能在服务端历史里按顺序
-    找到（压缩只丢、不改），新增的尾巴只允许工具结果、用户消息和带工具
-    调用的助手消息，且不超过 ``CONTINUATION_TAIL_LIMIT`` 条。
-    """
-
-    items = [message for message in messages if isinstance(message, Mapping)]
-    known = [message for message in covered if isinstance(message, Mapping)]
-    if not items or not known:
-        return None
-    if not same_conversation_root(known, items):
-        return None
-
-    def mark(value: Mapping[str, Any]) -> str:
-        return json.dumps(dict(value), sort_keys=True, ensure_ascii=False)
-
-    known_marks = [mark(item) for item in known]
-    known_set = set(known_marks)
-    cursor = 0
-    split = -1
-    for index, item in enumerate(items):
-        target = mark(message_fingerprint(item))
-        scan = cursor
-        while scan < len(known_marks) and known_marks[scan] != target:
-            scan += 1
-        if scan >= len(known_marks):
-            split = index
-            break
-        cursor = scan + 1
-    # 首条就是新的（不是同一段历史）或全部都在历史里（重试/纯压缩）
-    if split <= 0:
-        return None
-    tail = items[split:]
-    if len(tail) > CONTINUATION_TAIL_LIMIT:
-        return None
-    # 最近一轮助手调用必须收齐结果：只回灌一部分就追加用户输入时，续接会让
-    # 模型看到一个永远没有结果的服务端调用，交回整段重放。客户端没有回传
-    # 发起调用的那条 assistant 消息时（调用本身在服务端历史里）不做此判断。
-    call_ids: set[str] = set()
-    for message in items:
-        if str(message.get("role") or "").lower() != "assistant":
-            continue
-        calls = message.get("tool_calls")
-        if isinstance(calls, list) and calls:
-            call_ids = {
-                str(call.get("id") or "")
-                for call in calls
-                if isinstance(call, Mapping)
-            }
-    tail_results = {
-        str(message.get("tool_call_id") or "")
-        for message in tail
-        if str(message.get("role") or "").lower() == "tool"
-    }
-    if tail_results and call_ids and tail_results != call_ids:
-        return None
-    for message in tail:
-        target = mark(message_fingerprint(message))
-        # 尾巴里混进了历史已有的内容：是压缩视图或改写过的历史，不续接
-        if target in known_set:
-            return None
-        role = str(message.get("role") or "").lower()
-        if role in {"tool", "user"}:
-            continue
-        if role == "assistant" and message.get("tool_calls"):
-            continue
-        return None
-    return tail
-
-
-def plan_history_turn(
-    state: Optional[NativeHistory],
-    messages: Iterable[Mapping[str, Any]],
-    account_id: str,
-) -> HistoryPlan:
-    """决定这一轮怎么发；先于「服务端缺不缺历史」的查询，后者由调用方做。"""
-
-    if (
-        state is None
-        or not state.history_ids
-        or state.account_id != account_id
-        or len(state.history_ids) > HISTORY_ID_LIMIT
-    ):
-        return HistoryPlan()
-    tail = incremental_tail(state.covered, messages)
-    if tail is not None:
-        return HistoryPlan(
-            "incremental", state.conversation_id, list(state.history_ids), tail
-        )
-    anchored = anchor_tail(state.covered, messages)
-    if anchored is not None:
-        return HistoryPlan(
-            "anchor", state.conversation_id, list(state.history_ids), anchored
-        )
-    return HistoryPlan()
-
-
-# 客户端只回传一小段视图时（问答复述、客户端压缩后的摘要），续接规则通常
-# 对不上；这一段直接当尾巴挂到服务端历史后面，比整段重放便宜两个数量级。
-BRIDGE_MAX_CHARS = 32000
-# 服务端会话至少要比这段视图大这么多倍，才值得桥接过去
-BRIDGE_MIN_SLOT_RATIO = 4
-
-
-def bridge_tail(
-    state: NativeHistory,
-    messages: Iterable[Mapping[str, Any]],
-    payload_chars: int,
-) -> Optional[list[Mapping[str, Any]]]:
-    """把一小段客户端视图接到已有的服务端历史上。
-
-    只用于「同一条会话、客户端这次只发了很短的一截」：整段重放会丢掉前面
-    的任务（实测出现模型只看见最后一段代码），而这条会话的历史其实还在。
-    历史重放过、或这段视图本身很长时都不桥接，交给原逻辑。
-    """
-
-    items = [message for message in messages if isinstance(message, Mapping)]
-    covered = [item for item in state.covered if isinstance(item, Mapping)]
-    if not items or payload_chars <= 0 or payload_chars > BRIDGE_MAX_CHARS:
-        return None
-    if not covered or len(covered) < max(2, len(items) * BRIDGE_MIN_SLOT_RATIO):
-        return None
-    marks = [message_fingerprint(message) for message in items]
-    # 最后一条已经进过历史：客户端在重试同一问，交给增量/anchor 判定
-    if marks[-1] in covered:
-        return None
-    # 必须确认是同一条对话：新任务复用同一个会话 id 时，一句「你好」不能
-    # 挂到老会话上，否则模型会带着上一个任务的上下文回答。根判定已经要求
-    # 至少两条用户/工具消息对得上，这里不再重复统计。
-    if not same_conversation_root(covered, items):
-        return None
-    return items
-
-
-def plan_history_turn_multi(
-    states: Iterable[Optional[NativeHistory]],
-    messages: Iterable[Mapping[str, Any]],
-    account_id: str,
-    payload_chars: int = 0,
-    allow_tool_tail: bool = True,
-    ttl: int = 0,
-    allow_bridge: bool = True,
-) -> tuple[HistoryPlan, Optional[NativeHistory]]:
-    """在同一个 key 的多个上游会话里挑一条能续接的。
-
-    优先级：前缀顺延（增量）> 压缩后锚定 > 短片桥接。同一档里优先最近活跃
-    的会话，其次才比历史覆盖长度。闲置超过 ``ttl`` 秒的会话不参与续接：
-    客户端换新任务时可能撞上同一个会话键，接上去会带着旧任务的上下文回答。
-    history_id 超过上限的会话不再续接（上游会裁掉早期内容），让调用方新建
-    一条重新起算。
-    ``allow_bridge`` 关掉时不做短片桥接：桥接只数命中条数、不校验内容，
-    同一个键下挤着好几条会话时会把新会话的短视图挂到旧历史上，由调用方
-    决定敢不敢桥接。
-    """
-
-    items = [message for message in messages if isinstance(message, Mapping)]
-    usable = [
-        state
-        for state in states
-        if state is not None
-        and state.history_ids
-        and state.account_id == account_id
-        and len(state.history_ids) <= HISTORY_ID_LIMIT
-        and state_is_fresh(state, ttl)
-    ]
-    if not items or not usable:
-        return HistoryPlan(), None
-    best: Optional[NativeHistory] = None
-    best_tail: Optional[list[Mapping[str, Any]]] = None
-    for state in usable:
-        tail = incremental_tail(state.covered, items)
-        if tail is None:
-            continue
-        if best is None or len(state.covered) > len(best.covered):
-            best, best_tail = state, tail
-    if best is not None and best_tail is not None:
-        return (
-            HistoryPlan(
-                "incremental", best.conversation_id, list(best.history_ids), best_tail
-            ),
-            best,
-        )
-    # 多条会话都能接时优先最近活跃的那条：新任务常与旧任务共用第一句，
-    # 按历史长度排会让闲置很久的大会话抢走本轮。
-    ordered = sorted(
-        usable,
-        key=lambda state: (
-            int(getattr(state, "updated_at", 0) or 0),
-            len(state.covered),
-        ),
-        reverse=True,
-    )
-    # 历史对得上、末尾是新工具结果：只发新增的尾巴（正常工具轮）。
-    # 关掉「工具结果续聊」时退回整段重放，保持开关语义。
-    if allow_tool_tail:
-        for state in ordered:
-            led = continuation_tail(state.covered, items)
-            if led is not None:
-                return (
-                    HistoryPlan(
-                        "anchor", state.conversation_id, list(state.history_ids), led
-                    ),
-                    state,
-                )
-    for state in ordered:
-        anchored = anchor_tail(state.covered, items)
-        if anchored is not None:
-            return (
-                HistoryPlan(
-                    "anchor", state.conversation_id, list(state.history_ids), anchored
-                ),
-                state,
-            )
-    chars = int(payload_chars or 0)
-    if chars <= 0 and len(items) <= 64:
-        chars = sum(len(_text_of(message.get("content"))) + 24 for message in items)
-    if allow_bridge and 0 < chars <= BRIDGE_MAX_CHARS:
-        for state in ordered:
-            bridged = bridge_tail(state, items, chars)
-            if bridged is not None:
-                return (
-                    HistoryPlan(
-                        "bridge",
-                        state.conversation_id,
-                        list(state.history_ids),
-                        bridged,
-                    ),
-                    state,
-                )
-    return HistoryPlan(), None
-
-
-def history_plan_reason_multi(
-    states: Iterable[Optional[NativeHistory]],
-    messages: Iterable[Mapping[str, Any]],
-    account_id: str,
-) -> str:
-    """诊断用：多槽位都续不上时，说明最接近的那条为什么不行。"""
-
-    rows = [state for state in states if state is not None]
-    if not rows:
-        return "no_history_state"
-    best = max(rows, key=lambda state: len(state.covered))
-    return history_plan_reason(best, messages, account_id)
-
-
-def followup_tail(
-    session: NativeSession, messages: Iterable[Mapping[str, Any]]
-) -> Optional[list[Mapping[str, Any]]]:
-    """工具结果之后夹带用户输入时，用服务端历史续接要发的消息。
-
-    ``commit_toolcall_result`` 接不住追加的用户输入，以前只能整段重放；而
-    工具轮的调用和结果由服务端保存、从没当文本发过，重放等于把整段上下文
-    按冷价重新计费。同一个会话用 ``history_id_list`` 引用服务端历史，只把
-    「工具结果 + 追加输入」当文本发，实测 39 万 token 的上下文命中 99.95%。
-
-    发起调用的 assistant 消息留在服务端历史里，这里从它之后第一条起取。只
-    接受最规整的形态：这些调用的结果齐全，之后只有用户消息。夹了别的（结果
-    缺失、重复、别的工具、助手消息）就不续，交给调用方整段重放，免得静默
-    丢内容。
-    """
-
-    items = [message for message in messages if isinstance(message, Mapping)]
-    pending_ids = {str(item.get("id") or "") for item in session.pending or []}
-    if not pending_ids:
-        return None
-    call_index = -1
-    for index, message in enumerate(items):
-        if str(message.get("role") or "").lower() != "assistant":
-            continue
-        calls = message.get("tool_calls")
-        if isinstance(calls, list) and any(
-            isinstance(call, Mapping)
-            and str(call.get("id") or "") in pending_ids
-            for call in calls
-        ):
-            call_index = index
-    if call_index < 0 or call_index + 1 >= len(items):
-        return None
-    first = call_index + 1
-    seen: set[str] = set()
-    for message in items[first:]:
-        role = str(message.get("role") or "").lower()
-        if role == "user":
-            continue
-        call_id = str(message.get("tool_call_id") or "")
-        if role != "tool" or call_id not in pending_ids or call_id in seen:
-            return None
-        seen.add(call_id)
-    if seen != pending_ids:
-        return None
-    return items[first:]
-
-
-# 客户端压缩历史后，待回灌的工具结果可能整条被裁掉。commit 无从下手，整段
-# 重放又会丢掉任务状态（实测表现为模型写一段总结就收尾）。补一条结果说明再
-# 用服务端历史继续，比换一条新会话便宜，也不会让模型误以为任务已经结束。
-DROPPED_RESULT_NOTE = "（工具结果未回传：客户端压缩了历史，请基于已知信息继续。）"
-
-
-def dropped_pending_tail(
-    state: Optional[NativeHistory],
-    session: Optional[NativeSession],
-    messages: Iterable[Mapping[str, Any]],
-) -> Optional[list[Mapping[str, Any]]]:
-    """压缩视图把待回灌结果裁掉时，用来续接服务端历史的尾巴。
-
-    只在能确认是同一条对话时返回：根指纹对得上，且客户端视图不比服务端
-    历史长。补出来的结果按 pending 顺序排在前面，新增的用户输入接在最后。
-    """
-
-    if state is None or session is None or not session.pending:
-        return None
-    items = [message for message in messages if isinstance(message, Mapping)]
-    # 只有「客户端视图比服务端历史短」才是压缩；变长说明是正常追加，
-    # 待回灌结果缺失另有原因，交给原逻辑处理。
-    if not items or len(items) > len(state.covered):
-        return None
-    if not same_conversation_root(state.covered, items):
-        return None
-    pending_ids = [
-        str(item.get("id") or "")
-        for item in session.pending
-        if isinstance(item, Mapping) and str(item.get("id") or "")
-    ]
-    if not pending_ids:
-        return None
-    provided: dict[str, Any] = {}
-    for message in items:
-        if str(message.get("role") or "").lower() != "tool":
-            continue
-        call_id = str(message.get("tool_call_id") or "")
-        if call_id in pending_ids:
-            provided[call_id] = message.get("content")
-    tail: list[Mapping[str, Any]] = [
-        {
-            "role": "tool",
-            "tool_call_id": call_id,
-            "content": provided.get(call_id) or DROPPED_RESULT_NOTE,
-        }
-        for call_id in pending_ids
-    ]
-    known = {_mark_of(item) for item in state.covered if isinstance(item, Mapping)}
-    fresh_user: Optional[Mapping[str, Any]] = None
-    for message in items:
-        if str(message.get("role") or "").lower() != "user":
-            continue
-        if _mark_of(message_fingerprint(message)) not in known:
-            fresh_user = message
-    if fresh_user is not None:
-        tail.append(fresh_user)
-    return tail
-
-
-def plan_dropped_pending_turn(
-    state: Optional[NativeHistory],
-    session: Optional[NativeSession],
-    tail: Optional[list[Mapping[str, Any]]],
-    account_id: str,
-    ttl: int = 0,
-) -> HistoryPlan:
-    """把补出来的工具结果接回同一条服务端历史；条件不够就返回重放。"""
-
-    if (
-        state is None
-        or session is None
-        or not state.history_ids
-        or not tail
-        or state.account_id != account_id
-        or session.account_id != account_id
-        or state.conversation_id != session.conversation_id
-        or len(state.history_ids) > HISTORY_ID_LIMIT
-        or not state_is_fresh(state, ttl)
-    ):
-        return HistoryPlan()
-    return HistoryPlan(
-        "followup", state.conversation_id, list(state.history_ids), tail
-    )
-
-
-def plan_followup_turn(
-    state: Optional[NativeHistory],
-    session: Optional[NativeSession],
-    messages: Iterable[Mapping[str, Any]],
-    account_id: str,
-    ttl: int = 0,
-) -> HistoryPlan:
-    """工具结果后夹带用户输入时的续接方案；接不了就返回重放。"""
-
-    if (
-        state is None
-        or not state.history_ids
-        or state.account_id != account_id
-        or session is None
-        or session.account_id != account_id
-        or state.conversation_id != session.conversation_id
-        or len(state.history_ids) > HISTORY_ID_LIMIT
-        or not state_is_fresh(state, ttl)
-        or not state_is_fresh(session, ttl)
-    ):
-        return HistoryPlan()
-    tail = followup_tail(session, messages)
-    if tail is None:
-        return HistoryPlan()
-    return HistoryPlan("followup", state.conversation_id, list(state.history_ids), tail)
-
-
-# --- 会话重建（rebase） -----------------------------------------------------
-#
-# 服务端历史只增不减；增量续聊又不经过裁剪，会话一路涨到上游的压缩线后，
-# 上游会直接结束本轮、不给正文也不给工具调用（实测 83 万 token 时开始返空）。
-# 这里复用「原生通道历史占比」这个设置：涨到占比线就整段重放一次，重放时
-# 裁到占比的 75%，留出足够余量——按字符估算 token 会有误差，余量太小会
-# 每轮都触发重建、相当于每轮整段重放。
-REBASE_HEADROOM = 0.75
-
-
-def rebase_threshold(input_limit: int, ratio: float) -> int:
-    """超过这个 token 数就重建会话；比例为 0 表示用户关掉了裁剪。"""
-
-    if ratio <= 0 or input_limit <= 0:
-        return 0
-    return int(input_limit * ratio)
-
-
-# 错误触发（空轮、只出思考没调用）并不等于上下文已满：实测 53.7 万 / 79.5 万
-# 也会命中，重建等于白花一次整段重放和 AI 总结。只有会话已经接近触发线时
-# 才按错误重建；离得远时继续用原会话续接，让模型在同一上下文里重试一轮。
-REBASE_ERROR_MIN_RATIO = 0.8
-
-
-def rebase_candidates(
-    states: Iterable[Optional[NativeHistory]],
-    input_limit: int,
-    ratio: float,
-    account_id: str,
-) -> list[str]:
-    """需要重建的上游会话（达到占比线，或接近占比线时上一轮出错）。"""
-
-    limit = rebase_threshold(input_limit, ratio)
-    if limit <= 0:
-        return []
-    near = int(limit * REBASE_ERROR_MIN_RATIO)
-    stale: list[str] = []
-    for state in states:
-        if state is None or state.account_id != account_id:
-            continue
-        if state.prompt_tokens >= limit:
-            stale.append(state.conversation_id)
-        elif state.needs_rebase and (
-            state.prompt_tokens <= 0 or state.prompt_tokens >= near
-        ):
-            # 从没实测过 token（新建会话就返空）时保持旧行为，避免反复撞空轮
-            stale.append(state.conversation_id)
-    return stale
 
 
 # 上游 error 事件里与账号无关的码。算成账号故障会把健康账号打进冷却，
@@ -2647,6 +1849,25 @@ NON_ACCOUNT_ERROR_MARKERS = (
 )
 
 
+def error_message_with_code(message: Any, code: Any) -> str:
+    """把上游业务码附在错误文本里，方便账号状态和日志直接识别。"""
+
+    text = str(message or "").strip()
+    raw_code = str(code or "").strip()
+    if not raw_code:
+        return text
+    lowered = text.lower()
+    if (
+        f"code {raw_code}".lower() in lowered
+        or f"error {raw_code}".lower() in lowered
+        or f"code={raw_code}".lower() in lowered
+    ):
+        return text
+    if not text:
+        return f"upstream error (code {raw_code})"
+    return f"{text} (code {raw_code})"
+
+
 def error_is_account_fault(code: Any, message: Any) -> bool:
     """上游 error 事件该不该算到账号头上；算才冷却、才换号重放。"""
 
@@ -2654,221 +1875,6 @@ def error_is_account_fault(code: Any, message: Any) -> bool:
         return False
     lowered = str(message or "").lower()
     return not any(marker in lowered for marker in NON_ACCOUNT_ERROR_MARKERS)
-
-
-# 带工具却只出思考（或干脆什么都没出）时，长上下文往往已经贴着上游压缩线；
-# 这一轮报错，下一轮直接重建，避免连续撞同一条会话。
-REBASE_ERRORS = (
-    "model returned reasoning but no tool call",
-    "model returned neither text nor a tool call",
-)
-
-
-def should_rebase_on_error(error: str) -> bool:
-    text = str(error or "")
-    return any(item in text for item in REBASE_ERRORS)
-
-
-def history_plan_reason(
-    state: Optional[NativeHistory],
-    messages: Iterable[Mapping[str, Any]],
-    account_id: str,
-) -> str:
-    """诊断用：解释 ``plan_history_turn`` 为什么给不出续接方案。只供日志。"""
-
-    if state is None:
-        return "no_history_state"
-    if not state.history_ids:
-        return "no_history_ids"
-    if state.account_id != account_id:
-        return "account_changed"
-    if len(state.history_ids) > HISTORY_ID_LIMIT:
-        return "too_many_history_ids"
-    known = list(state.covered)
-    items = [message for message in messages if isinstance(message, Mapping)]
-    if len(items) <= len(known):
-        return f"not_extended({len(items)}<={len(known)})"
-    marks = [message_fingerprint(message) for message in items]
-    for index, (mark, old) in enumerate(zip(marks, known)):
-        if mark != old:
-            return f"prefix_mismatch@{index}/{len(known)}:{old.get('role')}"
-    return "tail_shape"
-
-
-@dataclass
-class NativeHistory:
-    conversation_key: str = ""
-    conversation_id: str = ""
-    account_id: str = ""
-    history_ids: list[str] = field(default_factory=list)
-    covered: list[dict[str, Any]] = field(default_factory=list)
-    # 上一轮上游实测的输入 token；接近预算时触发重建，避免撞上游压缩线
-    prompt_tokens: int = 0
-    # 上一轮原生返空轮，下一轮强制整段重放
-    needs_rebase: bool = False
-    updated_at: int = 0
-
-
-class NativeHistoryStore:
-    """每个会话的服务端历史：固定的 conversation_id、已收到的 history_id、
-    这些历史覆盖到下游消息的哪一条。同一 key 允许多行（并行分支）。"""
-
-    SLOT_LIMIT = 6
-
-    def __init__(self, db: Any) -> None:
-        self.db = db
-
-    @staticmethod
-    def _loads(text: Any, default: Any) -> Any:
-        try:
-            value = json.loads(text or "[]")
-        except (TypeError, ValueError):
-            return default
-        return value if isinstance(value, type(default)) else default
-
-    def _row(self, row: Any) -> NativeHistory:
-        return NativeHistory(
-            conversation_key=row["conversation_key"],
-            conversation_id=row["conversation_id"],
-            account_id=row["account_id"] or "",
-            history_ids=self._loads(row["history_ids"], []),
-            covered=self._loads(row["covered"], []),
-            prompt_tokens=int(row["prompt_tokens"] or 0),
-            needs_rebase=bool(row["needs_rebase"]),
-            updated_at=int(row["updated_at"] or 0),
-        )
-
-    def get(
-        self, key: str, conversation_id: str = ""
-    ) -> Optional[NativeHistory]:
-        if not key:
-            return None
-        with self.db.read() as conn:
-            if conversation_id:
-                row = conn.execute(
-                    "SELECT * FROM native_history WHERE conversation_key = ? "
-                    "AND conversation_id = ?",
-                    (key, conversation_id),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT * FROM native_history WHERE conversation_key = ? "
-                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-                    (key,),
-                ).fetchone()
-        return self._row(row) if row is not None else None
-
-    def list(self, key: str) -> list[NativeHistory]:
-        """同一 key 下的所有上游会话，最近更新的在前。"""
-
-        if not key:
-            return []
-        with self.db.read() as conn:
-            rows = conn.execute(
-                "SELECT * FROM native_history WHERE conversation_key = ? "
-                "ORDER BY updated_at DESC, rowid DESC",
-                (key,),
-            ).fetchall()
-        return [self._row(row) for row in rows]
-
-    def record(
-        self,
-        key: str,
-        conversation_id: str,
-        account_id: str,
-        history_ids: Iterable[str],
-        messages: Iterable[Mapping[str, Any]],
-    ) -> None:
-        """轮次成功后更新这一条上游会话；其它分支的行原样保留。"""
-
-        if not key or not conversation_id:
-            return
-        added = [str(item) for item in history_ids if item]
-        with self.db.tx() as conn:
-            row = conn.execute(
-                "SELECT history_ids FROM native_history WHERE conversation_key = ? "
-                "AND conversation_id = ?",
-                (key, conversation_id),
-            ).fetchone()
-            ids = self._loads(row["history_ids"], []) if row is not None else []
-            for item in added:
-                if item not in ids:
-                    ids.append(item)
-            covered = [
-                message_fingerprint(message)
-                for message in messages
-                if isinstance(message, Mapping)
-            ]
-            conn.execute(
-                "INSERT INTO native_history(conversation_key, conversation_id, "
-                "account_id, history_ids, covered, updated_at) "
-                "VALUES(?,?,?,?,?,?) ON CONFLICT(conversation_key, conversation_id) "
-                "DO UPDATE SET account_id=excluded.account_id, "
-                "history_ids=excluded.history_ids, covered=excluded.covered, "
-                "needs_rebase=0, updated_at=excluded.updated_at",
-                (
-                    key,
-                    conversation_id,
-                    account_id,
-                    json.dumps(ids, ensure_ascii=False),
-                    json.dumps(covered, ensure_ascii=False),
-                    int(time.time()),
-                ),
-            )
-            conn.execute(
-                "DELETE FROM native_history WHERE conversation_key = ? AND "
-                "conversation_id NOT IN (SELECT conversation_id FROM native_history "
-                "WHERE conversation_key = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
-                (key, key, self.SLOT_LIMIT),
-            )
-
-    def set_prompt_tokens(
-        self, key: str, conversation_id: str, prompt_tokens: int
-    ) -> None:
-        """记下这一轮上游实测的输入 token，下一轮据此判断要不要重建会话。"""
-
-        if not key or not conversation_id or prompt_tokens <= 0:
-            return
-        with self.db.tx() as conn:
-            conn.execute(
-                "UPDATE native_history SET prompt_tokens = ?, updated_at = ? "
-                "WHERE conversation_key = ? AND conversation_id = ?",
-                (int(prompt_tokens), int(time.time()), key, conversation_id),
-            )
-
-    def mark_rebase(self, key: str, conversation_id: str) -> None:
-        """上一轮原生返空轮：下一轮不要再续接，直接整段重放。"""
-
-        if not key or not conversation_id:
-            return
-        with self.db.tx() as conn:
-            conn.execute(
-                "UPDATE native_history SET needs_rebase = 1, updated_at = ? "
-                "WHERE conversation_key = ? AND conversation_id = ?",
-                (int(time.time()), key, conversation_id),
-            )
-
-    def clear(self, key: str, conversation_id: str = "") -> None:
-        if not key:
-            return
-        with self.db.tx() as conn:
-            if conversation_id:
-                conn.execute(
-                    "DELETE FROM native_history WHERE conversation_key = ? "
-                    "AND conversation_id = ?",
-                    (key, conversation_id),
-                )
-            else:
-                conn.execute(
-                    "DELETE FROM native_history WHERE conversation_key = ?", (key,)
-                )
-
-    def prune(self, ttl: int = 7 * 86400) -> None:
-        with self.db.tx() as conn:
-            conn.execute(
-                "DELETE FROM native_history WHERE updated_at < ?",
-                (int(time.time()) - max(3600, int(ttl)),),
-            )
 
 
 def builtin_subagent_pending(pending: Iterable[Mapping[str, Any]]) -> bool:

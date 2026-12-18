@@ -170,3 +170,51 @@ def test_failed_round_does_not_block_settlement() -> None:
 
     asyncio.run(run())
     assert seen == [("r1", 80, 0.1)]
+
+
+def test_billing_defaults_and_poll_interval_follow_settings() -> None:
+    from app.config import Config
+
+    assert Config.__dataclass_fields__["billing_window_seconds"].default == 60
+    assert Config.__dataclass_fields__["billing_scan_seconds"].default == 5
+    tracker = NativeBillingTracker(
+        _poll_fetch,
+        lambda request_id, cached, credits, estimated=False: None,
+    )
+    assert tracker.poll_interval == 5.0
+    assert tracker.poll_timeout == 60.0
+
+
+def test_poll_interval_provider_queries_upstream_until_window() -> None:
+    """每 N 秒查一次上游；窗口内一直没账单就按估算落账。"""
+
+    calls = 0
+    seen: list[tuple[str, int, float, bool]] = []
+
+    async def fetch(token: str, session_id: str):
+        nonlocal calls
+        calls += 1
+        return {"input_tokens": 0, "cached_tokens": 0, "credits": 0.0}
+
+    tracker = NativeBillingTracker(
+        fetch,
+        lambda request_id, cached, credits, estimated=False: seen.append(
+            (request_id, cached, credits, estimated)
+        ),
+        poll_interval=999,
+        poll_timeout=999,
+        settle_grace=999,
+        poll_interval_provider=lambda: 0.01,
+        timeout_provider=lambda: 0.08,
+        estimate=lambda account_id, prompt, model: (int(prompt * 0.9), 1.0),
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1", "account-1", "model-1")
+        await tracker.after("session", "r1", 1000)
+        await asyncio.sleep(0.25)
+        await tracker.close()
+
+    asyncio.run(run())
+    assert calls >= 2
+    assert seen == [("r1", 900, 1.0, True)]

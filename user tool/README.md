@@ -26,7 +26,7 @@ start_login.bat "http://127.0.0.1:18792" "面板生成的导入码"
 
 助手会：
 
-1. 在 `%LOCALAPPDATA%\TraeMouth\auth-profiles` 创建全新 Chrome/Edge profile
+1. 在 `%LOCALAPPDATA%\TraeMouth\auth-profiles` 创建全新 Chrome profile（未安装 Chrome 时用系统默认浏览器，不隔离 profile）
 2. 直接打开 `https://www.trae.cn/authorization`（只有一个浏览器窗口）
 3. 监听 `127.0.0.1:<随机端口>/authorize`
 4. 把回调参数和设备信息提交到中转站
@@ -45,7 +45,7 @@ start_login.bat "http://127.0.0.1:18792" "导入码" --import-local
 | 参数 | 说明 |
 |---|---|
 | `--no-browser` | 不自动打开浏览器，手动访问助手本地页面 |
-| `--browser chrome\|edge` | 指定浏览器 |
+| `--browser chrome` | 指定浏览器：`chrome` 或默认 `auto`，两者都优先 Chrome 独立实例；未安装 Chrome 时用系统默认浏览器 |
 | `--profile-dir <dir>` | 复用指定 profile 目录 |
 | `--keep-profile` | 成功后保留临时 profile |
 | `--code-file <file>` | 从指定文件读取导入码 |

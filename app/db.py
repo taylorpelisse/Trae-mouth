@@ -213,7 +213,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_key ON usage_events(api_key_id, created_at 
 CREATE INDEX IF NOT EXISTS idx_usage_account ON usage_events(account_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_events(model, created_at DESC);
 
--- 每日用量汇总：调用日志只保留最近 2000 条，趋势和收支不能依赖它，
+-- 每日用量汇总：调用日志只保留最近 10000 条，趋势和收支不能依赖它，
 -- 否则高频使用一天就会把前几天甚至当天早上的数据挤掉。
 CREATE TABLE IF NOT EXISTS usage_daily (
     day TEXT PRIMARY KEY,
@@ -289,19 +289,13 @@ CREATE TABLE IF NOT EXISTS native_sessions (
     request_seq INTEGER NOT NULL DEFAULT 1,
     pending TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL,
-    PRIMARY KEY (conversation_key, conversation_id)
-);
-
--- 原生通道的服务端历史续聊：会话 id、已收到的 history_id、以及这些历史
--- 覆盖到下游消息的哪一条（指纹），下一轮据此判断能否只发增量。
--- 同样按上游会话分行，续接时选前缀匹配最长的那一条。
-CREATE TABLE IF NOT EXISTS native_history (
-    conversation_key TEXT NOT NULL,
-    conversation_id TEXT NOT NULL,
-    account_id TEXT NOT NULL DEFAULT '',
+    protocol TEXT NOT NULL DEFAULT 'v3',
+    context_id TEXT NOT NULL DEFAULT '',
+    user_message_id TEXT NOT NULL DEFAULT '',
     history_ids TEXT NOT NULL DEFAULT '[]',
-    covered TEXT NOT NULL DEFAULT '[]',
-    updated_at INTEGER NOT NULL,
+    histories TEXT NOT NULL DEFAULT '[]',
+    auto_results TEXT NOT NULL DEFAULT '[]',
+    after_compaction INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (conversation_key, conversation_id)
 );
 
@@ -507,7 +501,7 @@ class Database:
         """
 
         stale = []
-        for table in ("native_sessions", "native_history"):
+        for table in ("native_sessions",):
             info = conn.execute(f"PRAGMA table_info({table})").fetchall()
             if not info:
                 continue
@@ -525,11 +519,6 @@ class Database:
                 "native_sessions",
                 "conversation_key, conversation_id, task_id, agent_run_id, "
                 "account_id, request_seq, pending, updated_at",
-            ),
-            (
-                "native_history",
-                "conversation_key, conversation_id, account_id, history_ids, "
-                "covered, updated_at",
             ),
         ):
             if table not in stale:
@@ -563,12 +552,15 @@ class Database:
                 ("credit_balance", CREDIT_COLUMNS),
                 ("response_history", {"api_key_id": "TEXT NOT NULL DEFAULT ''"}),
                 (
-                    "native_history",
+                    "native_sessions",
                     {
-                        # 上一轮上游实测 prompt token，用来自动触发历史重建
-                        "prompt_tokens": "INTEGER NOT NULL DEFAULT 0",
-                        # 上一轮原生返空轮：下一轮强制重建，不再续接
-                        "needs_rebase": "INTEGER NOT NULL DEFAULT 0",
+                        "protocol": "TEXT NOT NULL DEFAULT 'v3'",
+                        "context_id": "TEXT NOT NULL DEFAULT ''",
+                        "user_message_id": "TEXT NOT NULL DEFAULT ''",
+                        "history_ids": "TEXT NOT NULL DEFAULT '[]'",
+                        "histories": "TEXT NOT NULL DEFAULT '[]'",
+                        "auto_results": "TEXT NOT NULL DEFAULT '[]'",
+                        "after_compaction": "INTEGER NOT NULL DEFAULT 0",
                     },
                 ),
             ):
@@ -641,8 +633,6 @@ class Database:
         return row["value"] if row else default
 
     def set_setting(self, key: str, value: str) -> None:
-        import time
-
         now = int(time.time())
         with self.tx() as conn:
             conn.execute(

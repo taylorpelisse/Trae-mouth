@@ -88,6 +88,22 @@ def test_admin_console_read_endpoints(config) -> None:
             app.state.config.history_max_messages
         )
         assert settings["settings"]["native_retries"] == app.state.config.native_retries
+        assert settings["settings"]["native_v5"] is False
+        patched = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={"values": {"native_v5": True}},
+        )
+        assert patched.status_code == 200
+        assert app.state.config.native_v5 is True
+        assert patched.json()["settings"]["native_v5"] is True
+        patched = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={"values": {"native_v5": False}},
+        )
+        assert patched.status_code == 200
+        assert app.state.config.native_v5 is False
         patched = client.patch(
             "/admin/api/settings",
             headers=headers,
@@ -112,6 +128,58 @@ def test_admin_console_read_endpoints(config) -> None:
         assert patched.status_code == 200, patched.text
         assert patched.json()["changed"] == ["default_concurrency"]
         assert app.state.config.default_concurrency == 3
+
+        # history_max_chars=0 表示按模型上下文自动计算，不能被夹成 10000
+        patched = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={"values": {"history_max_chars": 0}},
+        )
+        assert patched.status_code == 200, patched.text
+        assert app.state.config.history_max_chars == 0
+        assert patched.json()["settings"]["history_max_chars"] == 0
+        # clamp 后的值要写回持久化，不能把原始越界值存进去
+        patched = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={"values": {"max_request_bytes": 100}},
+        )
+        assert patched.status_code == 200, patched.text
+        assert app.state.config.max_request_bytes == 1024
+        assert app.state.db.get_setting("config:max_request_bytes") == "1024"
+        assert patched.json()["settings"]["max_request_bytes"] == 1024
+        # Remote / Work 模型列表开关需要进入持久化键表
+        patched = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={
+                "values": {
+                    "models_list_remote": True,
+                    "models_list_work": True,
+                }
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        assert app.state.db.get_setting("config:models_list_remote") == "true"
+        assert app.state.db.get_setting("config:models_list_work") == "true"
+        from app.main import PERSISTED_SETTING_KEYS
+
+        assert "models_list_remote" in PERSISTED_SETTING_KEYS
+        assert "models_list_work" in PERSISTED_SETTING_KEYS
+        # 非法签到时刻必须在任何配置变更前拒绝
+        before_timeout = app.state.config.first_token_timeout
+        rejected = client.patch(
+            "/admin/api/settings",
+            headers=headers,
+            json={
+                "values": {
+                    "first_token_timeout": 123,
+                    "checkin_auto_time": "",
+                }
+            },
+        )
+        assert rejected.status_code == 400
+        assert app.state.config.first_token_timeout == before_timeout
 
         patched = client.patch(
             "/admin/api/settings",
@@ -220,47 +288,124 @@ def test_settings_reject_non_numeric_values(config) -> None:
         assert client.app.state.config.first_token_timeout == before
 
 
-def test_compact_toggles_persist(config) -> None:
-    """AI 总结压缩 / 压缩提示两个开关必须落库，重启后仍然生效。"""
-    client = TestClient(
-        create_app(
-            config,
-            transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+def _playground_client(config, content: bytes):
+    """文本通道夹具：记录上游请求的路径和授权头，用来确认没有走 /v1 接口。"""
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            {
+                "path": request.url.path,
+                "authorization": request.headers.get("authorization", ""),
+            }
         )
+        if request.url.path.endswith("/llm_raw_chat"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=content,
+            )
+        return httpx.Response(500, text="unexpected request")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    return app, TestClient(app), seen
+
+
+def test_playground_sends_with_the_chosen_account_token(config) -> None:
+    """测试台直接用所选账号的令牌发上游，不经过网关的 /v1 接口。"""
+
+    content = sse(
+        ("output", {"response": "pong"}),
+        ("token_usage", {"prompt_tokens": 3, "completion_tokens": 1}),
+        ("done", {"finish_reason": "stop"}),
     )
+    config.api_key = ""  # 没有任何 API key，测试台照样能用
+    app, client, seen = _playground_client(config, content)
     with client:
         headers = setup_admin(client)
-        response = client.patch(
-            "/admin/api/settings",
+        account_id = prepare(app, client)
+        response = client.post(
+            "/admin/api/playground/chat",
             headers=headers,
             json={
-                "values": {
-                    "native_compact_summary": True,
-                    "native_compact_notice": True,
-                }
+                "model": "ide-test-model",
+                "message": "ping",
+                "account_id": account_id,
+                "one_m": False,
+                "stream": False,
             },
         )
         assert response.status_code == 200, response.text
-        cfg = client.app.state.config
-        assert cfg.native_compact_summary is True
-        assert cfg.native_compact_notice is True
-        # 落库的是 JSON 字面量（true / false）
-        assert json.loads(
-            client.app.state.db.get_setting("config:native_compact_summary")
-        ) is True
-        assert json.loads(
-            client.app.state.db.get_setting("config:native_compact_notice")
-        ) is True
-        # GET 必须回显，否则页面刷新后开关会显示回关
-        listed = client.get("/admin/api/settings", headers=headers).json()
-        assert listed["settings"]["native_compact_summary"] is True
-        assert listed["settings"]["native_compact_notice"] is True
-        assert listed["settings"]["models_list_ide"] is True
-        assert listed["settings"]["models_list_solo"] is True
+        assert response.json()["content"] == "pong"
 
-        # 模拟重启：内存回到默认，再按持久化设置回填
-        cfg.native_compact_summary = False
-        cfg.native_compact_notice = False
-        _apply_persisted_settings(cfg, client.app.state.db)
-        assert cfg.native_compact_summary is True
-        assert cfg.native_compact_notice is True
+        # 上游收到的是这个账号自己的令牌，请求打在 llm_raw_chat 上
+        assert [item["path"] for item in seen] and all(
+            item["path"].endswith("/llm_raw_chat") for item in seen
+        )
+        secrets = app.state.accounts.get_secrets(account_id)
+        assert seen[0]["authorization"] == f"Cloud-IDE-JWT {secrets.token}"
+
+
+def test_playground_requires_an_account(config) -> None:
+    """不带账号的测试请求直接拒绝：不知道测的是谁。"""
+
+    app, client, seen = _playground_client(config, b"")
+    with client:
+        headers = setup_admin(client)
+        prepare(app, client)
+        response = client.post(
+            "/admin/api/playground/chat",
+            headers=headers,
+            json={"model": "ide-test-model", "message": "ping", "one_m": False},
+        )
+        assert response.status_code == 400, response.text
+        assert "account_id" in response.text
+        assert seen == []
+
+
+def test_playground_unknown_account_hits_no_upstream(config) -> None:
+    """账号不存在时直接 404，不会换到别的账号上发请求。"""
+
+    app, client, seen = _playground_client(config, b"")
+    with client:
+        headers = setup_admin(client)
+        prepare(app, client)
+        response = client.post(
+            "/admin/api/playground/chat",
+            headers=headers,
+            json={
+                "model": "ide-test-model",
+                "message": "ping",
+                "account_id": "missing-account",
+                "one_m": False,
+            },
+        )
+        assert response.status_code == 404, response.text
+        assert seen == []
+
+
+def test_playground_reports_upstream_error_code(config) -> None:
+    """上游 4011 原样带回错误码，测试台据此显示归因说明。"""
+
+    content = sse(
+        ("error", {"code": 4011, "message": "exceeded the rate limit"}),
+        ("done", {"finish_reason": "stop"}),
+    )
+    app, client, _seen = _playground_client(config, content)
+    with client:
+        headers = setup_admin(client)
+        account_id = prepare(app, client)
+        response = client.post(
+            "/admin/api/playground/chat",
+            headers=headers,
+            json={
+                "model": "ide-test-model",
+                "message": "ping",
+                "account_id": account_id,
+                "one_m": False,
+                "stream": False,
+            },
+        )
+        assert response.status_code == 502, response.text
+        assert "4011" in response.text

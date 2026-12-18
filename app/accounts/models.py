@@ -283,20 +283,26 @@ class ImportedAccount:
 
 
 def new_machine_id() -> str:
-    return secrets.token_hex(16)
+    # 官方客户端 ICUBE_MACHINE_ID 是 64 位 hex
+    return secrets.token_hex(32)
 
 
 def new_device_id() -> str:
-    return str(random.randint(10**18, 10**19 - 1))
+    # 官方 AHA 设备号是 16 位十进制数字（如 1747549186436836）
+    return str(random.randint(10**15, 10**16 - 1))
 
 
 def new_web_id() -> str:
     return str(random.randint(10**17, 10**18 - 1))
 
 
-def new_device_name() -> str:
+def new_device_name(manufacturer: str = "") -> str:
+    # 官方主机名风格：品牌前缀 + 5 位字母数字（如 LENOVO-2022C）
+    prefix = (str(manufacturer or "").split() or ["DESKTOP"])[0].upper()
+    prefix = "".join(ch for ch in prefix if ch.isalnum()) or "DESKTOP"
     alphabet = string.ascii_uppercase + string.digits
-    return "DESKTOP-" + "".join(secrets.choice(alphabet) for _ in range(7))
+    suffix = "".join(secrets.choice(alphabet) for _ in range(5))
+    return f"{prefix}-{suffix}"
 
 
 def generate_keypair() -> tuple[str, str]:
@@ -327,7 +333,7 @@ def build_device(
     *,
     app_version: str = "0.1.7",
     ide_version: str = "3.4.30",
-    ide_version_code: str = "20260212",
+    ide_version_code: str = "20261216",
     web_id: str = "",
     brand: str = "",
 ) -> DeviceProfile:
@@ -344,7 +350,7 @@ def build_device(
         ide_version=ide_version,
         ide_version_code=ide_version_code,
         web_id=web_id,
-        device_name=new_device_name(),
+        device_name=new_device_name(spec.manufacturer),
         device_model=spec.model,
         device_manufacturer=spec.manufacturer,
         cpu_manufacturer=spec.cpu_manufacturer,
@@ -374,7 +380,7 @@ def normalize_device(
     *,
     app_version: str = "0.1.7",
     ide_version: str = "3.4.30",
-    ide_version_code: str = "20260212",
+    ide_version_code: str = "20261216",
 ) -> DeviceProfile:
     device = DeviceProfile.from_dict(data)
     if not device.machine_id:
@@ -390,7 +396,7 @@ def normalize_device(
         device.device_model = device.brand
 
     if not device.device_name:
-        device.device_name = new_device_name()
+        device.device_name = new_device_name(spec.manufacturer)
     if not device.device_manufacturer:
         device.device_manufacturer = spec.manufacturer
     if not device.cpu:

@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { apiGet, API_BASE } from "../lib/api";
+import { explainError } from "../lib/error-codes";
 import type { Account, AdminModel } from "../lib/types";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -48,7 +49,7 @@ type TestJob = {
 
 const TESTS: Array<{ key: TestKey; label: string; hint: string }> = [
   { key: "chat", label: "基础对话", hint: "固定短消息，检查是否有正常文本回复" },
-  { key: "tool", label: "工具调用", hint: "注入无参测试工具，检查是否产生 tool_call" },
+  { key: "tool", label: "工具调用", hint: "在该账号的原生工具通道上注入无参测试工具，检查是否产生 tool_call" },
   { key: "one_m", label: "1M 上下文", hint: "检查账号是否支持 1M 配置" },
 ];
 
@@ -65,6 +66,23 @@ function csrfToken(): string {
 
 function accountName(account: Account): string {
   return account.label || account.username || account.id;
+}
+
+const ACCOUNT_STATUS_LABELS: Record<string, string> = {
+  active: "正常",
+  cooldown: "异常",
+  relogin_required: "失效",
+  invalid: "失效",
+  disabled: "停用",
+};
+
+function accountStatusLabel(status: string): string {
+  return ACCOUNT_STATUS_LABELS[status] || status;
+}
+
+// 上游业务码的归因说明由 lib/error-codes 统一维护，测试台和账号状态共用同一套码表。
+function explainTestError(message: string): string {
+  return explainError(message);
 }
 
 function StatusBadge({ status }: { status: JobStatus }) {
@@ -164,6 +182,19 @@ async function runOne(
         const result = data.result as Record<string, unknown>;
         if (!content && typeof result.content === "string") {
           content = result.content;
+        }
+        // 原生通道的汇总结果也带 tool_calls，合并进来避免只依赖增量事件
+        if (Array.isArray(result.tool_calls)) {
+          result.tool_calls.forEach((item, index) => {
+            if (!item || typeof item !== "object") return;
+            const call = item as Record<string, unknown>;
+            const current = calls[index] ?? {};
+            if (typeof call.name === "string" && call.name) current.name = call.name;
+            if (typeof call.arguments === "string") {
+              current.arguments = call.arguments;
+            }
+            calls[index] = current;
+          });
         }
       }
     }
@@ -331,10 +362,16 @@ export function PlaygroundPage() {
               : error instanceof Error
                 ? error.message
                 : "请求失败";
+          // 失败原因后附上归因说明，方便直接判断是账号、设备还是模型的问题
+          const explanation = explainTestError(message);
           setJobs((current) =>
             current.map((item) =>
               item.id === job.id
-                ? { ...item, status: "fail", error: message }
+                ? {
+                    ...item,
+                    status: "fail",
+                    error: explanation ? `${message}｜${explanation}` : message,
+                  }
                 : item,
             ),
           );
@@ -366,7 +403,7 @@ export function PlaygroundPage() {
     <>
       <PageHeader
         title="测试台"
-        description="批量验证账号的对话、工具和 1M 可用性；固定测试内容，不接收自由输入"
+        description="直接用所选账号向上游发消息，验证对话、工具和 1M 可用性；不经过网关接口，不换号"
         actions={
           running ? (
             <Button variant="outline" onClick={stop}>
@@ -479,7 +516,7 @@ export function PlaygroundPage() {
                     <Badge
                       variant={account.status === "active" ? "success" : "muted"}
                     >
-                      {account.status}
+                      {accountStatusLabel(account.status)}
                     </Badge>
                   </label>
                 ))}

@@ -151,6 +151,10 @@ class Config:
     models_list_work: bool = False
     # 原生工具通道默认开启；原生不可用时自动回退提示词桥接
     native_tools: bool = True
+    # 原生 V5 协议（/api/agent/v5/generate）：独立开关，默认关闭；
+    # 开启后工具优先走 V5 增量通道，约 900k token 内支持原生工具与续接，
+    # 更高上下文或不可用时回退 V3。
+    native_v5: bool = False
     # 原生 agent 通道单账号的最小发起间隔。默认不等待：真实客户端没有这个
     # 间隔，实测约 2900 次原生请求从未触发上游 4011 突发限流；真撞上了由
     # native_retries 重试兜底，而不是让所有请求提前排队。需要保守时可调大。
@@ -158,36 +162,24 @@ class Config:
     # 原生通道瞬时失败（连接错误、5xx、4011）的重试次数；0 表示不重试。
     # 只重试还没向下游产出任何内容的那一段，避免重复生成。
     native_retries: int = 3
-    # 原生通道参数生成期间先下发调用头（工具名 + 空参数），避免客户端在
-    # 这段时间完全空白、看起来像卡在思考。参数被截断时这一轮会按错误收尾，
-    # 不会静默执行空参数。
-    native_early_tool_header: bool = True
+    # 原生通道参数生成期间是否先下发调用头（工具名 + 空参数）。默认关闭：
+    # 参数要等整轮结束才整段补发，提前发的头会让客户端拿着空参数去执行
+    # 工具；原生工具不支持增量，调用闭环（参数收齐）后才一次性下发。
+    native_early_tool_header: bool = False
     # 历史预算占模型输入上限（prompt_max_tokens，缺失时退回 max_context）
     # 的比例。0 = 不主动裁剪，交给上游决定。
-    native_history_ratio: float = 0.875
+    native_history_ratio: float = 1.0
     text_history_ratio: float = 0.875
     # 原生历史字符硬顶。0 = 按上面的比例自动计算；显式设置时取更小的那个。
     native_history_chars: int = 0
-    # 原生通道的服务端历史续聊：会话 id 固定、下一轮只发新消息 + history_id_list。
-    # 默认关闭；实测通过前不要默认开启。
-    native_server_history: bool = False
-    # 工具结果之后夹带用户输入时，不再整段重放，而是引用服务端历史、只发
-    # 「工具结果 + 追加输入」。依赖 native_server_history；关掉即恢复整段重放。
-    native_followup_history: bool = True
-    # 服务端会话闲置超过这么多秒就不再续接，按新会话重放。新任务复用同一句
-    # 开场时，旧会话可能被误判成同一条（实测闲置 8 小时后串到上一个任务）；
-    # 24 小时以内仍然支持隔夜续聊。0 表示不做时间限制。
+    # 原生任务状态（待回灌的工具调用）闲置上限（秒）：超过后不再续接 commit，
+    # 按新任务整段重放。0 表示不做时间限制。
     native_history_ttl: int = 24 * 3600
-    # 上下文接近上限时先用模型总结成要点、再新建会话继续，替代直接截断。
-    # 触发线提前到 0.85，避免撞上游自己的压缩线。
-    native_compact_summary: bool = False
-    # 压缩/裁切期间给客户端发一条 reasoning 提示（不进正文、不进历史）。
-    native_compact_notice: bool = False
     first_token_timeout: int = 60
     # 账单结算窗口：原生轮询与文本补查的总等待秒数，超过仍无账单就按估算落账
-    billing_window_seconds: int = 90
-    # 后台扫描间隔：多久扫一次长期未结算的成功请求并估算
-    billing_scan_seconds: int = 60
+    billing_window_seconds: int = 60
+    # 轮询间隔：每隔多久查询一次上游是否有真实账单（也是兜底估算扫描间隔）
+    billing_scan_seconds: int = 5
     stream_heartbeat: int = 15
     conversation_affinity_ttl: int = 7 * 86400
     account_failover_limit: int = 2
@@ -225,24 +217,21 @@ class Config:
 
     trae_auth_host: str = "https://api.trae.cn"
     trae_client_id: str = "ono9krqynydwx5"
-    trae_auth_url: str = "https://www.trae.cn/authorization"
     trae_web_origin: str = "https://solo.trae.cn"
     model_gateway: str = "https://trae-api-cn.mchost.guru"
     web_api_base: str = "https://trae-api-cn.mchost.guru/api/remote/v1"
     # 用量账单接口独立域名：流式事件不报缓存命中，只能从这里回查
     usage_api_host: str = "https://api5-normal.mchost.guru"
-    login_plugin_version: str = "2.3.24254"
     login_app_version: str = "0.1.7"
     native_app_version: str = "2.3.113839"
     ide_version: str = "3.4.30"
     # 版本码按通道分开：上游把 VersionCode 当模型配置的分区键，
     # chat_v3 与 solo_agent 各一套，填成别的通道的值就是
     # 4001 config item is empty。web 通道没有版本码，填 0 表示不发。
-    # 20260212 虽然客户端在用，但上游 chat_v3 分区里没有 __max（1M）变体，
-    # 而网关 prefer_max=True 会优先选 __max，结果一律 4023 model unknown；
-    # 20261118 的目录才包含 1M 变体，所以 IDE / solo 都先锁 20261118。
-    ide_version_code: str = "20261118"
-    solo_version_code: str = "20261118"
+    # 20261118 的 solo_agent 分区缺少 deepseek-v4.1-flash-1214；
+    # 20261216 的目录包含 1214 与现有 1M 变体，IDE / solo 默认锁 20261216。
+    ide_version_code: str = "20261216"
+    solo_version_code: str = "20261216"
     remote_version_code: str = "0"
     work_version_code: str = "0"
 
@@ -301,36 +290,27 @@ class Config:
             models_list_remote=_env_bool("TRAE_MOUTH_MODELS_REMOTE", False),
             models_list_work=_env_bool("TRAE_MOUTH_MODELS_WORK", False),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),
+            native_v5=_env_bool("TRAE_MOUTH_NATIVE_V5", False),
             native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
             native_retries=_env_int("TRAE_MOUTH_NATIVE_RETRIES", 3),
             native_early_tool_header=_env_bool(
-                "TRAE_MOUTH_NATIVE_EARLY_TOOL_HEADER", True
+                "TRAE_MOUTH_NATIVE_EARLY_TOOL_HEADER", False
             ),
             native_history_chars=_env_int(
                 "TRAE_MOUTH_NATIVE_HISTORY_CHARS", 0
             ),
             native_history_ratio=_env_float(
-                "TRAE_MOUTH_NATIVE_HISTORY_RATIO", 0.875
+                "TRAE_MOUTH_NATIVE_HISTORY_RATIO", 1.0
             ),
             text_history_ratio=_env_float(
                 "TRAE_MOUTH_TEXT_HISTORY_RATIO", 0.875
             ),
-            native_server_history=_env_bool("TRAE_MOUTH_NATIVE_SERVER_HISTORY", False),
-            native_followup_history=_env_bool(
-                "TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY", True
-            ),
             native_history_ttl=_env_int(
                 "TRAE_MOUTH_NATIVE_HISTORY_TTL", 24 * 3600
             ),
-            native_compact_summary=_env_bool(
-                "TRAE_MOUTH_NATIVE_COMPACT_SUMMARY", False
-            ),
-            native_compact_notice=_env_bool(
-                "TRAE_MOUTH_NATIVE_COMPACT_NOTICE", False
-            ),
             first_token_timeout=_env_int("TRAE_MOUTH_FIRST_TOKEN_TIMEOUT", 60),
-            billing_window_seconds=_env_int("TRAE_MOUTH_BILLING_WINDOW", 90),
-            billing_scan_seconds=_env_int("TRAE_MOUTH_BILLING_SCAN", 60),
+            billing_window_seconds=_env_int("TRAE_MOUTH_BILLING_WINDOW", 60),
+            billing_scan_seconds=_env_int("TRAE_MOUTH_BILLING_SCAN", 5),
             stream_heartbeat=_env_int("TRAE_MOUTH_STREAM_HEARTBEAT", 15),
             conversation_affinity_ttl=_env_int(
                 "TRAE_MOUTH_CONVERSATION_AFFINITY_TTL", 7 * 86400
@@ -360,9 +340,6 @@ class Config:
             ),
             trae_auth_host=_env("TRAE_AUTH_HOST", "https://api.trae.cn"),
             trae_client_id=_env("TRAE_CLIENT_ID", "ono9krqynydwx5"),
-            trae_auth_url=_env(
-                "TRAE_AUTH_URL", "https://www.trae.cn/authorization"
-            ),
             trae_web_origin=_env("TRAE_WEB_ORIGIN", "https://solo.trae.cn"),
             model_gateway=_env(
                 "TRAE_MODEL_GATEWAY", "https://trae-api-cn.mchost.guru"
@@ -374,12 +351,11 @@ class Config:
             usage_api_host=_env(
                 "TRAE_USAGE_API_HOST", "https://api5-normal.mchost.guru"
             ),
-            login_plugin_version=_env("TRAE_LOGIN_PLUGIN_VERSION", "2.3.24254"),
             login_app_version=_env("TRAE_LOGIN_APP_VERSION", "0.1.7"),
             native_app_version=_env("TRAE_NATIVE_APP_VERSION", "2.3.113839"),
             ide_version=_env("TRAE_IDE_VERSION", "3.4.30"),
-            ide_version_code=_env("TRAE_IDE_VERSION_CODE", "20261118"),
-            solo_version_code=_env("TRAE_SOLO_VERSION_CODE", "20261118"),
+            ide_version_code=_env("TRAE_IDE_VERSION_CODE", "20261216"),
+            solo_version_code=_env("TRAE_SOLO_VERSION_CODE", "20261216"),
             remote_version_code=_env("TRAE_REMOTE_VERSION_CODE", "0"),
             work_version_code=_env("TRAE_WORK_VERSION_CODE", "0"),
             public_base_url=_env("TRAE_MOUTH_PUBLIC_BASE_URL").rstrip("/"),

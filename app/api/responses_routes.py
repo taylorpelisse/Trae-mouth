@@ -718,6 +718,16 @@ def encode_result(
                 ],
             }
         )
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        output.insert(
+            0,
+            {
+                "id": _new_id("rs_"),
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": reasoning}],
+            },
+        )
     for call in _function_calls(message):
         output.append(_call_item(call, call["name"] in custom_tools))
     status, incomplete = _status(str(choice.get("finish_reason") or "stop"))
@@ -810,6 +820,10 @@ class ResponsesStreamEncoder:
         self.text_item_id = ""
         self.text_opened = False
         self.text_index = -1
+        self.reasoning = ""
+        self.reasoning_item_id = ""
+        self.reasoning_opened = False
+        self.reasoning_index = -1
         self.output: list[tuple[str, Any]] = []
         self.tools: dict[Any, dict[str, Any]] = {}
         self.finish_reason = ""
@@ -896,6 +910,51 @@ class ResponsesStreamEncoder:
                 },
             )
         )
+
+    def _feed_reasoning(self, text: str) -> list[str]:
+        out: list[str] = []
+        if not self.reasoning_opened:
+            self.reasoning_opened = True
+            self.reasoning_item_id = _new_id("rs_")
+            self.reasoning_index = len(self.output)
+            self.output.append(("reasoning", None))
+            out.append(
+                self._event(
+                    "response.output_item.added",
+                    {
+                        "output_index": self.reasoning_index,
+                        "item": {
+                            "id": self.reasoning_item_id,
+                            "type": "reasoning",
+                            "summary": [],
+                        },
+                    },
+                )
+            )
+            out.append(
+                self._event(
+                    "response.reasoning_summary_part.added",
+                    {
+                        "item_id": self.reasoning_item_id,
+                        "output_index": self.reasoning_index,
+                        "summary_index": 0,
+                        "part": {"type": "summary_text", "text": ""},
+                    },
+                )
+            )
+        self.reasoning += text
+        out.append(
+            self._event(
+                "response.reasoning_summary_text.delta",
+                {
+                    "item_id": self.reasoning_item_id,
+                    "output_index": self.reasoning_index,
+                    "summary_index": 0,
+                    "delta": text,
+                },
+            )
+        )
+        return out
 
     def _feed_text(self, text: str) -> list[str]:
         if self.max_output_tokens and self.output_tokens >= self.max_output_tokens:
@@ -1056,6 +1115,9 @@ class ResponsesStreamEncoder:
                 continue
             delta = choice.get("delta")
             delta = delta if isinstance(delta, Mapping) else {}
+            reasoning = delta.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                out.extend(self._feed_reasoning(reasoning))
             text = delta.get("content")
             if isinstance(text, str) and text:
                 out.extend(self._feed_text(text))
@@ -1074,6 +1136,44 @@ class ResponsesStreamEncoder:
         out: list[str] = []
         output: list[dict[str, Any]] = []
         for kind, key in self.output:
+            if kind == "reasoning":
+                item = {
+                    "id": self.reasoning_item_id,
+                    "type": "reasoning",
+                    "summary": [
+                        {"type": "summary_text", "text": self.reasoning}
+                    ],
+                }
+                out.append(
+                    self._event(
+                        "response.reasoning_summary_text.done",
+                        {
+                            "item_id": self.reasoning_item_id,
+                            "output_index": self.reasoning_index,
+                            "summary_index": 0,
+                            "text": self.reasoning,
+                        },
+                    )
+                )
+                out.append(
+                    self._event(
+                        "response.reasoning_summary_part.done",
+                        {
+                            "item_id": self.reasoning_item_id,
+                            "output_index": self.reasoning_index,
+                            "summary_index": 0,
+                            "part": {"type": "summary_text", "text": self.reasoning},
+                        },
+                    )
+                )
+                out.append(
+                    self._event(
+                        "response.output_item.done",
+                        {"output_index": self.reasoning_index, "item": item},
+                    )
+                )
+                output.append(item)
+                continue
             if kind == "text":
                 item = {
                     "id": self.text_item_id,

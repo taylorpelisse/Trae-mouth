@@ -31,7 +31,7 @@ import {
 type ModelList = { models: AdminModel[]; fetched_at: number; loading?: boolean };
 
 // 系列就是通道：同一模型会在 ide / solo 各出现一条，ID 带通道前缀
-const SERIES_ORDER = ["ide", "solo", "remote", "work", "design"];
+const SERIES_ORDER = ["ide", "solo", "remote", "work"];
 
 // 目录里的 series 字段实际是通道名（ide/web），厂商按模型 ID 前缀归类。
 const VENDOR_RULES: [RegExp, string][] = [

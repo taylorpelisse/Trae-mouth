@@ -36,6 +36,7 @@ import {
   formatTime,
 } from "../lib/format";
 import { cn } from "../lib/cn";
+import { describeAccountReason, extractErrorCode } from "../lib/error-codes";
 import { Badge, Progress } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { CopyButton } from "../components/ui/copy-button";
@@ -125,10 +126,10 @@ const ACCOUNT_COLUMNS: { label: string; width?: string }[] = [
 
 const STATUS_OPTIONS = [
   { value: "all", label: "全部" },
-  { value: "ok", label: "正常" },
-  { value: "cooling", label: "冷却" },
-  { value: "error", label: "需重登" },
-  { value: "attention", label: "停用" },
+  { value: "normal", label: "正常" },
+  { value: "abnormal", label: "异常" },
+  { value: "disabled", label: "停用" },
+  { value: "invalid", label: "失效" },
 ];
 
 // 账号池下拉的三个固定选项；其余选项是各个池，值就是池 id
@@ -138,33 +139,39 @@ const POOL_NEW = "new";
 
 function accountHealth(account: Account) {
   if (account.status === "disabled") {
-    return { key: "attention", label: "已停用", detail: "已停用", tone: "pending" as const };
+    return {
+      key: "disabled",
+      label: "停用",
+      detail: describeAccountReason(account.status_reason) || "已停用",
+      tone: "pending" as const,
+    };
   }
   if (account.status === "cooldown") {
-    // 原因里带状态码（HTTP 429 / HTTP 502 …），直接显示出来：不打开详情
-    // 也能区分「被限流」和「服务端故障」两类冷却。
-    const code = /HTTP\s*(\d{3})/.exec(account.status_reason || "")?.[1];
+    // 原因里带状态码（HTTP 429 / HTTP 502 / code 4001 …）：直接显示在状态上，
+    // 不打开详情也能区分是哪类异常。
+    const reason = account.status_reason || "";
+    const code = extractErrorCode(reason);
     return {
-      key: "cooling",
-      label: code ? `冷却（${code}）` : "冷却中",
-      detail: account.status_reason || "风控/配额冷却",
+      key: "abnormal",
+      label: code ? `异常（${code}）` : "异常",
+      detail: describeAccountReason(reason) || "风控/配额冷却",
       tone: "warning" as const,
     };
   }
   if (account.status === "relogin_required" || account.status === "invalid") {
     return {
-      key: "error",
-      label: "需重登",
-      detail: account.status_reason || "需要重新登录",
+      key: "invalid",
+      label: "失效",
+      detail: describeAccountReason(account.status_reason) || "需要重新登录",
       tone: "danger" as const,
     };
   }
   // 请求 / 上游 / 模型输出类失败不改账号状态：last_error 只作详情，
   // 不把健康账号表面成「异常」。
   return {
-    key: "ok",
+    key: "normal",
     label: "正常",
-    detail: account.last_error || "可用",
+    detail: describeAccountReason(account.last_error) || account.last_error || "可用",
     tone: "success" as const,
   };
 }
@@ -199,11 +206,6 @@ function describeExpiry(expireAt: number): string {
   if (hours < 1) return "不到1小时";
   if (hours < 24) return `${hours}小时`;
   return `${Math.floor(hours / 24)}天`;
-}
-
-/** 模型名去掉通道前缀，账号列表只展示模型本身。 */
-function modelDisplayName(model: string): string {
-  return model.replace(/^(ide|solo|remote|work|design)[-:/]/i, "");
 }
 
 export function AccountsPage() {
@@ -818,7 +820,7 @@ export function AccountsPage() {
                               <TooltipTrigger asChild>
                                 <button
                                   type="button"
-                                  aria-label="模型受限"
+                                  aria-label="模型限流"
                                   className="text-warning transition-colors hover:text-danger"
                                 >
                                   <CircleAlert className="h-3.5 w-3.5" />
@@ -829,13 +831,11 @@ export function AccountsPage() {
                                 className="rounded-card px-3.5 py-3"
                               >
                                 <p className="text-xs font-medium text-ink">
-                                  模型受限
+                                  模型限流
                                 </p>
                                 <ul className="mt-2 flex flex-col gap-1.5 text-xs text-muted">
                                   {(account.detached_models ?? []).map((model) => (
-                                    <li key={model}>
-                                      {modelDisplayName(model)}·次日0点
-                                    </li>
+                                    <li key={model}>{model}</li>
                                   ))}
                                 </ul>
                               </TooltipContent>
@@ -1023,13 +1023,14 @@ export function AccountsPage() {
                   ["Host", detail.host || "—"],
                   ["Plan", detail.plan || "—"],
                   ["状态", accountHealth(detail).label],
+                  ["状态原因", describeAccountReason(detail.status_reason) || "—"],
                   ["并发限制", String(detail.concurrency_limit)],
                   ["token 有效期", formatTime(detail.token_expires_at)],
                   ["refresh 有效期", formatTime(detail.refresh_expires_at)],
                   ["最近使用", formatTime(detail.last_used_at)],
                   ["最近刷新", formatTime(detail.last_refreshed_at)],
                   ["refresh token", detail.has_refresh_token ? "已保存" : "缺失"],
-                  ["最近错误", detail.last_error || "—"],
+                  ["最近错误", describeAccountReason(detail.last_error) || "—"],
                 ].map(([label, value]) => (
                   <div key={String(label)} className="flex items-start justify-between gap-4 py-2.5">
                     <dt className="shrink-0 text-muted">{label}</dt>
@@ -1223,10 +1224,11 @@ const LOG_EVENT_META: Record<string, { label: string; tone: LogTone }> = {
   account_imported: { label: "导入账号", tone: "accent" },
   account_reimported: { label: "重新导入", tone: "accent" },
   account_deleted: { label: "删除账号", tone: "muted" },
-  status_active: { label: "恢复可用", tone: "success" },
-  status_cooldown: { label: "进入冷却", tone: "warning" },
-  status_relogin_required: { label: "需要重新登录", tone: "danger" },
-  status_disabled: { label: "已停用", tone: "pending" },
+  status_active: { label: "恢复正常", tone: "success" },
+  status_cooldown: { label: "异常", tone: "warning" },
+  status_relogin_required: { label: "失效", tone: "danger" },
+  status_disabled: { label: "停用", tone: "pending" },
+  status_invalid: { label: "失效", tone: "danger" },
 };
 
 function logEventMeta(event: string): { label: string; tone: LogTone } {

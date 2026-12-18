@@ -192,7 +192,7 @@ def parse_auth(
     device: DeviceProfile | None = None,
     app_version: str = "0.1.7",
     ide_version: str = "3.4.30",
-    ide_version_code: str = "20260212",
+    ide_version_code: str = "20261216",
     source: str = "local_import",
 ) -> ImportedAccount:
     token = str(auth.get("token") or auth.get("Token") or "").strip()
@@ -287,7 +287,7 @@ def import_from_storage(
     default_host: str = DEFAULT_AUTH_HOST,
     app_version: str = "0.1.7",
     ide_version: str = "3.4.30",
-    ide_version_code: str = "20260212",
+    ide_version_code: str = "20261216",
     source: str = "local_import",
 ) -> ImportedAccount:
     raw = storage.get(STORAGE_KEY)

@@ -33,15 +33,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .accounts import importer, oauth
-from .accounts.device_import import load_device_override
 from .accounts.router import AccountRouter
 from .accounts.models import (
     ImportedAccount,
     build_device,
     generate_keypair,
-    normalize_device,
 )
 from .accounts.refresher import TokenRefresher
+from .upstream.aha_register import register_device as register_aha_device
 from .accounts.store import (
     ACCOUNT_EVENT_LIMIT,
     STATUS_ACTIVE,
@@ -59,7 +58,7 @@ from .admin_console import create_admin_console_router
 from .api.openai_routes import create_openai_router, detached_models_for
 from .api import responses_routes
 from .api_keys import ApiKeyStore
-from .admin_tokens import AdminTokenStore, TOKEN_PREFIX, scope_to_role
+from .admin_tokens import AdminTokenStore, TOKEN_PREFIX
 from .config import Config
 from .db import Database
 from . import import_handoff
@@ -78,7 +77,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -115,7 +114,7 @@ class ManualImportBody(BaseModel):
 
 
 class CodeBody(BaseModel):
-    ttl: int = Field(default=600, ge=30, le=86400)
+    ttl: Optional[int] = Field(default=None, ge=30, le=86400)
     # 用这个导入码进来的账号放进哪个池；空表示未分组
     pool_id: str = ""
 
@@ -236,11 +235,6 @@ class PublicStorageBody(BaseModel):
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
-def _client_key(request: Request, username: str = "") -> str:
-    host = request.client.host if request.client else "unknown"
-    return f"{host}:{username.strip().lower()}"
-
-
 def _is_loopback(request: Request) -> bool:
     host = request.client.host if request.client else ""
     return host in {"127.0.0.1", "::1", "localhost"} or host.startswith("127.")
@@ -341,66 +335,108 @@ def _clear_session(response: Response) -> None:
     response.delete_cookie(CSRF_COOKIE, path="/")
 
 
+def _device_marker(store: AccountStore, account_id: str) -> str:
+    try:
+        return str(store.db.get_setting(f"device:mode:{account_id}") or "")
+    except Exception:
+        return ""
+
+
+def _set_device_marker(store: AccountStore, account_id: str, mode: str) -> None:
+    try:
+        store.db.set_setting(f"device:mode:{account_id}", mode)
+    except Exception:
+        logger.debug("failed to persist device mode marker", exc_info=True)
+
+
+def _simulated_device(config: Config, existing=None, private_key: str = ""):
+    """生成一套格式对齐官方、内部自洽的模拟设备；尽量沿用已有 web_id 与密钥。"""
+
+    device = build_device(
+        app_version=config.native_app_version,
+        ide_version=config.ide_version,
+        ide_version_code=config.ide_version_code,
+    )
+    if existing is not None:
+        if existing.web_id:
+            device.web_id = existing.web_id
+        if existing.public_key and private_key:
+            device.public_key = existing.public_key
+            device.private_key_pem = private_key
+    return device
+
+
+def _is_simulated_device(device: Any) -> bool:
+    if device is None:
+        return False
+    if not re.fullmatch(r"[0-9]{10,16}", str(device.device_id or "")):
+        return False
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", str(device.machine_id or "")):
+        return False
+    return bool(
+        device.device_name
+        and device.device_model
+        and device.device_manufacturer
+        and device.cpu_brand
+    )
+
+
+def _register_simulated_device(device: Any) -> bool:
+    """向 AHA 注册模拟设备，拿到上游认可的合法 device_id。"""
+
+    try:
+        device_id = register_aha_device(device)
+    except Exception:
+        logger.warning("failed to register simulated device upstream", exc_info=True)
+        return False
+    if not device_id:
+        return False
+    device.device_id = str(device_id)
+    return True
+
+
 def _ensure_device(store: AccountStore, account_id: str, config: Config):
-    record = store.get(account_id)
     device = store.get_device(account_id)
     private_key = store.get_device_private_key(account_id)
-    if record and record.source in {"local_import", "upload"}:
-        override = load_device_override(config)
-        if override:
-            if device and device.web_id:
-                override.web_id = device.web_id
-            if not override.public_key and device and device.public_key:
-                override.public_key = device.public_key
-            if not override.private_key_pem and private_key:
-                override.private_key_pem = private_key
-            if not override.public_key or not override.private_key_pem:
-                override.public_key, override.private_key_pem = generate_keypair()
-            baseline = device.to_dict() if device else None
-            key_changed = bool(override.private_key_pem) and (
-                override.private_key_pem != private_key
+    marker = _device_marker(store, account_id)
+    if marker != "simulate" or not _is_simulated_device(device):
+        # 每账号独立模拟设备：格式对齐官方且整套档案自洽，并向上游注册换取合法设备号；
+        # 首次生成后持久化，重启与刷新都不再变化，避免设备号漂移触发绑定校验。
+        device = _simulated_device(config, device, private_key)
+        if _register_simulated_device(device):
+            logger.info(
+                "account %s simulated device registered upstream: %s",
+                account_id,
+                device.device_id,
             )
-            if baseline is None or override.to_dict() != baseline or key_changed:
-                store.set_device(account_id, override)
-            return override
-    if (
-        device
-        and device.public_key
-        and private_key
-        and device.device_name
-        and device.device_model
-    ):
-        device.private_key_pem = private_key
-        if (
-            device.ide_version != config.ide_version
-            or device.ide_version_code != config.ide_version_code
-        ):
-            device.ide_version = config.ide_version
-            device.ide_version_code = config.ide_version_code
-            store.set_device(account_id, device)
-        return device
-    before: Optional[dict[str, Any]] = None
-    if device:
-        before = device.to_dict()
-        device = normalize_device(
-            device.to_dict(),
-            app_version=config.login_app_version,
-            ide_version=config.ide_version,
-            ide_version_code=config.ide_version_code,
-        )
-        if not device.private_key_pem and private_key and device.public_key:
-            device.private_key_pem = private_key
-    else:
-        device = build_device(
-            app_version=config.login_app_version,
-            ide_version=config.ide_version,
-            ide_version_code=config.ide_version_code,
-        )
-    if not device.public_key or not device.private_key_pem:
-        device.public_key, device.private_key_pem = generate_keypair()
-    if before is None or device.to_dict() != before:
+        else:
+            logger.warning(
+                "account %s simulated device kept local id after register failure: %s",
+                account_id,
+                device.device_id,
+            )
         store.set_device(account_id, device)
+        _set_device_marker(store, account_id, "simulate")
+        return device
+    changed = False
+    if (
+        device.ide_version != config.ide_version
+        or device.ide_version_code != config.ide_version_code
+    ):
+        device.ide_version = config.ide_version
+        device.ide_version_code = config.ide_version_code
+        changed = True
+    if not device.public_key or not private_key:
+        device.public_key, device.private_key_pem = generate_keypair()
+        changed = True
+    if changed:
+        store.set_device(account_id, device)
+    device.private_key_pem = store.get_device_private_key(account_id)
     return device
+
+
+def _import_device(config: Config):
+    return _simulated_device(config)
 
 
 def _import_kwargs(config: Config) -> dict[str, Any]:
@@ -459,7 +495,10 @@ PERSISTED_SETTING_KEYS = (
     "global_ide",
     "models_list_ide",
     "models_list_solo",
+    "models_list_remote",
+    "models_list_work",
     "native_tools",
+    "native_v5",
     "default_concurrency",
     "account_cooldown",
     "account_failover_limit",
@@ -484,8 +523,6 @@ PERSISTED_SETTING_KEYS = (
     "history_max_messages",
     "native_history_ratio",
     "text_history_ratio",
-    "native_compact_summary",
-    "native_compact_notice",
     "model_gateway",
     "web_api_base",
     "checkin_auto",
@@ -593,7 +630,10 @@ def _merge_snapshots(
     return base
 
 
-async def _scheduled_update_check() -> None:
+async def _scheduled_update_check(config: Optional[Config] = None) -> None:
+    # 容器部署禁止自更新时无需联网检查：避免每次启动/每小时打 GitHub。
+    if config is not None and getattr(config, "disable_self_update", False):
+        return
     # 启动后先等一分钟再查，避免重启瞬间打 GitHub；之后每小时检查一次
     await asyncio.sleep(60)
     while True:
@@ -621,6 +661,17 @@ async def _maintenance_loop(service: Any) -> None:
             await service.tick()
         except Exception:
             logger.exception("account maintenance failed")
+
+
+async def _billing_poll_loop(service: Any, config: Config) -> None:
+    """按「轮询间隔」持续跑账单兜底检查；默认每 5 秒一次。"""
+    while True:
+        interval = max(1, int(getattr(config, "billing_scan_seconds", 5) or 5))
+        await asyncio.sleep(interval)
+        try:
+            await service.poll_billing()
+        except Exception:
+            logger.exception("billing poll failed")
 
 
 async def _media_cleanup_loop(media: Any, config: Config) -> None:
@@ -653,12 +704,6 @@ def create_app(
         )
     except Exception:
         logger.debug("failed to prune native sessions", exc_info=True)
-    try:
-        native_agent.NativeHistoryStore(db).prune(
-            int(config.conversation_affinity_ttl or 0)
-        )
-    except Exception:
-        logger.debug("failed to prune native history", exc_info=True)
     try:
         # billing_state 每个请求一行，只用于跨请求差分；一周前的行没有价值
         with db.tx() as conn:
@@ -747,9 +792,10 @@ def create_app(
                 logger.exception("failed to bootstrap admin")
         import_handoff.clear_expired(config)
         refresher.start()
-        update_task = asyncio.create_task(_scheduled_update_check())
+        update_task = asyncio.create_task(_scheduled_update_check(config))
         auto_checkin_task = asyncio.create_task(_auto_checkin_loop(checkin))
         maintenance_task = asyncio.create_task(_maintenance_loop(maintenance))
+        billing_task = asyncio.create_task(_billing_poll_loop(maintenance, config))
         media_cleanup_task = asyncio.create_task(
             _media_cleanup_loop(media, config)
         )
@@ -769,6 +815,11 @@ def create_app(
             maintenance_task.cancel()
             try:
                 await maintenance_task
+            except asyncio.CancelledError:
+                pass
+            billing_task.cancel()
+            try:
+                await billing_task
             except asyncio.CancelledError:
                 pass
             media_cleanup_task.cancel()
@@ -838,6 +889,8 @@ def create_app(
         ):
             return True
         if path == "/admin/api/logs/clear":
+            return True
+        if path == "/admin/api/logs" and method == "DELETE":
             return True
         if path == "/admin/api/password":
             return True
@@ -1038,6 +1091,13 @@ def create_app(
     def setup(body: SetupBody, request: Request, response: Response) -> dict[str, Any]:
         if admin.has_admin():
             raise HTTPException(status_code=409, detail="admin already initialized")
+        host = str(getattr(config, "host", "") or "").strip().lower()
+        loopback = host in {"127.0.0.1", "::1", "localhost"} or host.startswith("127.")
+        if not loopback and not config.admin_password:
+            raise HTTPException(
+                status_code=403,
+                detail="set TRAE_MOUTH_ADMIN_PASSWORD before remote setup",
+            )
         username = (body.username or "admin").strip() or "admin"
         try:
             user_id = admin.create_admin(username, body.password)
@@ -1051,7 +1111,7 @@ def create_app(
 
     @app.post("/admin/api/login")
     def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
-        key = _client_key(request, body.username)
+        key = f"{_admin_request_ip(request)}:{body.username.strip().lower()}"
         if not limiter.allow(key):
             raise HTTPException(status_code=429, detail="too many login attempts")
         user_id = admin.verify(body.username, body.password)
@@ -1059,7 +1119,7 @@ def create_app(
             limiter.fail(key)
             raise HTTPException(status_code=401, detail="用户名或密码错误")
         limiter.reset(key)
-        admin.audit(user_id, "login", _client_key(request, body.username))
+        admin.audit(user_id, "login", key)
         session = admin.create_session(user_id, config.session_ttl)
         csrf = new_token(24)
         _warn_insecure_cookie(request, config)
@@ -1092,6 +1152,21 @@ def create_app(
         admin.audit(user_id, "password_change", "")
         return {"ok": True}
 
+    def _catalog_version_codes() -> dict[str, str]:
+        return {
+            "ide_version_code": str(getattr(config, "ide_version_code", "") or ""),
+            "solo_version_code": str(getattr(config, "solo_version_code", "") or ""),
+            "remote_version_code": str(getattr(config, "remote_version_code", "") or ""),
+            "work_version_code": str(getattr(config, "work_version_code", "") or ""),
+        }
+
+    def _catalog_version_matches(scope: str) -> bool:
+        """快照是否是当前版本码头抓出来的；旧快照缺 version_codes 也算不匹配。"""
+        cached = catalog_cache.get(scope)
+        if cached is None:
+            return True
+        return cached.get("version_codes") == _catalog_version_codes()
+
     def _model_catalog_for(
         account_id: str = "", force: bool = False, *, background: bool = True
     ) -> Optional[dict[str, Any]]:
@@ -1119,8 +1194,16 @@ def create_app(
         IDE 与 Web 分开判断：IDE 每天一次，Web 一周一次。都不需要时直接返回现有快照；
         ``force`` 用于手动刷新，跳过有效期检查。
         """
-        need_ide = force or not catalog_cache.fresh(model_catalog.IDE_SCOPE)
-        need_web = force or not catalog_cache.fresh(model_catalog.WEB_SCOPE)
+        need_ide = (
+            force
+            or not catalog_cache.fresh(model_catalog.IDE_SCOPE)
+            or not _catalog_version_matches(model_catalog.IDE_SCOPE)
+        )
+        need_web = (
+            force
+            or not catalog_cache.fresh(model_catalog.WEB_SCOPE)
+            or not _catalog_version_matches(model_catalog.WEB_SCOPE)
+        )
         if not need_ide and not need_web:
             return _model_catalog_for()
         record = accounts.get(account_id) if account_id else None
@@ -1164,6 +1247,7 @@ def create_app(
                         "groups": ide_groups,
                         "errors": result.get("errors") or {},
                         "fetched_at": result.get("fetched_at"),
+                        "version_codes": _catalog_version_codes(),
                         "model_count": sum(
                             int(group.get("model_count") or 0)
                             for group in ide_groups.values()
@@ -1185,6 +1269,7 @@ def create_app(
                         "groups": web_groups,
                         "errors": result.get("errors") or {},
                         "fetched_at": result.get("fetched_at"),
+                        "version_codes": _catalog_version_codes(),
                         "model_count": sum(
                             int(group.get("model_count") or 0)
                             for group in web_groups.values()
@@ -1440,7 +1525,7 @@ def create_app(
         pool_id = _checked_pool(body.pool_id)
         imported: list[tuple[str, ImportedAccount]] = []
         import_kwargs = _import_kwargs(config)
-        local_device = load_device_override(config)
+        local_device = _import_device(config)
         if local_device:
             import_kwargs["device"] = local_device
         if body.path:
@@ -1551,7 +1636,7 @@ def create_app(
     ) -> dict[str, Any]:
         code, expires_at = accounts.create_import_code(
             created_by="admin",
-            ttl=body.ttl or config.import_code_ttl,
+            ttl=body.ttl if body.ttl is not None else config.import_code_ttl,
             pool_id=_checked_pool(body.pool_id),
         )
         relay = _relay_base(request, config)
@@ -1745,6 +1830,7 @@ def create_app(
             "native_early_tool_header": config.native_early_tool_header,
             "global_ide": config.global_ide,
             "native_tools": config.native_tools,
+            "native_v5": config.native_v5,
             "prewarm_catalogs": config.prewarm_catalogs,
             "max_request_bytes": config.max_request_bytes,
             "tool_result_max_chars": config.tool_result_max_chars,
@@ -1752,8 +1838,6 @@ def create_app(
             "history_max_messages": config.history_max_messages,
             "native_history_ratio": config.native_history_ratio,
             "text_history_ratio": config.text_history_ratio,
-            "native_compact_summary": config.native_compact_summary,
-            "native_compact_notice": config.native_compact_notice,
             "models_list_ide": config.models_list_ide,
             "models_list_solo": config.models_list_solo,
             "models_list_remote": config.models_list_remote,
@@ -1795,6 +1879,16 @@ def create_app(
     def update_info(
         force: int = 0, fresh: int = 0, _: str = Depends(current_admin)
     ) -> dict[str, Any]:
+        if getattr(config, "disable_self_update", False):
+            return {
+                "ok": True,
+                "current": VERSION,
+                "latest": "",
+                "available": False,
+                "error": "",
+                "disabled": True,
+                "self_update_disabled": True,
+            }
         # fresh=1 由页面打开/刷新触发：只要距上次检查超过一分钟就重新问 GitHub
         result = update_service.check_update(
             VERSION,
@@ -1802,9 +1896,7 @@ def create_app(
             max_age=0 if fresh else None,
         )
         # 容器部署由镜像升级，页面据此禁用自更新按钮
-        result["self_update_disabled"] = bool(
-            getattr(config, "disable_self_update", False)
-        )
+        result["self_update_disabled"] = False
         return result
 
     @app.post("/admin/api/update/apply")
@@ -1887,7 +1979,9 @@ def create_app(
                 raise HTTPException(
                     status_code=400, detail=f"账号不存在: {account_id}"
                 )
-        for rule in str(allowed_ips or "").replace("\n", ",").split(","):
+        for rule in (
+            str(allowed_ips or "").replace("\r", ",").replace("\n", ",").split(",")
+        ):
             rule = rule.strip()
             if not rule:
                 continue
@@ -2209,7 +2303,7 @@ def create_app(
             )
         import_handoff.clear(config, body.import_code)
         import_kwargs = _import_kwargs(config)
-        local_device = load_device_override(config)
+        local_device = _import_device(config)
         if local_device:
             import_kwargs["device"] = local_device
         try:
@@ -2265,17 +2359,21 @@ set "PYTHONUTF8=1"
 set "RELAY={relay}"
 set "CODE={code}"
 where python >nul 2>nul
+if errorlevel 1 goto try_py
+python -c "import sys" >nul 2>nul
+if errorlevel 1 goto try_py
+set "PY=python"
+goto run
+:try_py
+py -3 -c "import sys" >nul 2>nul
 if errorlevel 1 (
-  where py >nul 2>nul
-  if errorlevel 1 (
-    echo [x] Python 3 not found. Install Python 3.10+ and enable "Add Python to PATH".
-    pause
-    exit /b 1
-  )
-  py -3 "%~dp0login_helper.py" --relay "%RELAY%" --code "%CODE%" %*
-) else (
-  python "%~dp0login_helper.py" --relay "%RELAY%" --code "%CODE%" %*
+  echo [x] Python 3 not found. Install Python 3.10+ and enable "Add Python to PATH".
+  pause
+  exit /b 1
 )
+set "PY=py -3"
+:run
+%PY% "%~dp0login_helper.py" --relay "%RELAY%" --code "%CODE%" %*
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
   echo [x] Helper exited with code %RC%
@@ -2287,7 +2385,7 @@ exit /b %RC%
 
 1. 解压到任意目录。
 2. 双击 start_login.bat。
-3. 浏览器会自动打开 Trae 授权页，使用干净的 Chrome/Edge profile。
+3. 浏览器会自动打开 Trae 授权页，使用干净的 Chrome profile（未安装 Chrome 时用系统默认浏览器）。
 4. 登录完成后自动回传并关闭浏览器。
 
 注意：
@@ -2384,8 +2482,11 @@ exit /b %RC%
 
     if config.prewarm_catalogs:
         def _prewarm_catalogs() -> None:
-            # 快照已落库：只有一份都没有时才用轮询到的那个账号拉一次
-            if catalog_cache.get(model_catalog.IDE_SCOPE) is not None:
+            # 快照已落库且版本码匹配：直接复用；版本码变更后自动重拉一次
+            if (
+                catalog_cache.get(model_catalog.IDE_SCOPE) is not None
+                and _catalog_version_matches(model_catalog.IDE_SCOPE)
+            ):
                 return
             try:
                 refresh_catalog()

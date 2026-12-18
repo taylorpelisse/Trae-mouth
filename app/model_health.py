@@ -183,7 +183,7 @@ async def _probe_one(
     body = native_agent.build_create_body(
         {
             "config_name": item["config_name"],
-            "config_source": int(getattr(config, "config_source", 1) or 1),
+            "config_source": 1,
         },
         config,
         device,

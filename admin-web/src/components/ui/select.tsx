@@ -50,7 +50,17 @@ export function Select({
   );
 }
 
-export const SelectValue = SelectPrimitive.Value;
+export const SelectValue = React.forwardRef<
+  React.ElementRef<typeof SelectPrimitive.Value>,
+  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Value>
+>(({ className, ...props }, ref) => (
+  <SelectPrimitive.Value
+    ref={ref}
+    className={cn("min-w-0 flex-1 truncate text-left", className)}
+    {...props}
+  />
+));
+SelectValue.displayName = "SelectValue";
 
 export const SelectTrigger = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Trigger>,
@@ -59,14 +69,14 @@ export const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger
     ref={ref}
     className={cn(
-      "group flex h-9 w-full items-center justify-between gap-2 rounded-field border border-border bg-card px-3 text-13 text-ink transition-shadow focus:outline-none focus-visible:outline-none data-[state=open]:ring-2 data-[state=open]:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-50",
+      "group flex h-9 w-full items-center justify-between gap-2 whitespace-nowrap rounded-field border border-border bg-card px-3 text-13 text-ink transition-shadow focus:outline-none focus-visible:outline-none data-[state=open]:ring-2 data-[state=open]:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-50",
       className,
     )}
     {...props}
   >
     {children}
-    <SelectPrimitive.Icon asChild>
-      <ChevronDown className="h-3.5 w-3.5 text-muted transition-transform duration-150 group-data-[state=open]:rotate-180" />
+      <SelectPrimitive.Icon asChild>
+        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted transition-transform duration-150 group-data-[state=open]:rotate-180" />
     </SelectPrimitive.Icon>
   </SelectPrimitive.Trigger>
 ));

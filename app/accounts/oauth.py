@@ -254,7 +254,7 @@ def import_from_callback(
     default_host: str = "https://api.trae.cn",
     app_version: str = "0.1.7",
     ide_version: str = "3.4.30",
-    ide_version_code: str = "20260212",
+    ide_version_code: str = "20261216",
     transport: Optional[httpx.BaseTransport] = None,
 ) -> ImportedAccount:
     """Turn raw Trae OAuth callback parameters into an account record."""

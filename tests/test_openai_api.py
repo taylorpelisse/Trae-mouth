@@ -184,6 +184,9 @@ def test_chat_nonstream_and_stream(config) -> None:
         assert body["choices"][0]["message"]["reasoning_content"] == "think"
         assert body["choices"][0]["finish_reason"] == "stop"
         assert body["usage"]["total_tokens"] == 7
+        assert response.headers.get("X-Trae-Channel") == "text"
+        assert response.headers.get("X-Trae-Conversation-Id")
+        assert response.headers.get("X-Trae-After-Compaction") == "0"
         assert seen and seen[0]["model_name"] == "test-model__max"
 
         stream_response = client.post(
@@ -196,6 +199,8 @@ def test_chat_nonstream_and_stream(config) -> None:
             },
         )
         assert stream_response.status_code == 200
+        assert stream_response.headers.get("X-Trae-Channel") == "text"
+        assert stream_response.headers.get("X-Trae-Conversation-Id")
         text = stream_response.text
         assert '"content": "Hel"' in text
         assert '"content": "lo"' in text
@@ -581,6 +586,79 @@ def test_chat_account_header_selects_requested_account(config) -> None:
         )
         assert response.status_code == 200, response.text
         assert response.json()["trae"]["account_id"] == second.id
+
+
+def test_chat_requested_account_never_fails_over(config) -> None:
+    """指定账号是定点测试：这个号出错就按它的结果报错，不换别的号。"""
+
+    content = sse(
+        ("output", {"response": "from account 1"}),
+        ("done", {"finish_reason": "stop"}),
+    )
+    seen: list[dict] = []
+    app, client = make_client(config, content, seen)
+    with client:
+        first = prepare(app, client)
+        store = app.state.accounts
+        token = make_jwt({"data": {"id": "user-2"}, "exp": 4102444800})
+        second, _ = store.add_manual(
+            token=token,
+            user_id="user-2",
+            refresh_token="refresh-2",
+            token_expires_at=int(time.time()) + 86400,
+            device=build_device(),
+        )
+        # 指定的号正在冷却：也不能悄悄换到健康的号上
+        store.set_status(
+            second.id, "cooldown", "HTTP 502 test", cooldown_until=int(time.time()) + 300
+        )
+        response = client.post(
+            "/v1/chat/completions",
+            headers={**auth(config), "X-Account-Id": second.id},
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert response.status_code == 503, response.text
+        # 一次上游请求都没发：健康的号没有被轮询到
+        assert seen == []
+        assert store.get(second.id).status == "cooldown"
+
+
+def test_chat_requested_account_error_is_not_retried_on_other_account(config) -> None:
+    """指定账号报可换号的错误（502）时只试这一个号一次。"""
+
+    content = sse(
+        ("error", {"code": 500, "message": "boom"}),
+        ("done", {"finish_reason": "stop"}),
+    )
+    seen: list[dict] = []
+    app, client = make_client(config, content, seen)
+    with client:
+        first = prepare(app, client)
+        store = app.state.accounts
+        token = make_jwt({"data": {"id": "user-2"}, "exp": 4102444800})
+        second, _ = store.add_manual(
+            token=token,
+            user_id="user-2",
+            refresh_token="refresh-2",
+            token_expires_at=int(time.time()) + 86400,
+            device=build_device(),
+        )
+        response = client.post(
+            "/v1/chat/completions",
+            headers={**auth(config), "X-Account-Id": second.id},
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert response.status_code >= 400
+        # 只打了指定账号一次，健康账号没有被轮询到
+        assert len(seen) == 1
+        assert first != second.id
+        assert store.get(first).status == "active"
 
 
 def test_chat_without_tools_keeps_tool_markup_as_content(config) -> None:
@@ -1066,27 +1144,6 @@ def test_preflight_keeps_waiting_while_queued() -> None:
     buffered, ok = asyncio.run(_preflight_stream(events(), 0.05))
     assert ok is True
     assert buffered[-1]["data"]["response"] == "hi"
-
-
-def test_replay_over_budget_uses_measured_ratio() -> None:
-    """整段重放的超线判定看本轮真实渲染量，没有实测比例时不猜。"""
-
-    from app.api import openai_routes
-
-    openai_routes._HISTORY_RATIOS.clear()
-    big = [{"role": "user", "content": "x" * 10000}]
-    small = [{"role": "user", "content": "x" * 100}]
-    try:
-        # 没有实测比例：无法换算，不触发
-        assert openai_routes._replay_over_budget("conv", big, 1000, 0.5) is False
-        # 实测 3 字符/token，重建线 500 token → 1500 字符
-        openai_routes.remember_history_ratio("conv", 3000, 1000)
-        assert openai_routes._replay_over_budget("conv", big, 1000, 0.5) is True
-        assert openai_routes._replay_over_budget("conv", small, 1000, 0.5) is False
-    finally:
-        openai_routes._HISTORY_RATIOS.clear()
-
-
 def test_upstream_param_error_is_request_level() -> None:
     assert (
         _upstream_error_status(
@@ -1952,6 +2009,7 @@ def test_status_endpoint_reports_pool(config) -> None:
     assert data["version"]
     assert data["uptime_seconds"] >= 0
     assert data["tool_execution"] == "client"
+    assert data["tools"]["native_v5"] in (True, False)
     # 公开状态不能带账号明细
     assert "user_id" not in str(data["accounts"])
 
@@ -2657,10 +2715,9 @@ def test_switch_replay_is_capped_and_ignores_stale_state(config) -> None:
     db = Database(config.db_path)
     db.migrate()
     sessions = native_agent.NativeSessionStore(db)
-    history = native_agent.NativeHistoryStore(db)
 
     # 没有状态：这是新会话，不拦
-    assert openai_routes._state_owner_accounts(sessions, history, "k") == set()
+    assert openai_routes._state_owner_accounts(sessions, "k") == set()
     assert openai_routes._switch_replay_blocked(set(), "acc-2", 9) is False
 
     sessions.save(
@@ -2672,8 +2729,7 @@ def test_switch_replay_is_capped_and_ignores_stale_state(config) -> None:
             pending=[{"id": "x", "name": "read_file", "arguments": "{}"}],
         )
     )
-    history.record("k", "c1", "acc-1", ["h1"], [{"role": "user", "content": "hi"}])
-    owners = openai_routes._state_owner_accounts(sessions, history, "k")
+    owners = openai_routes._state_owner_accounts(sessions, "k")
     assert owners == {"acc-1"}
     # 状态就在这个账号上：永远不拦
     assert openai_routes._switch_replay_blocked(owners, "acc-1", 9) is False
@@ -2693,9 +2749,5 @@ def test_switch_replay_is_capped_and_ignores_stale_state(config) -> None:
             "UPDATE native_sessions SET updated_at = ? WHERE conversation_key = ?",
             (stale, "k"),
         )
-        conn.execute(
-            "UPDATE native_history SET updated_at = ? WHERE conversation_key = ?",
-            (stale, "k"),
-        )
-    assert openai_routes._state_owner_accounts(sessions, history, "k", 3600) == set()
-    assert openai_routes._state_owner_accounts(sessions, history, "k", 0) == {"acc-1"}
+    assert openai_routes._state_owner_accounts(sessions, "k", 3600) == set()
+    assert openai_routes._state_owner_accounts(sessions, "k", 0) == {"acc-1"}

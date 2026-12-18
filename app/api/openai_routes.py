@@ -10,8 +10,8 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Mapping, Optional
+from dataclasses import dataclass, replace
+from typing import Any, AsyncIterator, Callable, Iterable, Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -26,6 +26,7 @@ from ..upstream import (
     model_catalog,
     native_agent,
     native_billing,
+    native_v5,
     web_chat,
 )
 from ..upstream.ide_chat import (
@@ -37,6 +38,7 @@ from ..upstream.ide_chat import (
 from .. import features
 from .. import media_gen
 from ..image_history import ImageHistoryStore
+from ..tool_result_store import READ_TOOL_RESULT_NAME, ToolResultStore
 from . import anthropic_routes, responses_routes
 
 logger = logging.getLogger(__name__)
@@ -259,31 +261,29 @@ def _should_failover_status(status_code: int) -> bool:
     return status_code in {0, 401, 403, 429} or status_code >= 500
 
 
-# 换号后原生任务与服务端历史都留在原账号上，这一轮只能整段重放。一次请求
-# 里重放一次就够：再换号再重放等于每换一次把全量上下文重发一遍（实测 5
-# 秒内三次 50 万字符），而且上游往往给出同一个错误。
+# 换号后原生任务留在原账号上，这一轮只能整段重放。一次请求里重放一次就够：
+# 再换号再重放等于每换一次把全量上下文重发一遍（实测 5 秒内三次 50 万字符），
+# 而且上游往往给出同一个错误。
 MAX_SWITCH_REPLAYS = 1
 
 
 def _state_owner_accounts(
     native_store: Any,
-    history_store: Any,
     conversation_key: str,
     ttl: int = 0,
 ) -> set[str]:
-    """这条会话的原生任务 / 服务端历史留在哪些账号上。"""
+    """这条会话的原生任务留在哪些账号上。"""
 
     owners: set[str] = set()
-    for store in (native_store, history_store):
-        try:
-            for item in store.list(conversation_key):
-                account_id = str(getattr(item, "account_id", "") or "")
-                # 过期的状态本来就续不上、必然整段重放，不算归属，
-                # 否则它会把一次正常的重放误判成「又要重放」。
-                if account_id and native_agent.state_is_fresh(item, ttl):
-                    owners.add(account_id)
-        except Exception:  # noqa: BLE001
-            logger.debug("failed to list conversation state", exc_info=True)
+    try:
+        for item in native_store.list(conversation_key):
+            account_id = str(getattr(item, "account_id", "") or "")
+            # 过期的状态本来就续不上、必然整段重放，不算归属，
+            # 否则它会把一次正常的重放误判成「又要重放」。
+            if account_id and native_agent.state_is_fresh(item, ttl):
+                owners.add(account_id)
+    except Exception:  # noqa: BLE001
+        logger.debug("failed to list conversation state", exc_info=True)
     return owners
 
 
@@ -297,6 +297,109 @@ def _switch_replay_blocked(
         and account_id not in owners
         and switch_replays >= MAX_SWITCH_REPLAYS
     )
+
+
+def _assistant_message_signature(message: Mapping[str, Any]) -> tuple[str, tuple]:
+    """提取 assistant 消息的可比较签名（文本 + 工具调用 id/name）。"""
+
+    content = message.get("content")
+    parts: list[str] = []
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, (list, tuple)):
+        for part in content:
+            if isinstance(part, Mapping):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+    text = "".join(parts).strip()
+    calls: list[tuple[str, str]] = []
+    raw_calls = message.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for call in raw_calls:
+            if not isinstance(call, Mapping):
+                continue
+            function = call.get("function")
+            function = function if isinstance(function, Mapping) else {}
+            calls.append(
+                (
+                    str(call.get("id") or ""),
+                    str(function.get("name") or call.get("name") or ""),
+                )
+            )
+    return text, tuple(calls)
+
+
+def _v5_history_matches_payload(
+    session: Any, messages: Iterable[Mapping[str, Any]]
+) -> bool:
+    """只有服务端历史与本轮请求的上一轮 assistant 对得上才复用 V5 上下文。"""
+
+    if session is None or session.pending:
+        return False
+    expected: Optional[tuple[str, tuple]] = None
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        if str(message.get("role") or "").lower() == "assistant":
+            expected = _assistant_message_signature(message)
+    if expected is None:
+        return False
+    actual: Optional[tuple[str, tuple]] = None
+    for history in session.histories or []:
+        if not isinstance(history, Mapping):
+            continue
+        raw = history.get("messages")
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        raw_messages = parsed.get("raw_messages")
+        if not isinstance(raw_messages, list):
+            continue
+        for item in raw_messages:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("role") or "").lower() != "assistant":
+                continue
+            text_parts: list[str] = []
+            content = item.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, Mapping):
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            text_parts.append(text)
+            elif isinstance(content, str):
+                text_parts.append(content)
+            calls: list[tuple[str, str]] = []
+            for call in item.get("tool_calls") or []:
+                if not isinstance(call, Mapping):
+                    continue
+                function_call = call.get("function_call")
+                if not isinstance(function_call, Mapping):
+                    function_call = call.get("function")
+                if not isinstance(function_call, Mapping):
+                    function_call = {}
+                calls.append(
+                    (
+                        str(call.get("id") or ""),
+                        str(
+                            function_call.get("name")
+                            or call.get("name")
+                            or ""
+                        ),
+                    )
+                )
+            actual = ("".join(text_parts).strip(), tuple(calls))
+    if actual is None:
+        return False
+    # 文本或工具调用至少一项非空且完全一致；两者都为空则视为匹配不上。
+    if not expected[0] and not expected[1]:
+        return False
+    return actual == expected
 
 
 def _credits_exhausted(exc: BaseException) -> bool:
@@ -330,6 +433,33 @@ def _as_uuid(value: str) -> str:
         return str(uuid.uuid5(uuid.NAMESPACE_URL, "trae-mouth-explicit:" + text))
 
 
+def _scoped_session_key(value: str, namespace: str = "") -> str:
+    """Map an explicit session id into the API-key namespace.
+
+    Explicit ids come from clients and may collide across tenants; all native
+    state and session-control lookups must use this scoped key.
+    """
+
+    external = _as_uuid(value)
+    if not external:
+        return ""
+    material = "\x1f".join(
+        (
+            "trae-mouth-explicit-conversation-v1",
+            str(namespace or ""),
+            external,
+        )
+    )
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, material))
+
+
+def _explicit_session_key(value: str, namespace: str = "") -> tuple[str, str]:
+    external = _as_uuid(value)
+    if not external:
+        return "", ""
+    return _scoped_session_key(external, namespace), external
+
+
 def _message_fingerprint_text(message: Mapping[str, Any]) -> str:
     content = message.get("content")
     if isinstance(content, str):
@@ -353,7 +483,7 @@ def _message_fingerprint_text(message: Mapping[str, Any]) -> str:
 
 def _conversation_key(
     payload: ChatRequest, request: Request, namespace: str = ""
-) -> tuple[str, bool]:
+) -> tuple[str, bool, str]:
     """Return a stable per-conversation key and whether the client supplied it.
 
     OpenAI Chat Completions has no standard conversation id, so clients that
@@ -388,10 +518,11 @@ def _conversation_key(
         )
     for value in header_values + body_values + metadata_values:
         if isinstance(value, str) and value.strip():
-            explicit = _as_uuid(value)
-            if explicit:
-                # 客户端显式指定的会话 id 原样回显（客户端据此做粘性）
-                return explicit, True
+            scoped, external = _explicit_session_key(value, namespace)
+            if scoped:
+                # 客户端显式指定的会话 id 原样回显（客户端据此做粘性）；
+                # 存储键按 API Key 命名空间隔离，避免跨租户访问会话状态。
+                return scoped, True, external
 
     first_user = ""
     system_text = ""
@@ -422,7 +553,7 @@ def _conversation_key(
             "" if first_user else system_text,
         )
     )
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, material)), False
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, material)), False, ""
 
 
 def _image_scope(
@@ -485,9 +616,6 @@ _HISTORY_RATIOS: dict[str, tuple[float, float]] = {}
 # 按请求记而不是按会话记：并发分支共用一个 conversation_key 时，按会话
 # 存会把 A 的字符数和 B 的用量配对，算出的比例会被压到下限。
 _LAST_RENDER: dict[str, tuple[int, str]] = {}
-# request_id -> (conversation_key, conversation_id)；记下这次请求用的是哪条
-# 上游会话，收尾时把实测 prompt token 写回对应槽位。
-_TURN_SLOT: dict[str, tuple[str, str]] = {}
 
 
 def _history_ratio(conversation_key: str) -> tuple[float, str]:
@@ -509,33 +637,6 @@ def remember_history_ratio(
     ratio = prompt_chars / prompt_tokens
     ratio = min(_HISTORY_RATIO_MAX, max(_HISTORY_RATIO_MIN, ratio))
     _HISTORY_RATIOS[conversation_key] = (ratio, time.time())
-
-
-def _replay_over_budget(
-    conversation_key: str,
-    messages: Any,
-    input_limit: int,
-    ratio: float,
-) -> bool:
-    """整段重放时，本轮真实 prompt 是否已经超过重建线。
-
-    续不上任何服务端历史（tail_shape、前缀对不上）时只能整段重放，槽位里
-    记的 token 早和客户端当前历史脱节，不能再拿它判断。这里按本轮要发的
-    消息实测字符 × 同会话实测比例换算；没有实测比例时不猜，交给原逻辑。
-    """
-
-    limit = native_agent.rebase_threshold(input_limit, ratio)
-    if limit <= 0:
-        return False
-    chars_per_token, source = _history_ratio(conversation_key)
-    if source != "measured" or chars_per_token <= 0:
-        return False
-    rendered = sum(
-        ide_chat._history_message_size(item, False)
-        for item in messages or []
-        if isinstance(item, Mapping)
-    )
-    return rendered > limit * chars_per_token
 
 
 def _native_trim_budget(
@@ -671,6 +772,8 @@ class OpenAIStreamTranslator:
         self._call_index: dict[str, int] = {}
         self._next_call_index = 0
         self._opened_calls: set[str] = set()
+        # V5 增量参数：call_id → 当前已流式下发的名称/参数
+        self._stream_calls: dict[str, dict[str, Any]] = {}
         self.usage: Optional[dict[str, Any]] = None
         self.finish_reason = "stop"
         self.started = False
@@ -772,6 +875,118 @@ class OpenAIStreamTranslator:
             if call_id:
                 self._call_index[call_id] = index
         return index
+
+    def _stream_call_delta(
+        self, data: Mapping[str, Any], chunks: list[str]
+    ) -> None:
+        """V5 原生通道：先下发调用头，再把参数增量逐段发给客户端。"""
+
+        call_id = str(data.get("id") or data.get("call_id") or "")
+        name = str(data.get("name") or "")
+        delta = data.get("arguments_delta")
+        if not call_id:
+            return
+        record = self._stream_calls.get(call_id)
+        if record is None:
+            if not name:
+                return
+            if self.tool_schemas:
+                if name not in self.tool_schemas:
+                    return
+            elif not self.tools_expected:
+                return
+            record = {
+                "name": name,
+                "args": "",
+                "index": self._assign_index(call_id),
+            }
+            self._stream_calls[call_id] = record
+        if call_id not in self._opened_calls:
+            self._open_call(
+                {"tool_call": {"id": call_id, "name": record["name"]}}, chunks
+            )
+            if call_id not in self._opened_calls:
+                return
+        if isinstance(delta, str) and delta:
+            record["args"] += delta
+            self._start(chunks)
+            chunks.append(
+                self._chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": record["index"],
+                                "function": {"arguments": delta},
+                            }
+                        ]
+                    }
+                )
+            )
+
+    def _stream_call_done(
+        self, data: Mapping[str, Any], chunks: list[str]
+    ) -> None:
+        call_id = str(data.get("id") or data.get("call_id") or "")
+        record = self._stream_calls.get(call_id)
+        if record is None or record.get("added"):
+            return
+        name = str(data.get("name") or record.get("name") or "")
+        arguments = data.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = str(record.get("args") or "{}")
+        if arguments != record.get("args"):
+            # 增量 writer 与最终参数不一致时，以最终参数为准补齐尾部；
+            # 正常路径两者完全相同。
+            tail = record.get("args") or ""
+            if arguments.startswith(tail):
+                extra = arguments[len(tail):]
+                if extra:
+                    self._start(chunks)
+                    chunks.append(
+                        self._chunk(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "index": record["index"],
+                                        "function": {"arguments": extra},
+                                    }
+                                ]
+                            }
+                        )
+                    )
+                record["args"] = arguments
+            else:
+                logger.warning(
+                    "v5 streamed arguments mismatch model=%s name=%s",
+                    self.model,
+                    name,
+                )
+                arguments = record.get("args") or "{}"
+        try:
+            parsed = json.loads(arguments or "{}")
+        except ValueError:
+            self.invalid_tool_arguments = True
+            logger.warning(
+                "v5 streamed tool call has invalid arguments model=%s name=%s",
+                self.model,
+                name,
+            )
+            return
+        if self.tool_schemas and name not in self.tool_schemas:
+            return
+        record["added"] = True
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": arguments
+                if isinstance(parsed, Mapping)
+                else "{}",
+            },
+        }
+        self.calls.append(call)
+        self._emitted_call_indexes.add(len(self.calls) - 1)
 
     def _open_call(self, data: Mapping[str, Any], chunks: list[str]) -> None:
         """原生通道提前下发的调用头：只发 id、名称和空参数。
@@ -1142,6 +1357,12 @@ class OpenAIStreamTranslator:
             return chunks
         if name == "tool_call_start":
             self._open_call(data, chunks)
+            return chunks
+        if name == "tool_call_delta":
+            self._stream_call_delta(data, chunks)
+            return chunks
+        if name == "tool_call_done":
+            self._stream_call_done(data, chunks)
             return chunks
         if name == "tool_call":
             self._native_calls(data)
@@ -1574,16 +1795,6 @@ async def _chain_events(
         yield event
 
 
-async def _notice_stream(
-    rest: AsyncIterator[dict[str, Any]], notice: str
-) -> AsyncIterator[dict[str, Any]]:
-    """在正常回答前补一条思考提示（压缩/裁切），不进正文与历史。"""
-
-    yield {"event": "reasoning_delta", "data": {"delta": notice}}
-    async for event in rest:
-        yield event
-
-
 QUEUE_NOTICE = "上游模型繁忙，等待返回…"
 
 
@@ -1691,6 +1902,10 @@ async def _preflight_stream(
             if data.get("tool_call"):
                 return buffered, True
             continue
+        if name == "tool_call_delta":
+            if data.get("arguments_delta") or data.get("id"):
+                return buffered, True
+            continue
         if name == "tool_call":
             if data.get("tool_calls") or data.get("tool_call_info"):
                 return buffered, True
@@ -1778,8 +1993,8 @@ def create_openai_router(
             prefer_expiring=config.prefer_expiring_credits,
         )
     native_store = native_agent.NativeSessionStore(accounts.db)
-    history_store = native_agent.NativeHistoryStore(accounts.db)
     image_store = ImageHistoryStore(accounts.db)
+    tool_result_store = ToolResultStore()
 
     async def _native_bill_fetch(
         token: str, session_id: str
@@ -1803,9 +2018,12 @@ def create_openai_router(
         estimate=lambda account_id, prompt, model: api_keys.estimate_credits(
             account_id, prompt, model=model
         ),
-        # 窗口秒数跟随「通用 → 账单结算」的设置，改了立即生效
+        # 窗口与轮询间隔跟随「通用 → 账单结算」的设置，改了立即生效
         timeout_provider=lambda: float(
-            getattr(config, "billing_window_seconds", 90) or 90
+            getattr(config, "billing_window_seconds", 60) or 60
+        ),
+        poll_interval_provider=lambda: float(
+            getattr(config, "billing_scan_seconds", 5) or 5
         ),
     )
 
@@ -2016,6 +2234,7 @@ def create_openai_router(
             "tools": {
                 "execution": "client",
                 "native": native,
+                "native_v5": bool(getattr(config, "native_v5", False)),
                 "prompt_bridge": True,
                 "parallel_calls": True,
                 "protocols": [
@@ -2034,6 +2253,287 @@ def create_openai_router(
                 "limit": sum(int(row.concurrency_limit or 0) for row in serving),
             },
             "time": now,
+        }
+
+    # ---------- 会话控制面（显式会话 ID 或 X-Trae-Conversation-Id） ----------
+
+    def _require_session_scope(auth: ApiAuth) -> None:
+        if not auth.allows("chat"):
+            raise HTTPException(status_code=403, detail="api key scope denied")
+
+    def _session_key(session_id: str, auth: ApiAuth) -> str:
+        external = _as_uuid(session_id)
+        if not external:
+            raise HTTPException(status_code=400, detail="session_id is required")
+        scoped = _scoped_session_key(external, auth.key_id or auth.name)
+        # 显式会话 ID 按 API Key 命名空间存储；同时兼容隐式会话响应头
+        # 直接给出的 conversation_key。显式 ID 跨租户不会落到同一存储键。
+        if scoped and native_store.list(scoped):
+            return scoped
+        if native_store.list(external):
+            return external
+        return scoped or external
+
+    def _session_summary(session: native_agent.NativeSession) -> dict[str, Any]:
+        pending_names = [
+            str(item.get("name") or "")
+            for item in session.pending
+            if isinstance(item, Mapping)
+        ]
+        return {
+            "branch_id": session.conversation_id,
+            "protocol": session.protocol or "v3",
+            "context_id": session.context_id,
+            "user_message_id": session.user_message_id,
+            "pending_count": len(session.pending),
+            "pending_tools": pending_names,
+            "history_id_count": len(session.history_ids),
+            "history_count": len(session.histories),
+            "after_compaction": bool(session.after_compaction),
+            "account_id": session.account_id,
+            "updated_at": int(session.updated_at or 0),
+        }
+
+    async def _request_json(request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        if not raw.strip():
+            return {}
+        try:
+            body = json.loads(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+        if not isinstance(body, Mapping):
+            raise HTTPException(status_code=400, detail="invalid JSON body")
+        return dict(body)
+
+    async def _session_account(
+        session: native_agent.NativeSession,
+    ) -> tuple[Any, Any, Any]:
+        if not session.account_id:
+            raise HTTPException(status_code=409, detail="session has no account")
+        record = accounts.get(session.account_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="session account not found")
+        record, secrets, device = await asyncio.to_thread(
+            prepare_account, record
+        )
+        return record, secrets, device
+
+    def _pick_sessions(
+        session_id: str, branch_id: str, auth: ApiAuth
+    ) -> tuple[list[native_agent.NativeSession], list[native_agent.NativeSession]]:
+        key = _session_key(session_id, auth)
+        sessions = native_store.list(key)
+        if branch_id:
+            sessions = [
+                item
+                for item in sessions
+                if str(item.conversation_id) == branch_id
+            ]
+        if not sessions:
+            raise HTTPException(status_code=404, detail="session not found")
+        return key, sessions
+
+    @router.get("/v1/sessions/{session_id}")
+    async def get_session(
+        session_id: str,
+        auth: ApiAuth = Depends(authorize),
+    ) -> dict[str, Any]:
+        """查看某个下游会话保存的原生分支状态。"""
+
+        _require_session_scope(auth)
+        key, sessions = _pick_sessions(session_id, "", auth)
+        return {
+            "object": "trae.session",
+            "session_id": session_id,
+            "conversation_key": key,
+            "sessions": [_session_summary(item) for item in sessions],
+        }
+
+    @router.delete("/v1/sessions/{session_id}")
+    async def delete_session(
+        session_id: str,
+        auth: ApiAuth = Depends(authorize),
+    ) -> dict[str, Any]:
+        """清空会话的原生任务与历史图片引用（幂等）。"""
+
+        _require_session_scope(auth)
+        key = _session_key(session_id, auth)
+        sessions = native_store.list(key)
+        native_store.clear(key)
+        image_store.clear(key)
+        return {
+            "object": "trae.session.deleted",
+            "session_id": session_id,
+            "deleted": len(sessions),
+        }
+
+    @router.post("/v1/sessions/{session_id}/stop")
+    async def stop_session(
+        session_id: str,
+        request: Request,
+        auth: ApiAuth = Depends(authorize),
+    ) -> dict[str, Any]:
+        """对会话的 V5 上下文发送 stop(cancel/finish)。"""
+
+        _require_session_scope(auth)
+        body = await _request_json(request)
+        action = str(body.get("action") or "cancel").strip().lower()
+        if action not in {"cancel", "finish"}:
+            raise HTTPException(
+                status_code=400, detail="action must be cancel or finish"
+            )
+        branch_id = str(body.get("branch_id") or "").strip()
+        _key, sessions = _pick_sessions(session_id, branch_id, auth)
+        results: list[dict[str, Any]] = []
+        for session in sessions:
+            entry: dict[str, Any] = {
+                "branch_id": session.conversation_id,
+                "protocol": session.protocol or "v3",
+                "context_id": session.context_id,
+                "action": action,
+                "ok": False,
+            }
+            if session.protocol != "v5" or not session.context_id:
+                entry["error"] = "session has no v5 context"
+                results.append(entry)
+                continue
+            try:
+                record, secrets, device = await _session_account(session)
+                entry["ok"] = bool(
+                    await native_v5.stop_v5(
+                        config,
+                        secrets.token,
+                        record.user_id,
+                        device,
+                        session.context_id,
+                        action,
+                    )
+                )
+            except HTTPException as exc:
+                entry["error"] = str(exc.detail)
+            except UpstreamError as exc:
+                entry["error"] = str(exc)
+            results.append(entry)
+        return {
+            "object": "trae.session.stop",
+            "session_id": session_id,
+            "action": action,
+            "results": results,
+        }
+
+    @router.post("/v1/sessions/{session_id}/compact")
+    async def compact_session(
+        session_id: str,
+        request: Request,
+        auth: ApiAuth = Depends(authorize),
+    ) -> dict[str, Any]:
+        """手动压缩会话的 V5 上下文，并保存返回的摘要历史更新。"""
+
+        _require_session_scope(auth)
+        body = await _request_json(request)
+        branch_id = str(body.get("branch_id") or "").strip()
+        prompt = str(
+            body.get("prompt")
+            or "请压缩以上历史，保留关键信息与当前任务上下文。"
+        )
+        _key, sessions = _pick_sessions(session_id, branch_id, auth)
+        session = next(
+            (
+                item
+                for item in sessions
+                if item.protocol == "v5"
+                and item.context_id
+                and item.history_ids
+            ),
+            None,
+        )
+        if session is None:
+            raise HTTPException(
+                status_code=409, detail="session has no v5 context to compact"
+            )
+        compact_turn = native_agent.NativeTurn(
+            conversation_id=session.conversation_id,
+            session_id=session.conversation_id,
+            agent_run_id=session.agent_run_id,
+            request_seq=session.request_seq,
+            protocol="v5",
+            context_id=session.context_id,
+            user_message_id="m_" + uuid.uuid4().hex[:16],
+            history_ids=list(session.history_ids),
+            histories=list(session.histories),
+            after_compaction=True,
+        )
+        compact_body = {
+            "context_id": session.context_id,
+            "history_id_list": list(session.history_ids),
+            "turn": native_v5._turn_payload(compact_turn),
+            "prompt_source": {
+                "history_id_list": list(session.history_ids),
+                "input": {
+                    "user_message": {
+                        "messages": [
+                            {"type": "text", "text_content": prompt}
+                        ]
+                    }
+                },
+                "intent_result": {},
+            },
+        }
+        try:
+            record, secrets, device = await _session_account(session)
+            updates = await native_v5.compact_v5(
+                config,
+                secrets.token,
+                record.user_id,
+                device,
+                compact_body,
+            )
+        except native_agent.NativeUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except UpstreamError as exc:
+            raise HTTPException(
+                status_code=getattr(exc, "status_code", 502) or 502,
+                detail=str(exc),
+            ) from exc
+        update_map = {
+            str(item.get("history_id") or ""): item
+            for item in updates
+            if isinstance(item, Mapping)
+        }
+        new_histories: list[dict[str, Any]] = []
+        for item in session.histories:
+            if not isinstance(item, Mapping):
+                continue
+            entry = dict(item)
+            update = update_map.get(str(entry.get("history_id") or ""))
+            if update is not None:
+                entry["summary"] = str(update.get("summary") or "")
+                entry["token_usage"] = int(update.get("token_usage") or 0)
+            new_histories.append(entry)
+        native_store.save(
+            replace(
+                session,
+                histories=new_histories,
+                after_compaction=True,
+            )
+        )
+        return {
+            "object": "trae.session.compact",
+            "session_id": session_id,
+            "branch_id": session.conversation_id,
+            "context_id": session.context_id,
+            "history_ids": list(session.history_ids),
+            "updated": [
+                {
+                    "history_id": str(item.get("history_id") or ""),
+                    "token_usage": int(item.get("token_usage") or 0),
+                    "summary": str(item.get("summary") or ""),
+                }
+                for item in updates
+                if isinstance(item, Mapping)
+            ],
+            "after_compaction": True,
         }
 
     @router.get("/v1/models")
@@ -2161,23 +2661,6 @@ def create_openai_router(
         last_render = _LAST_RENDER.pop(request_id, None)
         if last_render is not None and last_render[1] == "replay":
             remember_history_ratio(conversation_key, last_render[0], prompt_tokens)
-        # 这一轮上游实测的输入 token 写回会话槽位，下一轮据此判断要不要重建
-        slot = _TURN_SLOT.pop(request_id, None)
-        if slot is not None and prompt_tokens > 0:
-            try:
-                history_store.set_prompt_tokens(slot[0], slot[1], prompt_tokens)
-            except Exception:
-                pass
-        if (
-            slot is not None
-            and status >= 400
-            and native_agent.should_rebase_on_error(error)
-        ):
-            # 带工具只出思考/什么都没出：下一轮别在旧会话上继续，直接重建
-            try:
-                history_store.mark_rebase(slot[0], slot[1])
-            except Exception:
-                pass
         completion_tokens = int(payload.get("completion_tokens") or 0)
         total_tokens = int(
             payload.get("total_tokens") or prompt_tokens + completion_tokens
@@ -2241,14 +2724,16 @@ def create_openai_router(
         下游把这条记录当成"结算中"，不会把未知的缓存与积分伪装成 0。
         """
 
-        # 总窗口跟随设置；间隔递增，最后一次补齐到窗口上限
-        window = max(30.0, float(getattr(config, "billing_window_seconds", 90) or 90))
-        fractions = (1 / 12, 1 / 6, 1 / 4, 1 / 2)
-        delays = tuple(max(1.0, round(window * fraction, 1)) for fraction in fractions)
-        attempts = len(delays)
-        for attempt in range(max(1, attempts)):
+        # 总窗口与轮询间隔都跟随设置：每 N 秒查一次上游，窗口内没到账就估算
+        window = max(1.0, float(getattr(config, "billing_window_seconds", 60) or 60))
+        interval = max(1.0, float(getattr(config, "billing_scan_seconds", 5) or 5))
+        started = time.monotonic()
+        while True:
+            remaining = window - (time.monotonic() - started)
+            if remaining <= 0:
+                break
             try:
-                await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
+                await asyncio.sleep(min(interval, remaining))
                 result = await activity.session_usage(config, token, session_id)
                 if not result.get("ok"):
                     continue
@@ -2262,7 +2747,7 @@ def create_openai_router(
                 )
                 added_input = int(delta.get("input_tokens") or 0)
                 if prompt_tokens > 0 and added_input <= 0:
-                    # 账单还没结算到这一轮，留待下次退避重查
+                    # 账单还没结算到这一轮，留待下次轮询重查
                     continue
                 if prompt_tokens > 0:
                     # 增量与本轮 prompt 差太远，说明账上混进了别的请求
@@ -2285,7 +2770,7 @@ def create_openai_router(
                 return
             except Exception:
                 logger.debug("billing lookup failed", exc_info=True)
-        # 60 秒窗口内一直没拿到账单：按账号最近单价估算，避免文本通道留空
+        # 窗口内一直没拿到账单：按账号最近单价估算，避免文本通道留空
         if prompt_tokens > 0 and account_id:
             cached, credits = api_keys.estimate_credits(account_id, prompt_tokens)
             if credits > 0:
@@ -2370,37 +2855,24 @@ def create_openai_router(
         image_key: str,
         effective_effort: str,
         request_id: str,
-        explicit_key: bool = True,
-    ) -> AsyncIterator[dict[str, Any]]:
+        *,
+        protocol: str = "v3",
+    ) -> tuple[AsyncIterator[dict[str, Any]], Any]:
         """打开原生工具通道；不可用时抛 NativeUnavailable 交给文本通道。"""
 
-        server_history = bool(getattr(config, "native_server_history", False))
+        use_v5 = protocol == "v5"
         # 闲置超过这个时长就不再续接：客户端换新任务时可能撞上同一个会话键
         # （第一句相同），接上去会带着旧任务的上下文回答。
         history_ttl = int(getattr(config, "native_history_ttl", 0) or 0)
-        # 工具结果后夹带用户输入：引用服务端历史续接同一会话，而不是整段重放
-        followup_history = server_history and bool(
-            getattr(config, "native_followup_history", True)
-        )
         history_images = image_store.list(
             image_key,
             ttl=int(getattr(config, "image_history_ttl", 0) or 0),
         )
-        # 压缩/摘要相关的状态：续接（commit）分支不会重算，必须先初始化
-        summary_text = ""
-        compact_notice = ""
-        rebasing = False
-        states: list[Any] = []
-        stale: list[str] = []
-        target: Any = None
-        # 压缩轮要先把 turn 交给调用方，这里留一个外层绑定。
         turn: Any = None
 
         def reset_native_state(conversation: str = "") -> None:
             # 任务没建成或整体失败：只丢这条上游会话的状态，其它并行分支保留
             native_store.clear(conversation_key, conversation)
-            if server_history:
-                history_store.clear(conversation_key, conversation)
 
         # 回灌/重放带工具结果的轮次时不再强制调用工具，和主链路的
         # effective_tool_choice 保持一致。
@@ -2418,6 +2890,14 @@ def create_openai_router(
         # 引用，模型需要时调用它把图片内容回灌给上游。
         if _has_images(payload.messages) or history_images:
             entries = entries + [native_agent.view_image_entry()]
+        if not use_v5:
+            # V3 续接只保留单条工具结果前约 1.7 万字节；网关内部工具让模型
+            # 能按偏移读回被截断的完整结果，不暴露给下游客户端。
+            entries = entries + [native_agent.read_tool_result_entry()]
+            back_map = dict(back_map)
+            back_map[
+                native_agent.MCP_TOOL_PREFIX + native_agent.READ_TOOL_RESULT_NAME
+            ] = native_agent.READ_TOOL_RESULT_NAME
         if not entries:
             raise native_agent.NativeUnavailable("no usable tool definitions")
         # 原生通道原样发送完整 schema（不压缩），记体积便于判断请求体为什么大。
@@ -2439,6 +2919,7 @@ def create_openai_router(
             item
             for item in native_store.list(conversation_key)
             if native_agent.state_is_fresh(item, history_ttl)
+            and (str(getattr(item, "protocol", "v3") or "v3") == protocol)
         ]
         session = sessions[0] if sessions else None
         matched, contents = [], {}
@@ -2450,18 +2931,12 @@ def create_openai_router(
                 session, matched, contents = candidate, hit, hit_contents
         # 诊断：记下这一轮为什么没走续接。只用于日志，不改变判定。
         replay_reason = ""
-        followup = None
         if session is not None and native_agent.has_followup_instruction(
             session, payload.messages
         ):
             # commit 只能回灌工具结果，接不住同一请求里追加的用户指令或图片：
-            # 这个任务不能续。开着服务端历史时由下面的 followup 方案引用历史
-            # 在同一会话里续接；否则整段历史重开一个原生任务。两条路都不会
-            # 丢掉新内容。
+            # 这个任务不能续，整段历史重开一个原生任务。
             replay_reason = "followup_instruction"
-            # 内置 Task 的调用结果只能按整段历史回放，见下面的 builtin_subagent
-            if not native_agent.builtin_subagent_pending(session.pending):
-                followup = session
             native_store.clear(conversation_key, session.conversation_id)
             session = None
             matched, contents = [], {}
@@ -2479,39 +2954,6 @@ def create_openai_router(
             native_store.clear(conversation_key, session.conversation_id)
             session = None
             matched, contents = [], {}
-        # 客户端压缩历史后，待回灌的工具结果可能整条被裁掉：commit 无从下手，
-        # 整段重放又会丢任务状态（实测模型直接写一段总结收尾）。能确认是同一
-        # 条对话时，补一条「结果未回传」，用服务端历史继续。
-        rescue_tail: Optional[list[Mapping[str, Any]]] = None
-        if (
-            server_history
-            and followup_history
-            and session is not None
-            and not matched
-            and session.pending
-            and record.id == session.account_id
-            and not native_agent.builtin_subagent_pending(session.pending)
-        ):
-            rescue_state = next(
-                (
-                    item
-                    for item in history_store.list(conversation_key)
-                    if item.conversation_id == session.conversation_id
-                ),
-                None,
-            )
-            rescue_tail = native_agent.dropped_pending_tail(
-                rescue_state, session, payload.messages
-            )
-            if rescue_tail:
-                replay_reason = "pending_dropped"
-                followup = session
-                native_store.clear(conversation_key, session.conversation_id)
-                matched, contents = [], {}
-                logger.info(
-                    "native pending results dropped by client; "
-                    "continuing on server history"
-                )
         # 客户端常把图片和问题拆成两条用户消息：取最近一条带图片的用户消息
         # 作为本轮附件；只认最后一条会把图丢掉。
         image_index, image_content = native_agent.last_user_image(payload.messages)
@@ -2546,15 +2988,275 @@ def create_openai_router(
                 await asyncio.sleep(delay)
             return ""
 
+        def v5_auto_tool(
+            item: Mapping[str, Any], arguments: str
+        ) -> Optional[dict[str, Any]]:
+            """V5 网关内部工具代答：历史图片 view_image。"""
+
+            if str(item.get("name") or "") != native_agent.VIEW_IMAGE_NAME:
+                return None
+            call_id = str(item.get("id") or "")
+            v5_name = str(item.get("v5_name") or native_v5.DEFER_TOOL)
+            index = 0
+            try:
+                args = json.loads(arguments or "{}")
+                if isinstance(args, Mapping):
+                    index = int(args.get("index") or 0)
+            except (ValueError, TypeError):
+                index = 0
+            ref = image_store.get(image_key, index)
+            if ref:
+                result = native_v5.tool_result_entry(
+                    call_id,
+                    v5_name,
+                    f"已查看历史图片 #{index}",
+                )
+                result["images"] = [
+                    {
+                        "url": ref["image_id"],
+                        "media_type": ref["media_type"],
+                    }
+                ]
+                return result
+            return native_v5.tool_result_entry(
+                call_id,
+                v5_name,
+                f"没有找到历史图片 #{index}",
+                is_error=True,
+            )
+
+        if (
+            use_v5
+            and session is not None
+            and not matched
+            and not _v5_history_matches_payload(session, payload.messages)
+        ):
+            # 同键下可能有并行分支；找历史签名对得上的那条复用上下文。
+            for candidate in sessions:
+                if candidate is session:
+                    continue
+                if (
+                    candidate.account_id == record.id
+                    and candidate.context_id
+                    and candidate.history_ids
+                    and _v5_history_matches_payload(
+                        candidate, payload.messages
+                    )
+                ):
+                    session = candidate
+                    break
         continuation = bool(
             session and matched and record.id == session.account_id
         )
-        if continuation:
+        resume_v5 = bool(
+            use_v5
+            and session is not None
+            and not matched
+            and record.id == session.account_id
+            and session.context_id
+            and session.history_ids
+            and _v5_history_matches_payload(session, payload.messages)
+        )
+        if resume_v5:
+            # 新用户轮复用已有 V5 context：只发本轮用户输入，旧历史由
+            # history_id_list 指定，避免每轮整段重放。
+            last_assistant = -1
+            for index, message in enumerate(payload.messages):
+                if (
+                    isinstance(message, Mapping)
+                    and str(message.get("role") or "").lower()
+                    == "assistant"
+                ):
+                    last_assistant = index
+            tail_start = last_assistant + 1
+            tail = [
+                message
+                for message in payload.messages[tail_start:]
+                if isinstance(message, Mapping)
+                and str(message.get("role") or "").lower() == "user"
+            ]
+            if not tail:
+                tail = [
+                    message
+                    for message in payload.messages
+                    if isinstance(message, Mapping)
+                    and str(message.get("role") or "").lower() == "user"
+                ][-1:]
+            rel_image_index = (
+                image_index - tail_start if image_index >= tail_start else -1
+            )
+            resume_prompt = native_agent.render_messages(
+                tail,
+                0,
+                image_refs=history_images,
+                attached_image_index=rel_image_index,
+            )
+            urls = (
+                list(
+                    dict.fromkeys(
+                        ide_chat.collect_image_urls(
+                            [{"role": "user", "content": image_content}]
+                        )
+                    )
+                )
+                if image_content
+                else []
+            )
+            uploaded = (
+                await asyncio.gather(
+                    *(upload_image_id(url) for url in urls),
+                    return_exceptions=True,
+                )
+                if urls
+                else []
+            )
+            image_ids: list[str] = []
+            uploaded_images: list[tuple[str, str]] = []
+            for url, image_id in zip(urls, uploaded):
+                if not isinstance(image_id, str) or not image_id:
+                    continue
+                image_ids.append(image_id)
+                uploaded_images.append((image_id, _image_media_type(url)))
+            if urls and not image_ids:
+                raise native_agent.NativeUnavailable("image upload failed")
+            if uploaded_images:
+                image_store.append(image_key, uploaded_images)
+            resume_prompt += native_agent.prompt_rules(
+                native_choice, payload.parallel_tool_calls, entries
+            )
+            user_message_id = "m_" + uuid.uuid4().hex[:16]
+            agent_run_id = session.agent_run_id or (
+                "r_" + uuid.uuid4().hex[:16]
+            )
+            resume_turn = native_agent.NativeTurn(
+                conversation_id=session.conversation_id,
+                session_id=session.conversation_id,
+                agent_run_id=agent_run_id,
+                request_seq=1,
+                protocol="v5",
+                context_id=session.context_id,
+                user_message_id=user_message_id,
+                history_ids=list(session.history_ids),
+                histories=list(session.histories),
+                after_compaction=session.after_compaction,
+            )
+            body = native_v5.build_resume_body(
+                resume_turn,
+                prompt=resume_prompt,
+                image_ids=image_ids,
+                effort=effective_effort,
+                histories=(
+                    list(session.histories) if session.histories else None
+                ),
+            )
+            path = native_v5.GENERATE_PATH
+            turn_args = dict(
+                conversation_id=session.conversation_id,
+                session_id=session.conversation_id,
+                agent_run_id=agent_run_id,
+                request_seq=1,
+                protocol="v5",
+                context_id=session.context_id,
+                user_message_id=user_message_id,
+                history_ids=list(session.history_ids),
+                histories=list(session.histories),
+                after_compaction=session.after_compaction,
+            )
+            conversation_id = session.conversation_id
+            logger.info(
+                "native v5 resume: histories=%d prompt_chars=%d images=%d after_compaction=%s",
+                len(turn_args["history_ids"]),
+                len(resume_prompt),
+                len(image_ids),
+                bool(session.after_compaction),
+            )
+        elif continuation and use_v5:
+            # V5 续接：把客户端工具结果转成 ToolResult 列表（含工具结果图片），
+            # 用 context_id + history_id_list 继续同一上下文。上一轮同轮已
+            # 代答/执行的工具结果也要一并回灌。
+            results: list[dict[str, Any]] = [
+                dict(item)
+                for item in (session.auto_results or [])
+                if isinstance(item, Mapping)
+            ]
+            for item in matched:
+                call_id = str(item.get("id") or "")
+                v5_name = str(item.get("v5_name") or native_v5.DEFER_TOOL)
+                content = contents.get(call_id, "")
+                result = native_v5.tool_result_entry(
+                    call_id, v5_name, content
+                )
+                urls = list(
+                    dict.fromkeys(
+                        ide_chat.collect_image_urls(
+                            [{"role": "user", "content": content}]
+                        )
+                    )
+                )
+                if urls:
+                    uploaded_pairs = await asyncio.gather(
+                        *(upload_image_id(url) for url in urls),
+                        return_exceptions=True,
+                    )
+                    images: list[dict[str, str]] = []
+                    for url, image_id in zip(urls, uploaded_pairs):
+                        if isinstance(image_id, str) and image_id:
+                            images.append(
+                                {
+                                    "url": image_id,
+                                    "media_type": _image_media_type(url),
+                                }
+                            )
+                    if images:
+                        result["images"] = images
+                results.append(result)
+            v5_turn = native_agent.NativeTurn(
+                conversation_id=session.conversation_id,
+                session_id=session.conversation_id,
+                agent_run_id=session.agent_run_id,
+                request_seq=1,
+                protocol="v5",
+                context_id=session.context_id,
+                user_message_id=session.user_message_id,
+                history_ids=list(session.history_ids),
+                histories=list(session.histories),
+                after_compaction=session.after_compaction,
+            )
+            body = native_v5.build_continue_body(v5_turn, results)
+            path = native_v5.GENERATE_PATH
+            turn_args = dict(
+                conversation_id=session.conversation_id,
+                session_id=session.conversation_id,
+                agent_run_id=session.agent_run_id,
+                request_seq=1,
+                protocol="v5",
+                context_id=session.context_id,
+                user_message_id=session.user_message_id,
+                history_ids=list(session.history_ids),
+                histories=list(session.histories),
+                after_compaction=session.after_compaction,
+            )
+            logger.info(
+                "native v5 continue: results=%d history=%d after_compaction=%s",
+                len(results),
+                len(turn_args["history_ids"]),
+                bool(session.after_compaction),
+            )
+        elif continuation:
             # 诊断：上游续接通道实测只保留工具结果的前约 2 万字符，记下每次的体积。只用于日志。
             _sizes = sorted(
                 (len(value) if isinstance(value, str) else len(str(value)) for value in contents.values()),
                 reverse=True,
             )
+            # 大工具结果完整内容留在网关内存，供 read_tool_result 分段读取。
+            for item in matched:
+                call_id = str(item.get("id") or "")
+                raw = native_agent._text_of(contents.get(call_id, ""))
+                if (
+                    len(raw.encode("utf-8"))
+                    > native_agent.TOOL_RESULT_LIMIT_BYTES
+                ):
+                    tool_result_store.put(call_id, raw)
             logger.info(
                 "native commit: results=%d max_chars=%d over20k=%d",
                 len(contents),
@@ -2610,12 +3312,7 @@ def create_openai_router(
         else:
             conversation_id = uuid.uuid4().hex[:24]
             session_id = ""
-            history_ids: list[str] = []
             replay_messages: Any = payload.messages
-            plan: Any = None
-            plan_reason = ""
-            # 图片上传只依赖本轮消息，和服务端历史校验互不依赖。先起上传
-            # 任务，校验完直接取结果，省掉「先查历史、再传图」的串行等待。
             # 只上传最近一条带图片的用户消息：更早的图片已在正文留引用，
             # 重复上传会让模型把它们都当成本轮附件。
             urls = (
@@ -2642,240 +3339,16 @@ def create_openai_router(
             # 对代码类内容会低估，导致超限请求被原样发出去。
             input_limit = _prompt_token_limit(resolved)
             native_ratio = float(getattr(config, "native_history_ratio", 0) or 0)
-            compact_mode = bool(
-                getattr(config, "native_compact_summary", False)
-            ) and native_ratio > 0
-            # 摘要模式提前触发，赶在上游 0.9 压缩线之前
-            trigger_ratio = min(native_ratio, 0.85) if compact_mode else native_ratio
-            # 重建判定只读本地状态，先算出来：命中压缩时提示要抢在总结之前发，
-            # 否则首字会被整段总结（实测 27s）压住。
-            if server_history:
-                states = history_store.list(conversation_key)
-                # 先按本地状态选出这一轮真要续接的槽位，再判断要不要重建。
-                # 客户端自己压缩过上下文后，早先那个大槽位已经和当前消息对不上，
-                # 把整个键下所有超线槽位都算进来会逼着每轮整段重放并重新总结
-                # （实测 26.2 万上下文被一条 79.9 万的旧记录顶到重建）。
-                plan, state = native_agent.plan_history_turn_multi(
-                    states,
-                    payload.messages,
-                    record.id,
-                    allow_tool_tail=followup_history,
-                    ttl=history_ttl,
-                    # 客户端没给会话 id 时同一个键下可能挤着好几条会话，
-                    # 桥接会把新会话挂到旧历史上，只能整段重放。
-                    allow_bridge=explicit_key,
-                )
-                if rescue_tail:
-                    # 待回灌结果已经补出来了：优先用它续接。anchor 会把这次
-                    # 请求当成普通追问，那个工具调用就一直悬在服务端。
-                    plan = native_agent.HistoryPlan()
-                stale = native_agent.rebase_candidates(
-                    [state], input_limit, trigger_ratio, record.id
-                )
-                # 续不上任何槽位时只能整段重放：用本轮真实渲染量判超线，超了
-                # 就按重建处理（清掉对不上的槽位、收紧预算）。否则每轮硬裁几
-                # 百万字符，上游常以空轮收场，然后一直回退文本通道。
-                replay_rebase = (
-                    not stale
-                    # 能补结果续接时不用重放，客户端视图多大都不影响这一轮
-                    and not rescue_tail
-                    and plan.mode == "replay"
-                    and _replay_over_budget(
-                        conversation_key,
-                        payload.messages,
-                        input_limit,
-                        trigger_ratio,
-                    )
-                )
-                if replay_rebase:
-                    stale = [
-                        item.conversation_id
-                        for item in states
-                        if item.account_id == record.id
-                    ]
-                    logger.info(
-                        "native replay over budget; rebasing %d stale slot(s)",
-                        len(stale),
-                    )
-                rebasing = bool(stale) or replay_rebase
-                if rebasing and compact_mode:
-                    target = state
-                    if target is not None and getattr(
-                        config, "native_compact_notice", False
-                    ):
-                        # 总结要几十秒，提示必须在总结开始前就到达客户端
-                        compact_notice = "正在压缩上下文…"
 
         async def prepare_create() -> None:
-            """新建原生任务：总结、渲染、建 body。只在新会话/重建轮跑。"""
+            """新建原生任务：渲染、建 body。只在新会话轮跑。"""
 
-            nonlocal body, compact_notice, conversation_id, history_ids, path
-            nonlocal plan, plan_reason, replay_messages, replay_reason, session_id
-            nonlocal summary_text, turn_args
+            nonlocal body, path, replay_messages, replay_reason, turn_args
 
-            if server_history:
-                # 服务端历史只增不减，增量续聊又不经过裁剪；涨到占比线就重建。
-                if stale:
-                    if compact_mode and target is not None:
-                        try:
-                            summary_text = await native_agent.summarize_history(
-                                config,
-                                secrets.token,
-                                record.user_id,
-                                device,
-                                resolved,
-                                target,
-                                transport=transport,
-                                client=async_client,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning(
-                                "native compact summary failed: %s", exc
-                            )
-                        if summary_text:
-                            logger.info(
-                                "native compact: summary_chars=%d "
-                                "prompt_tokens=%d",
-                                len(summary_text),
-                                target.prompt_tokens,
-                            )
-                        else:
-                            logger.info(
-                                "native compact: summary empty; falling back "
-                                "to truncated replay"
-                            )
-                    if not compact_notice and getattr(
-                        config, "native_compact_notice", False
-                    ):
-                        compact_notice = (
-                            "正在压缩上下文…（历史较长，已总结后继续）"
-                            if summary_text
-                            else "正在压缩上下文…（已裁剪较早的历史）"
-                        )
-                    for item in states:
-                        if item.conversation_id in stale:
-                            logger.info(
-                                "native rebase: conv=%s prompt_tokens=%d "
-                                "needs_rebase=%s limit=%d",
-                                item.conversation_id[:8],
-                                item.prompt_tokens,
-                                item.needs_rebase,
-                                native_agent.rebase_threshold(
-                                    input_limit, trigger_ratio
-                                ),
-                            )
-                            history_store.clear(
-                                conversation_key, item.conversation_id
-                            )
-                    plan = native_agent.HistoryPlan()
-                    state = None
-                    plan_reason = (
-                        "rebase_summary" if summary_text else "rebase"
-                    )
-                else:
-                    # 续接方案在判断「要不要重建」前就算好了：这里直接用，
-                    # 不再按同一批状态重算一遍。
-                    if (
-                        plan.mode == "replay"
-                        and followup is not None
-                        and followup_history
-                    ):
-                        # 工具结果后夹带的用户输入让增量续接对不上；历史其实都在
-                        # 服务端，引用它、只发工具结果和追加输入。
-                        follow_state = next(
-                            (
-                                item
-                                for item in states
-                                if item.conversation_id == followup.conversation_id
-                            ),
-                            None,
-                        )
-                        plan = native_agent.plan_followup_turn(
-                            follow_state,
-                            followup,
-                            payload.messages,
-                            record.id,
-                            ttl=history_ttl,
-                        )
-                        if plan.mode in {"replay", "anchor"} and rescue_tail:
-                            # 结果被压缩裁掉时 followup_tail 对不上，用补出来的
-                            # 尾巴接回同一条服务端历史。
-                            plan = native_agent.plan_dropped_pending_turn(
-                                follow_state,
-                                followup,
-                                rescue_tail,
-                                record.id,
-                                ttl=history_ttl,
-                            )
-                            if plan.mode == "followup":
-                                logger.info(
-                                    "native continuing after dropped tool results"
-                                )
-                    if plan.mode in {"incremental", "anchor", "bridge", "followup"}:
-                        # 续接都依赖服务端仍留着那些历史条目；缺了就退回重放。
-                        missing = await native_agent.query_history(
-                            config,
-                            secrets.token,
-                            record.user_id,
-                            device,
-                            plan.history_ids,
-                            transport=transport,
-                            client=async_client,
-                        )
-                        if missing is None or missing:
-                            logger.info(
-                                "native server history unavailable or missing %s "
-                                "item(s); replaying full history",
-                                "unknown" if missing is None else len(missing),
-                            )
-                            plan = native_agent.HistoryPlan()
-                            plan_reason = "server_missing_history"
-                if not rebasing and plan.mode in {
-                    "incremental",
-                    "anchor",
-                    "bridge",
-                    "followup",
-                }:
-                    conversation_id = plan.conversation_id
-                    session_id = uuid.uuid4().hex[:24]
-                    history_ids = plan.history_ids
-                    replay_messages = plan.tail
-                    if plan.mode == "anchor":
-                        # 客户端历史与服务端对得上：只发新增的尾巴，不重放整段
-                        logger.info(
-                            "native continuing with server history (tail only)"
-                        )
-                    elif plan.mode == "bridge":
-                        # 客户端只发来一小段视图（问答复述、压缩摘要），续接规则
-                        # 对不上但它显然还在同一条会话里：把这小段当尾巴挂到
-                        # 服务端历史后面。整段重放才会丢掉原任务。
-                        logger.info(
-                            "native client sent %d message(s); continuing with "
-                            "server history bridge",
-                            len(plan.tail),
-                        )
-                elif not rebasing and not plan_reason:
-                    plan_reason = native_agent.history_plan_reason_multi(
-                        states, payload.messages, record.id
-                    )
-            else:
-                plan_reason = "server_history_disabled"
-            # 重建时按占比的 75% 裁，留出余量，避免每轮都触发重建。
-            budget_ratio = (
-                native_ratio * native_agent.REBASE_HEADROOM if rebasing else native_ratio
-            )
-            token_budget = int(input_limit * budget_ratio) if budget_ratio > 0 else 0
+            token_budget = int(input_limit * native_ratio) if native_ratio > 0 else 0
             configured = int(getattr(config, "native_history_chars", 0) or 0)
             history_ratio, history_source = _history_ratio(conversation_key)
             trim_ratio = history_ratio if history_source == "measured" else 0.0
-            if rebasing:
-                # 字符换算成 token 有误差，重建时再收 20%，否则裁完仍可能贴着
-                # 触发线，上一轮刚重建下一轮又重建，等于每轮整段重放。
-                trim_ratio = (
-                    max(_HISTORY_RATIO_MIN, trim_ratio * 0.8)
-                    if trim_ratio
-                    else _HISTORY_RATIO_MIN
-                )
             # 工具结果里的图片：上游重放只读工具消息的文字，图片块会被丢掉。
             # 先上传，正文换成引用文字，图片本身作为本轮附件提交。
             tool_urls = native_agent.tool_image_urls(replay_messages)
@@ -2929,15 +3402,31 @@ def create_openai_router(
                 image_store.append(image_key, uploaded_images)
             history_context = input_limit
             render_stats: dict[str, Any] = {}
-            if summary_text:
-                # 摘要模式：新的首轮输入 = 摘要 + 最近几轮原文，不再按比例裁。
-                prompt = native_agent.render_summary_prompt(
-                    summary_text,
-                    payload.messages,
-                    history_images,
-                    attached_image_index=image_index,
+            prompt = native_agent.render_messages(
+                replay_messages,
+                0,
+                image_refs=history_images,
+                attached_image_index=native_agent.last_user_image(
+                    replay_messages
+                )[0],
+            )
+            history_budget, need_trim = _native_trim_budget(
+                prompt,
+                token_budget,
+                configured,
+                trim_ratio,
+            )
+            if need_trim:
+                prompt = native_agent.render_messages(
+                    replay_messages,
+                    history_budget,
+                    image_refs=history_images,
+                    stats=render_stats,
+                    attached_image_index=native_agent.last_user_image(
+                        replay_messages
+                    )[0],
                 )
-                history_budget = len(prompt)
+            else:
                 render_stats.update(
                     {
                         "before": len(prompt),
@@ -2946,74 +3435,96 @@ def create_openai_router(
                         "estimated_tokens": ide_chat._estimate_tokens(prompt),
                     }
                 )
-            else:
-                prompt = native_agent.render_messages(
-                    replay_messages,
-                    0,
-                    image_refs=history_images,
-                    attached_image_index=native_agent.last_user_image(
-                        replay_messages
-                    )[0],
-                )
-                history_budget, need_trim = _native_trim_budget(
-                    prompt,
-                    token_budget,
-                    configured,
-                    trim_ratio,
-                )
-                if need_trim:
-                    prompt = native_agent.render_messages(
-                        replay_messages,
-                        history_budget,
-                        image_refs=history_images,
-                        stats=render_stats,
-                        attached_image_index=native_agent.last_user_image(
-                            replay_messages
-                        )[0],
-                    )
-                else:
-                    render_stats.update(
-                        {
-                            "before": len(prompt),
-                            "after": len(prompt),
-                            "truncated": False,
-                            "estimated_tokens": ide_chat._estimate_tokens(prompt),
-                        }
-                    )
             # 历史图片的查看方式写在 view_image 的工具描述里，不再在 prompt 末尾
             # 追加说明段落：它紧贴用户消息，会被当成用户本轮输入的一部分。
             prompt += native_agent.prompt_rules(
                 native_choice, payload.parallel_tool_calls, entries
             )
-            # 原生任务只认上传后的引用编号；图片上传已在渲染前完成。
-            body = native_agent.build_create_body(
-                resolved,
-                config,
-                device,
-                conversation_id=conversation_id,
-                prompt=prompt,
-                entries=entries,
-                effort=effective_effort,
-                image_ids=image_ids,
-                session_id=session_id,
-                history_ids=history_ids,
-            )
-            logger.info(
-                "native create: agent_type=%s function=%s mode=%s "
-                "extra_keys=%s history_ids=%d prompt_chars=%d",
-                body.get("agent_type"),
-                body.get("function"),
-                body.get("mode_type"),
-                sorted(str(key) for key in (body.get("extra_config") or {}).keys()),
-                len(body.get("history_id_list") or []),
-                len(prompt),
-            )
-            path = native_agent.CREATE_PATH
-            turn_args = dict(
-                conversation_id=conversation_id,
-                session_id=session_id or conversation_id,
-                request_seq=1,
-            )
+            if use_v5:
+                prompt = native_v5.prompt_with_tool_rules(prompt, entries)
+                prompt_tokens = ide_chat._estimate_tokens(prompt)
+                v5_prompt_limit = min(
+                    native_v5.MAX_PROMPT_TOKENS,
+                    max(0, _prompt_token_limit(resolved) - 8000),
+                )
+                if prompt_tokens > v5_prompt_limit:
+                    raise native_agent.NativeUnavailable(
+                        "native v5 prompt exceeds safe max context"
+                    )
+                after_compaction = (
+                    prompt_tokens >= native_v5.COMPACTION_NUDGE_TOKENS
+                )
+                user_message_id = "m_" + uuid.uuid4().hex[:16]
+                agent_run_id = "r_" + uuid.uuid4().hex[:16]
+                v5_turn = native_agent.NativeTurn(
+                    conversation_id=conversation_id,
+                    session_id=conversation_id,
+                    agent_run_id=agent_run_id,
+                    request_seq=1,
+                    protocol="v5",
+                    user_message_id=user_message_id,
+                    after_compaction=after_compaction,
+                )
+                body = native_v5.build_new_body(
+                    resolved,
+                    entries,
+                    prompt=prompt,
+                    turn=v5_turn,
+                    effort=effective_effort,
+                    image_ids=image_ids,
+                    after_compaction=after_compaction,
+                )
+                logger.info(
+                    "native v5 create: model=%s mode=2 prompt_chars=%d tokens=%d "
+                    "limit=%d after_compaction=%s tools=%d",
+                    (body.get("run_context") or {}).get("agent", {}).get("model_name"),
+                    len(prompt),
+                    prompt_tokens,
+                    v5_prompt_limit,
+                    after_compaction,
+                    len(entries),
+                )
+                path = native_v5.GENERATE_PATH
+                turn_args = dict(
+                    conversation_id=conversation_id,
+                    session_id=conversation_id,
+                    agent_run_id=agent_run_id,
+                    request_seq=1,
+                    protocol="v5",
+                    context_id="",
+                    user_message_id=user_message_id,
+                    history_ids=[],
+                    histories=[],
+                    after_compaction=after_compaction,
+                )
+            else:
+                # 原生任务只认上传后的引用编号；图片上传已在渲染前完成。
+                body = native_agent.build_create_body(
+                    resolved,
+                    config,
+                    device,
+                    conversation_id=conversation_id,
+                    prompt=prompt,
+                    entries=entries,
+                    effort=effective_effort,
+                    image_ids=image_ids,
+                    session_id=session_id,
+                )
+                logger.info(
+                    "native create: agent_type=%s function=%s mode=%s "
+                    "extra_keys=%s prompt_chars=%d",
+                    body.get("agent_type"),
+                    body.get("function"),
+                    body.get("mode_type"),
+                    sorted(str(key) for key in (body.get("extra_config") or {}).keys()),
+                    len(prompt),
+                )
+                path = native_agent.CREATE_PATH
+                turn_args = dict(
+                    conversation_id=conversation_id,
+                    session_id=session_id or conversation_id,
+                    request_seq=1,
+                )
             # 诊断日志：这一轮为什么新建任务而不是续接、重放了多少内容。
             if not replay_reason:
                 if session is None:
@@ -3022,17 +3533,13 @@ def create_openai_router(
                     replay_reason = "pending_mismatch"
                 elif record.id != session.account_id:
                     replay_reason = "account_changed"
-            mode = plan.mode if plan is not None else "replay"
             logger.info(
-                "native turn plan: mode=%s reason=%s%s msgs=%d pending=%d "
-                "history_ids=%d prompt_chars=%d truncated=%s limit=%d "
+                "native turn plan: mode=replay reason=%s msgs=%d pending=%d "
+                "prompt_chars=%d truncated=%s limit=%d "
                 "tokens=%d budget=%d ratio=%.2f/%s",
-                mode,
                 replay_reason,
-                "" if mode != "replay" else "/" + plan_reason,
                 len(payload.messages),
                 len(session.pending) if session is not None else 0,
-                len(history_ids),
                 len(prompt),
                 "...[history truncated]..." in prompt,
                 history_budget,
@@ -3062,30 +3569,27 @@ def create_openai_router(
                     render_stats.get("dropped_blocks", "-"),
                     render_stats.get("clipped_blocks", "-"),
                 )
-            # 整段重放时的字符/token 比例可以回填；增量/锚点只发了尾巴，不能用。
+            # 整段重放时的字符/token 比例可以回填。
             # 按 request_id 记，避免并发分支把各自的字符数/用量配错对。
-            _LAST_RENDER[request_id] = (len(prompt), mode)
+            _LAST_RENDER[request_id] = (len(prompt), "replay")
             if len(_LAST_RENDER) > 512:
                 _LAST_RENDER.clear()
 
         async def prepare() -> AsyncIterator[dict[str, Any]]:
-            """接起这一轮：续接轮直接提交，新会话先建任务。
-
-            拆成独立协程是为了压缩轮：客户端要先收到「正在压缩上下文…」，
-            这段几十秒的总结必须等提示发出去之后再跑。
-            """
+            """接起这一轮：续接轮直接提交，新会话先建任务。"""
 
             nonlocal turn
 
-            if not continuation:
+            if not continuation and not resume_v5:
                 await prepare_create()
 
             # 本轮的原生状态。空响应重试时每次重新构造，避免上一轮的
-            # task_id / history_ids / pending 混进新一轮。
-            turn_conversation = session.conversation_id if continuation else conversation_id
-            _TURN_SLOT[request_id] = (conversation_key, turn_conversation)
-            if len(_TURN_SLOT) > 512:
-                _TURN_SLOT.clear()
+            # task_id / pending 混进新一轮。
+            turn_conversation = (
+                session.conversation_id
+                if (continuation or resume_v5)
+                else conversation_id
+            )
             if turn is None:
                 turn = native_agent.NativeTurn(**turn_args)
             # 诊断：这一轮账单按哪个 id 查，出问题时可据此直接问上游
@@ -3128,26 +3632,49 @@ def create_openai_router(
             # 一次再试，而不是立刻回退文本通道。只补一次：传输层已按设置重试，
             # 两层都用满会把请求拖成几十次。续接轮不重试，避免重复回灌工具结果。
             empty_retries = (
-                1 if native_agent.retry_count(config) > 0 and path == native_agent.CREATE_PATH else 0
+                1
+                if native_agent.retry_count(config) > 0
+                and not (continuation or resume_v5)
+                else 0
             )
             while True:
-                raw = native_agent.stream_native(
-                    config,
-                    secrets.token,
-                    record.user_id,
-                    device,
-                    body,
-                    path,
-                    transport=transport,
-                    client=async_client,
-                )
-                adapted = native_agent.adapt(
-                    raw,
-                    turn,
-                    back_map,
-                    subagent,
-                    early_header=bool(config.native_early_tool_header),
-                )
+                if use_v5:
+                    adapted = native_v5.adapt_v5(
+                        config,
+                        secrets.token,
+                        record.user_id,
+                        device,
+                        turn,
+                        body,
+                        back_map,
+                        transport=transport,
+                        client=async_client,
+                        retries=(
+                            native_agent.retry_count(config)
+                            if not continuation
+                            else 0
+                        ),
+                        auto_tool=v5_auto_tool,
+                        internal_tools={native_agent.VIEW_IMAGE_NAME},
+                    )
+                else:
+                    raw = native_agent.stream_native(
+                        config,
+                        secrets.token,
+                        record.user_id,
+                        device,
+                        body,
+                        path,
+                        transport=transport,
+                        client=async_client,
+                    )
+                    adapted = native_agent.adapt(
+                        raw,
+                        turn,
+                        back_map,
+                        subagent,
+                        early_header=bool(config.native_early_tool_header),
+                    )
                 try:
                     buffered, ok = await _preflight(adapted)
                 except native_agent.NativeUnavailable:
@@ -3167,25 +3694,8 @@ def create_openai_router(
                 if empty_retries <= 0:
                     await native_billing_tracker.drop(turn.usage_id, request_id)
                     release_gate()
-                    # 只丢任务状态；服务端历史留着并标记重建，下一轮整段重放把
-                    # 会话压回预算内，而不是继续贴着上游压缩线续接。
+                    # 只丢任务状态；客户端历史已和任务脱节，下一轮整段重放。
                     native_store.clear(conversation_key, turn_conversation)
-                    if server_history:
-                        # 客户端历史已经和这些槽位脱节：只标记刚建的新会话没用，
-                        # 其它槽位下一轮照样「续不上」→ 继续整段重放。
-                        try:
-                            for item in history_store.list(conversation_key):
-                                if item.account_id == record.id:
-                                    history_store.mark_rebase(
-                                        conversation_key, item.conversation_id
-                                    )
-                            history_store.mark_rebase(
-                                conversation_key, turn_conversation
-                            )
-                        except Exception:
-                            logger.debug(
-                                "failed to mark stale history slots", exc_info=True
-                            )
                     raise native_agent.NativeUnavailable(
                         "native turn finished without any payload"
                     )
@@ -3202,12 +3712,24 @@ def create_openai_router(
             # 一轮的收尾事件：工具调用与完成信号。先攒着不发给下游，等确认这一轮
             # 不需要网关代答再放行。
             turn_end_events = {"tool_call", "turn_completion", "done", "workflow_finish"}
-            # 最后一轮的原生状态。网关代答会多跑几轮，续接信息和历史 ID 以这些轮为准。
-            final = {"turn": turn, "missing": False}
+            # 最后一轮的原生状态。网关代答会多跑几轮，以最后一轮为准。
+            final = {"turn": turn}
 
             def persist() -> None:
                 last = final["turn"]
-                if last.pending and last.task_id:
+                keep_v5 = bool(
+                    last.protocol == "v5"
+                    and last.context_id
+                    and last.history_ids
+                )
+                if keep_v5 or (
+                    last.pending
+                    and (
+                        last.task_id
+                        or last.protocol == "v5"
+                        or last.context_id
+                    )
+                ):
                     native_store.save(
                         native_agent.NativeSession(
                             conversation_key=conversation_key,
@@ -3220,37 +3742,17 @@ def create_openai_router(
                             account_id=record.id,
                             request_seq=last.request_seq,
                             pending=last.pending,
+                            protocol=last.protocol or "v3",
+                            context_id=last.context_id,
+                            user_message_id=last.user_message_id,
+                            history_ids=list(last.history_ids),
+                            histories=list(last.histories),
+                            auto_results=list(last.auto_results),
+                            after_compaction=last.after_compaction,
                         )
                     )
                 else:
                     native_store.clear(conversation_key, last.conversation_id)
-                if not server_history:
-                    return
-                # 只有整轮正常收尾才认这些 history_id。中途失败或服务端报缺历史时，
-                # 服务端的历史可能与本地记录对不上，丢掉这条会话的状态，下一轮重放。
-                if (
-                    last.completed
-                    and turn.history_ids
-                    and not turn.missing_history
-                    and not final["missing"]
-                ):
-                    history_store.record(
-                        conversation_key,
-                        turn.conversation_id,
-                        record.id,
-                        turn.history_ids,
-                        payload.messages,
-                    )
-                    native_agent.schedule_ack(
-                        config,
-                        secrets.token,
-                        record.user_id,
-                        device,
-                        turn.history_ids,
-                        transport=transport,
-                    )
-                else:
-                    history_store.clear(conversation_key, turn.conversation_id)
 
             async def chained() -> AsyncIterator[dict[str, Any]]:
                 """把一次下游请求需要的所有原生轮次接成一条流。
@@ -3276,9 +3778,9 @@ def create_openai_router(
                                 continue
                             yield event
 
-                        # 网关自己的 view_image：历史图片只留引用，模型要查看时
-                        # 直接把图片编号回灌到工具结果里，不交给下游客户端。
-                        view_calls: list[tuple[dict[str, Any], str]] = []
+                        # 网关内部工具（历史图片 view_image、截断结果读取
+                        # read_tool_result）：不交给下游客户端，直接回灌结果。
+                        internal_calls: list[tuple[dict[str, Any], str, str]] = []
                         other_calls: list[dict[str, Any]] = []
                         for item in final["turn"].pending or []:
                             if not isinstance(item, Mapping) or not item.get("name"):
@@ -3288,11 +3790,16 @@ def create_openai_router(
                                 str(item.get("arguments") or "{}"),
                                 back_map,
                             )
-                            if client_name == native_agent.VIEW_IMAGE_NAME:
-                                view_calls.append((dict(item), client_args))
+                            if client_name in {
+                                native_agent.VIEW_IMAGE_NAME,
+                                READ_TOOL_RESULT_NAME,
+                            }:
+                                internal_calls.append(
+                                    (dict(item), client_name, client_args)
+                                )
                             else:
                                 other_calls.append(dict(item))
-                        if view_calls and not other_calls:
+                        if internal_calls and not other_calls:
                             try:
                                 last = final["turn"]
                                 reply = native_agent.NativeTurn(
@@ -3302,11 +3809,23 @@ def create_openai_router(
                                     agent_run_id=last.agent_run_id,
                                     request_seq=last.request_seq + 1,
                                 )
-                                reply.history_ids = turn.history_ids
                                 contents: dict[str, str] = {}
                                 images: dict[str, list[dict[str, Any]]] = {}
-                                for item, client_args in view_calls:
+                                for item, client_name, client_args in internal_calls:
                                     call_id = str(item.get("id") or "")
+                                    if client_name == READ_TOOL_RESULT_NAME:
+                                        try:
+                                            args = json.loads(client_args or "{}")
+                                            if not isinstance(args, Mapping):
+                                                args = {}
+                                        except ValueError:
+                                            args = {}
+                                        contents[call_id] = tool_result_store.read_chunk(
+                                            str(args.get("tool_call_id") or ""),
+                                            offset=int(args.get("offset") or 0),
+                                            limit=int(args.get("limit") or 4000),
+                                        )
+                                        continue
                                     index = 0
                                     try:
                                         args = json.loads(client_args or "{}")
@@ -3329,7 +3848,7 @@ def create_openai_router(
                                     conversation_id=last.conversation_id,
                                     task_id=last.task_id,
                                     request_seq=reply.request_seq,
-                                    pending=[item for item, _ in view_calls],
+                                    pending=[item for item, _n, _a in internal_calls],
                                     contents=contents,
                                     user_id=record.user_id,
                                     device_id=device.device_id,
@@ -3373,9 +3892,6 @@ def create_openai_router(
                                     yield event
                                 return
                             final["turn"] = reply
-                            final["missing"] = (
-                                final["missing"] or reply.missing_history
-                            )
                             rounds += 1
                             continue
 
@@ -3404,8 +3920,6 @@ def create_openai_router(
                                 agent_run_id=last.agent_run_id,
                                 request_seq=last.request_seq + 1,
                             )
-                            # 各轮的历史 ID 攒进同一个列表，落库时不漏
-                            reply.history_ids = turn.history_ids
                             ids = [str(item.get("id") or "") for item in unsupported]
                             body = native_agent.build_commit_body(
                                 conversation_id=last.conversation_id,
@@ -3458,9 +3972,33 @@ def create_openai_router(
                                 yield event
                             return
                         final["turn"] = reply
-                        final["missing"] = final["missing"] or reply.missing_history
                         rounds += 1
                 finally:
+                    last_turn = final.get("turn") or turn
+                    if (
+                        use_v5
+                        and getattr(last_turn, "context_id", "")
+                        and not getattr(last_turn, "completed", False)
+                    ):
+                        try:
+                            await asyncio.wait_for(
+                                native_v5.stop_v5(
+                                    config,
+                                    secrets.token,
+                                    record.user_id,
+                                    device,
+                                    last_turn.context_id,
+                                    "cancel",
+                                    transport=transport,
+                                    client=async_client,
+                                ),
+                                timeout=5,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "native v5 stop on disconnect failed",
+                                exc_info=True,
+                            )
                     try:
                         persist()
                     except Exception:
@@ -3469,38 +4007,10 @@ def create_openai_router(
 
             return chained()
 
-        # 压缩轮：先把提示发给客户端，再在流里做总结、渲染、建任务和上游预读；
-        # 否则首字要等整段总结跑完（实测 27s）。
-        if compact_notice:
-            turn = native_agent.NativeTurn(
-                conversation_id=conversation_id,
-                session_id=conversation_id,
-                request_seq=1,
-            )
-
-            async def deferred_stream() -> AsyncIterator[dict[str, Any]]:
-                yield {"event": "reasoning_delta", "data": {"delta": compact_notice}}
-                try:
-                    inner = await prepare()
-                except native_agent.NativeUnavailable as exc:
-                    # 提示已经发出，回退文本通道来不及了：按上游错误收尾
-                    raise UpstreamError(str(exc), status_code=502) from exc
-                if payload.stream:
-                    inner = _queue_notice_stream(inner)
-                try:
-                    async for event in inner:
-                        yield event
-                finally:
-                    await inner.aclose()
-
-            return deferred_stream(), turn
-
         stream = await prepare()
         if payload.stream:
             # 排队等首字时先发一条「上游模型繁忙」，别让客户端对着空白等
             stream = _queue_notice_stream(stream)
-        if compact_notice:
-            stream = _notice_stream(stream, compact_notice)
         return stream, turn
 
     @router.post("/v1/chat/completions")
@@ -3560,10 +4070,13 @@ def create_openai_router(
             or "api"
         )
         first_token_ms = 0
-        conversation_key, explicit_key = _conversation_key(
+        conversation_key, explicit_key, explicit_session_id = _conversation_key(
             payload, request, auth.key_id or auth.name
         )
         image_key = _image_scope(conversation_key, explicit_key, client_ip)
+        public_conversation_id = (
+            explicit_session_id if explicit_key else conversation_key
+        )
         # 远程图片直链：上游不会代抓，进通道前统一下载成 data URL。放在会话
         # 键之后：图片块参与会话指纹，先下载会把键从 URL 变成 base64，
         # 升级或下载抖动时同一会话的账号粘性与原生任务会丢。
@@ -3583,6 +4096,11 @@ def create_openai_router(
         # Key 级账号绑定：空表示全部账号；非空时只在这些账号里挑号。
         # 绑定的账号全不可用时严格 503，不回落其他账号，否则绑定等于没绑。
         allowed = allowed_scope(auth)
+        native_tools_enabled = (
+            getattr(config, "native_tools", False)
+            and bool(payload.tools)
+            and payload.tool_choice != "none"
+        )
         # 显式指定账号优先；否则用对话绑定，但空闲太久或已吃掉该账号
         # 两成额度时会放弃绑定，交给下面的选号重新分配
         preferred = (
@@ -3593,6 +4111,12 @@ def create_openai_router(
         if allowed is not None and preferred and preferred not in allowed:
             # 绑定前留下的旧会话绑定不在白名单内，忽略它重新选号
             preferred = ""
+        if requested_account:
+            # 显式指定账号（测试台、排障）是一次定点测试：只允许用这一个号，
+            # 它不可用或出错时直接报错，不换号重试——否则测的是别的账号。
+            allowed = {requested_account}
+            if native_tools_enabled:
+                preferred = requested_account
         # 原生任务只存在于发起它的账号上，续接工具结果必须回到同一账号。
         if (
             getattr(config, "native_tools", False)
@@ -3619,24 +4143,6 @@ def create_openai_router(
                     allowed is None or native_session.account_id in allowed
                 ):
                     preferred = native_session.account_id
-            # 服务端历史同样只存在于发起它的账号上，续聊要回到同一账号。
-            if getattr(config, "native_server_history", False):
-                try:
-                    history = history_store.get(
-                        conversation_key,
-                        native_session.conversation_id if native_session else "",
-                    )
-                except Exception:
-                    history = None
-                if history is None:
-                    try:
-                        history = history_store.get(conversation_key)
-                    except Exception:
-                        history = None
-                if history and history.account_id and (
-                    allowed is None or history.account_id in allowed
-                ):
-                    preferred = history.account_id
         active = account_router.active(allowed)
         if not active:
             detail = (
@@ -3658,6 +4164,9 @@ def create_openai_router(
             raise HTTPException(status_code=503, detail=detail)
         failovers = max(0, int(config.account_failover_limit or 0))
         max_attempts = min(len(active), failovers + 1)
+        if requested_account:
+            # 指定账号时不换号：失败就按这个号的结果报错，不换别的号重试
+            max_attempts = 1
         allowed_attempts = max_attempts
         empty_retries = 0
         exclude: set[str] = set()
@@ -3779,11 +4288,10 @@ def create_openai_router(
             logger.info(
                 "attempt %d/%d account=%s", attempts, allowed_attempts, record.id
             )
-            # 会话的原生任务 / 服务端历史不在本次账号上时，这一轮只能整段重放；
+            # 会话的原生任务不在本次账号上时，这一轮只能整段重放；
             # 一次请求里只重放一次，再换号也是把全量上下文重发一遍。
             owners = _state_owner_accounts(
                 native_store,
-                history_store,
                 conversation_key,
                 int(getattr(config, "native_history_ttl", 0) or 0),
             )
@@ -3837,7 +4345,7 @@ def create_openai_router(
                     str(reasoning.get("default") or ""),
                 )
             if explicit_key:
-                session_id = conversation_key
+                session_id = explicit_session_id
             else:
                 session_id = str(
                     uuid.uuid5(
@@ -3882,22 +4390,44 @@ def create_openai_router(
                 native_used = False
                 native_turn = None
                 billing_session_id = upstream_session_id
-                if _native_enabled(payload, web) and not native_unsupported(
-                    record.id, payload.model
+                if (
+                    _native_enabled(payload, web)
+                    and not native_unsupported(record.id, payload.model)
                 ):
+                    prefer_v5 = bool(getattr(config, "native_v5", False))
                     try:
-                        stream, native_turn = await _open_native(
-                            record,
-                            secrets,
-                            device,
-                            resolved,
-                            payload,
-                            conversation_key,
-                            image_key,
-                            effective_effort,
-                            request_id,
-                            explicit_key=explicit_key,
-                        )
+                        try:
+                            stream, native_turn = await _open_native(
+                                record,
+                                secrets,
+                                device,
+                                resolved,
+                                payload,
+                                conversation_key,
+                                image_key,
+                                effective_effort,
+                                request_id,
+                                protocol="v5" if prefer_v5 else "v3",
+                            )
+                        except native_agent.NativeUnavailable as v5_exc:
+                            if not prefer_v5:
+                                raise
+                            logger.warning(
+                                "native v5 unavailable, falling back to v3: %s",
+                                v5_exc,
+                            )
+                            stream, native_turn = await _open_native(
+                                record,
+                                secrets,
+                                device,
+                                resolved,
+                                payload,
+                                conversation_key,
+                                image_key,
+                                effective_effort,
+                                request_id,
+                                protocol="v3",
+                            )
                         native_used = True
                         transport_used = "native"
                         billing_session_id = native_turn.conversation_id
@@ -3948,49 +4478,48 @@ def create_openai_router(
                             payload.messages,
                             transport=transport,
                         )
-                    else:
-                        body = ide_chat.build_body(
-                            resolved,
-                            payload.messages,
-                            tools=payload.tools,
-                            tool_choice=effective_tool_choice,
-                            parallel_tool_calls=payload.parallel_tool_calls,
-                            session_id=upstream_session_id,
-                            reasoning_effort=effective_effort,
-                            max_tool_result_chars=int(
-                                config.tool_result_max_chars or 0
-                            ),
-                            max_history_chars=_merge_char_budget(
-                                int(config.history_max_chars or 0), text_chars_budget
-                            ),
-                            max_history_messages=int(
-                                config.history_max_messages or 0
-                            ),
-                            max_prompt_tokens=max_prompt_tokens,
-                            # 文本桥接固定提醒「已执行的调用不要重跑」：它只在
-                            # 回退通道生效，开关已让位给「工具调用提前显示」。
-                            include_completed_calls=True,
-                        )
-                        # 这一轮实际发出的字符数，配合上游 usage 回填真实
-                        # 字符/token；文本通道是主力，没有它比例永远学不到。
-                        _LAST_RENDER[request_id] = (
-                            sum(
-                                ide_chat._history_message_size(item, False)
-                                for item in body.get("messages") or []
-                                if isinstance(item, Mapping)
-                            ),
-                            "replay",
-                        )
-                        stream = ide_chat.stream_raw(
-                            config,
-                            secrets.token,
-                            record.user_id,
-                            device,
-                            resolved,
-                            body,
-                            transport=transport,
-                            client=async_client,
-                        )
+                    body = ide_chat.build_body(
+                        resolved,
+                        payload.messages,
+                        tools=payload.tools,
+                        tool_choice=effective_tool_choice,
+                        parallel_tool_calls=payload.parallel_tool_calls,
+                        session_id=upstream_session_id,
+                        reasoning_effort=effective_effort,
+                        max_tool_result_chars=int(
+                            config.tool_result_max_chars or 0
+                        ),
+                        max_history_chars=_merge_char_budget(
+                            int(config.history_max_chars or 0), text_chars_budget
+                        ),
+                        max_history_messages=int(
+                            config.history_max_messages or 0
+                        ),
+                        max_prompt_tokens=max_prompt_tokens,
+                        # 文本桥接固定提醒「已执行的调用不要重跑」：它只在
+                        # 回退通道生效，开关已让位给「工具调用提前显示」。
+                        include_completed_calls=True,
+                    )
+                    # 这一轮实际发出的字符数，配合上游 usage 回填真实
+                    # 字符/token；文本通道是主力，没有它比例永远学不到。
+                    _LAST_RENDER[request_id] = (
+                        sum(
+                            ide_chat._history_message_size(item, False)
+                            for item in body.get("messages") or []
+                            if isinstance(item, Mapping)
+                        ),
+                        "replay",
+                    )
+                    stream = ide_chat.stream_raw(
+                        config,
+                        secrets.token,
+                        record.user_id,
+                        device,
+                        resolved,
+                        body,
+                        transport=transport,
+                        client=async_client,
+                    )
                 if not native_used and payload.stream:
                     # 文本/web 通道也会排队：和原生通道一致，先给客户端一条提示
                     stream = _queue_notice_stream(stream)
@@ -4071,7 +4600,12 @@ def create_openai_router(
                             image_key,
                             effective_effort,
                             request_id,
-                            explicit_key=explicit_key,
+                            protocol=(
+                                "v5"
+                                if getattr(native_turn, "protocol", "v3")
+                                == "v5"
+                                else "v3"
+                            ),
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
@@ -4193,7 +4727,31 @@ def create_openai_router(
                             ),
                             record.id,
                         )
-                    return JSONResponse(result, headers={"X-Request-Id": request_id})
+                    return JSONResponse(
+                        result,
+                        headers={
+                            "X-Request-Id": request_id,
+                            "X-Trae-Channel": (
+                                "v5"
+                                if native_used
+                                and native_turn is not None
+                                and getattr(native_turn, "protocol", "") == "v5"
+                                else (
+                                    "v3"
+                                    if native_used and native_turn is not None
+                                    else ("web" if web else "text")
+                                )
+                            ),
+                            "X-Trae-Conversation-Id": public_conversation_id,
+                            "X-Trae-After-Compaction": (
+                                "1"
+                                if native_used
+                                and native_turn is not None
+                                and getattr(native_turn, "after_compaction", False)
+                                else "0"
+                            ),
+                        },
+                    )
 
                 try:
                     buffered, ok = await _preflight(stream)
@@ -4407,6 +4965,25 @@ def create_openai_router(
                     "X-Trae-Session-Id": session_id,
                     "X-Trae-Account-Id": record.id,
                     "X-Trae-Failover": "1" if attempts > 1 else "0",
+                    "X-Trae-Channel": (
+                        "v5"
+                        if native_used
+                        and native_turn is not None
+                        and getattr(native_turn, "protocol", "") == "v5"
+                        else (
+                            "v3"
+                            if native_used and native_turn is not None
+                            else ("web" if web else "text")
+                        )
+                    ),
+                    "X-Trae-Conversation-Id": public_conversation_id,
+                    "X-Trae-After-Compaction": (
+                        "1"
+                        if native_used
+                        and native_turn is not None
+                        and getattr(native_turn, "after_compaction", False)
+                        else "0"
+                    ),
                     "X-Request-Id": request_id,
                 }
                 return StreamingResponse(

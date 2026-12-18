@@ -52,11 +52,11 @@ class NativeBillingTracker:
         fetch: Fetch,
         inject: Inject,
         *,
-        poll_interval: float = 1.5,
+        poll_interval: float = 5.0,
         settle_grace: float = 12.0,
         # 正常结算几十秒内到账；超大会话是上游封顶、等再久也没有增量，
         # 60 秒后仍无增量就按估算落账，别白等也别一直显示「—」。
-        poll_timeout: float = 90.0,
+        poll_timeout: float = 60.0,
         # 基线查询挡在每轮请求前面，只给很短的时间：查不到就用上次轮询
         # 的总量当基线，差量留给后台 _poll 补，不能拖慢首字。
         fetch_timeout: float = 0.8,
@@ -67,10 +67,13 @@ class NativeBillingTracker:
         estimate: Optional[Estimate] = None,
         # 窗口秒数可在运行时由设置改变；不传就用 poll_timeout
         timeout_provider: Optional[Callable[[], float]] = None,
+        # 轮询间隔秒数同样跟随设置，改了下一轮查询立即生效
+        poll_interval_provider: Optional[Callable[[], float]] = None,
     ) -> None:
         self.fetch = fetch
         self.estimate = estimate
         self.timeout_provider = timeout_provider
+        self.poll_interval_provider = poll_interval_provider
         self.inject = inject
         self.poll_interval = poll_interval
         self.settle_grace = settle_grace
@@ -257,7 +260,13 @@ class NativeBillingTracker:
         started = time.monotonic()
         last_totals: Optional[dict[str, Any]] = None
         while True:
-            await asyncio.sleep(self.poll_interval)
+            interval = self.poll_interval
+            if self.poll_interval_provider is not None:
+                try:
+                    interval = float(self.poll_interval_provider())
+                except Exception:
+                    interval = self.poll_interval
+            await asyncio.sleep(max(0.001, interval))
             totals = await self._totals(state, self.poll_fetch_timeout)
             elapsed = time.monotonic() - started
             if totals:

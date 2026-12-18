@@ -62,8 +62,7 @@ const BOOLEAN_KEYS = [
   "global_ide",
   "prewarm_catalogs",
   "native_tools",
-  "native_compact_summary",
-  "native_compact_notice",
+  "native_v5",
   "prefer_expiring_credits",
   "refresh_device_info",
 ] as const;
@@ -634,7 +633,7 @@ export function SettingsPage() {
 
           <SectionCard
             title="行为开关"
-            description="保存后影响新请求；原生工具为预留项"
+            description="保存后影响新请求；V5 原生通道默认关闭，开启后失败自动回退 V3"
           >
             <div className="grid gap-3 md:grid-cols-2">
               {BOOLEAN_KEYS.map((key) => (
@@ -693,8 +692,8 @@ export function SettingsPage() {
                 onChange={(value) => setField("billing_window_seconds", value)}
               />
               <NumberField
-                label="估算扫描间隔（秒）"
-                hint="后台多久扫一次超过窗口仍未结算的成功请求"
+                label="轮询间隔（秒）"
+                hint="每隔多久查询一次上游是否有真实账单；达到结算窗口仍未到账就按估算落账"
                 value={values.billing_scan_seconds}
                 onChange={(value) => setField("billing_scan_seconds", value)}
               />
@@ -758,7 +757,7 @@ export function SettingsPage() {
                 />
                 <TextField
                   label="Solo 版本码"
-                  hint="solo_agent 文本与原生通道；实测只有 20261118 能查到配置"
+                  hint="solo_agent 文本与原生通道；默认 20261216（含 1214 与 1M 变体）"
                   value={values.solo_version_code}
                   onChange={(value) => setField("solo_version_code", value)}
                 />
@@ -1001,8 +1000,7 @@ const BOOLEAN_LABELS: Record<string, string> = {
   models_list_remote: "模型列表包含 Remote",
   models_list_work: "模型列表包含 Work",
   native_tools: "原生工具通道",
-  native_compact_summary: "AI 总结压缩",
-  native_compact_notice: "压缩提示",
+  native_v5: "V5 原生通道",
   prewarm_catalogs: "模型目录预热",
   prefer_expiring_credits: "临期积分优先",
   refresh_device_info: "续期走设备签名",
@@ -1018,8 +1016,7 @@ const BOOLEAN_HINTS: Record<string, string> = {
   models_list_remote: "开启后 /v1/models 追加 remote- 前缀的模型；关闭 web 通道时该项不可用",
   models_list_work: "开启后 /v1/models 追加 work- 前缀的模型；关闭 web 通道时该项不可用",
   native_tools: "工具走 /api/agent/v3 原生调用，失败自动退回文本通道",
-  native_compact_summary: "上下文接近上限（0.85）时先用模型总结成要点、新建会话继续，通常降到原来的 2%~5%；总结失败自动退回截断重放",
-  native_compact_notice: "压缩或截断期间给客户端发一条思考提示（正在压缩上下文），只走 reasoning，不进正文和历史",
+  native_v5: "独立开关，默认关闭；开启后工具走 V5 增量通道，失败或大上下文自动回退 V3",
   prewarm_catalogs: "启动时预加载模型目录，首次打开更快（下次启动生效）",
   prefer_expiring_credits: "新对话优先挑选 14 天内有过期积分的账号，先花会作废的额度",
   refresh_device_info: "开启时续期走带设备签名的原生接口；反复失败可关闭改走旧接口",

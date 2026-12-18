@@ -76,6 +76,10 @@ def test_access_token_scopes_and_management_boundary(config) -> None:
             client.post("/admin/api/logs/clear", headers=admin_headers).status_code
             == 403
         )
+        assert (
+            client.delete("/admin/api/logs", headers=admin_headers).status_code
+            == 403
+        )
 
         assert (
             client.get(

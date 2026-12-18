@@ -9,7 +9,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from app.accounts import importer
-from app.accounts.device_import import load_device_override
 from app.accounts.device_info import build_device_info, build_device_proof
 from app.accounts.models import build_device, normalize_device
 from app.accounts.refresher import TokenRefresher
@@ -20,8 +19,13 @@ from tests.conftest import auth_payload
 
 
 def test_build_device_has_full_profile() -> None:
+    import re
+
     device = build_device()
-    assert device.device_name.startswith("DESKTOP-")
+    # 官方格式：16 位数字设备号、64 位 hex 机器码、品牌前缀主机名
+    assert re.fullmatch(r"[0-9]{16}", device.device_id)
+    assert re.fullmatch(r"[0-9a-f]{64}", device.machine_id)
+    assert re.fullmatch(r"[A-Z0-9]+-[A-Z0-9]{5}", device.device_name)
     assert device.device_model
     assert device.device_manufacturer
     assert device.cpu_brand
@@ -179,34 +183,47 @@ def test_refresh_uses_native_device_info(tmp_path) -> None:
     assert store.get_secrets(record.id).token == "native-token"
 
 
-def test_load_device_override(config, monkeypatch) -> None:
-    monkeypatch.setattr(
-        "app.accounts.device_import._read_runtime_identity", lambda: {}
-    )
-    monkeypatch.setattr("app.accounts.device_import._read_tiny_device", lambda: {})
-    base = build_device()
-    data = {
-        "machine_id": "e0f0f3da38ecd8d1778ccd6f15850bac",
-        "device_id": "2886260666583616355",
-        "device_name": "LENOVO-2022C",
-        "device_brand": "Windows",
-        "device_model": "",
-        "os_info": "Windows 11 Pro",
-        "os_version": "Windows 11",
-        "platform_code": "IDE_PC",
-        "device_type": "PC",
-        "app_version": "2.3.102387",
-        "public_key": base.public_key,
-        "private_key": base.private_key_pem,
-    }
-    path = config.data_dir / "device-main.json"
-    path.write_text(json.dumps(data), encoding="utf-8")
-    device = load_device_override(config)
-    assert device is not None
-    assert device.machine_id == data["machine_id"]
-    assert device.device_id == data["device_id"]
-    assert device.device_name == "LENOVO-2022C"
-    assert device.device_manufacturer == "LENOVO"
-    assert device.os_version == "Windows 11 Pro"
-    assert device.public_key == base.public_key
-    assert device.private_key_pem == base.private_key_pem
+def test_ensure_device_creates_distinct_registered_profiles(
+    config, monkeypatch
+) -> None:
+    import re
+
+    from app import main as main_module
+
+    registered = iter(["665626515866379", "3480376282719385"])
+    calls: list[str] = []
+
+    def fake_register(device):
+        calls.append(device.device_name)
+        return next(registered)
+
+    monkeypatch.setattr(main_module, "register_aha_device", fake_register)
+    store = AccountStore(Database(config.db_path), SecretBox(b"d" * 32))
+    store.db.migrate()
+    _, storage = auth_payload()
+    first = importer.import_from_storage(storage)
+    record1, _ = store.add_imported(first)
+    second = importer.import_from_storage(storage)
+    second.profile.user_id = "user-2"
+    record2, _ = store.add_imported(second)
+
+    device1 = main_module._ensure_device(store, record1.id, config)
+    device2 = main_module._ensure_device(store, record2.id, config)
+    assert device1 is not None and device2 is not None
+    assert device1.device_id == "665626515866379"
+    assert device2.device_id == "3480376282719385"
+    assert device1.device_id != device2.device_id
+    assert len(calls) == 2
+    for device in (device1, device2):
+        assert re.fullmatch(r"[0-9]{10,16}", device.device_id)
+        assert re.fullmatch(r"[0-9a-f]{64}", device.machine_id)
+        assert re.fullmatch(r"[A-Z0-9]+-[A-Z0-9]{5}", device.device_name)
+        assert device.device_manufacturer and device.cpu_brand
+        assert device.public_key and device.private_key_pem
+    # 再次调用保持不变，且密钥不变、不重复注册
+    again = main_module._ensure_device(store, record1.id, config)
+    assert again.device_id == device1.device_id
+    assert again.machine_id == device1.machine_id
+    assert again.public_key == device1.public_key
+    assert store.get_device_private_key(record1.id) == device1.private_key_pem
+    assert len(calls) == 2

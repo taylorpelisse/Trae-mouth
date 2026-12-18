@@ -2,6 +2,7 @@ export type AccountStatus =
   | "active"
   | "cooldown"
   | "relogin_required"
+  | "invalid"
   | "disabled";
 
 export type Account = {

@@ -99,6 +99,24 @@ def config(tmp_path: Path) -> Config:
         session_ttl=3600,
         import_code_ttl=600,
         prewarm_catalogs=False,
-        # 测试默认走文本桥，原生通道由需要它的用例显式打开
+        # 测试默认走文本桥，原生通道由需要它的用例显式打开；
+        # V3/V5 原生协议分别有独立用例，默认固定 V3 避免假上游只实现一套
         native_tools=False,
+        native_v5=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def fake_aha_register(monkeypatch):
+    """单测禁止访问真实 AHA 注册接口，返回递增的合法格式设备号。"""
+
+    import itertools
+
+    from app import main as main_module
+
+    sequence = itertools.count(1)
+    monkeypatch.setattr(
+        main_module,
+        "register_aha_device",
+        lambda device: f"9{next(sequence):015d}",
     )

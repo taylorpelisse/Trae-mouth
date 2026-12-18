@@ -99,6 +99,17 @@ def test_setup_login_csrf(config) -> None:
         )
 
 
+def test_remote_setup_requires_admin_password(config) -> None:
+    config.host = "0.0.0.0"
+    client = make_client(config)
+    with client:
+        response = client.post(
+            "/admin/api/setup",
+            json={"username": "admin", "password": "password123"},
+        )
+        assert response.status_code == 403, response.text
+
+
 def test_change_password(config) -> None:
     client = make_client(config)
     with client:
@@ -315,7 +326,12 @@ def test_public_oauth_import(config) -> None:
         assert account["username"] == "OAuth User"
         assert account["has_refresh_token"] is True
         detail = client.get(f"/admin/api/accounts/{account['id']}", headers=headers)
-        assert detail.json()["device"]["machine_id"] == "a" * 32
+        device = detail.json()["device"]
+        # 账号鉴权统一使用每账号独立模拟设备，不再沿用客户端上报的设备档案
+        assert device["machine_id"] != "a" * 32
+        assert len(device["machine_id"]) == 64
+        assert device["device_id"].isdigit()
+        assert device["device_name"] and device["device_model"]
 
 
 def test_helper_bundle_and_code_validation(config) -> None:

@@ -34,7 +34,8 @@
 ## 快速开始
 
 ```bash
-# Docker（推荐）
+# Docker（推荐）：/data 归容器内 UID 10001 所有，首次部署先建目录并授权
+sudo mkdir -p /srv/trae-mouth/data && sudo chown 10001:10001 /srv/trae-mouth/data
 docker run -d --name trae-mouth -p 18792:18792 \
   -v /srv/trae-mouth/data:/data --env-file .env \
   ghcr.io/taylorpelisse/trae-mouth:latest
@@ -66,7 +67,7 @@ TRAE_MOUTH_TRUST_PROXY=1
 TRAE_MOUTH_ALLOW_LOCAL_IMPORT=0
 ```
 
-未配置 `TRAE_MOUTH_API_KEY` 时只接受本机回环请求。`data/` 必须挂载为卷，数据库、主密钥和运行时锁都在里面。
+未配置 `TRAE_MOUTH_API_KEY` 时只接受本机回环请求。`data/` 必须挂载为卷，数据库、主密钥和运行时锁都在里面。对外部署必须设置 `TRAE_MOUTH_ADMIN_PASSWORD`（或先在回环地址完成初始化），并确认 `TRAE_MOUTH_ALLOW_LOCAL_IMPORT=0`。
 
 </details>
 
@@ -141,7 +142,7 @@ location / {
 | Remote | `remote-` | 不支持（带 `tools` 直接 400） | 不支持（纯文本） | — |
 | Work | `work-` | 不支持（带 `tools` 直接 400） | 不支持（纯文本） | — |
 
-下游协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages，均支持流式与工具调用，思考内容放在 `reasoning_content`。
+下游协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages，均支持流式与工具调用；OpenAI Chat 的思考内容放在 `reasoning_content`，Responses API 映射为 `reasoning` 输出项，Anthropic 暂不下发 thinking 块（上游没有可回传的签名）。
 
 <details>
 <summary><strong>切换通道</strong></summary>
@@ -167,6 +168,9 @@ TRAE_MOUTH_GLOBAL_IDE=1
 | `X-Trae-Model` / `X-Trae-Provider-Model` | 解析到的上游配置名与模型 ID |
 | `X-Trae-Max-Mode` | 是否使用了 1M 变体 |
 | `X-Trae-Failover` | `1` 表示发生过换号 |
+| `X-Trae-Channel` | 实际通道：`v5` / `v3` / `text` / `web` |
+| `X-Trae-Conversation-Id` | 会话键，可直接用于下方会话控制接口 |
+| `X-Trae-After-Compaction` | `1` 表示本轮高上下文/已压缩路径携带了 `after_compaction=true` |
 
 `/v1/*` 错误统一为 OpenAI 结构 `{"error":{"message","type","code"}}`：
 
@@ -181,6 +185,17 @@ TRAE_MOUTH_GLOBAL_IDE=1
 
 </details>
 
+### 会话控制 API
+
+使用请求头 `x-conversation-id`（或 body 的 `conversation_id` / 响应头 `X-Trae-Conversation-Id`）指定会话：
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /v1/sessions/{session_id}` | 查看会话保存的原生分支、协议、`context_id`、待回灌工具与历史计数 |
+| `DELETE /v1/sessions/{session_id}` | 清空该会话的原生状态与历史图片引用（幂等） |
+| `POST /v1/sessions/{session_id}/stop` | 对 V5 上下文发送 `{"action":"cancel"\|"finish"}`，可选 `branch_id` |
+| `POST /v1/sessions/{session_id}/compact` | 手动压缩 V5 上下文，可选 `{"prompt":"...","branch_id":"..."}`，返回并保存摘要更新 |
+
 ### 工具调用
 
 带 `tools` 且 `tool_choice` 不为 `none` 的请求走原生工具通道：模型发起调用后网关下发 `tool_calls`，客户端执行完回传结果，网关在同一任务里续轮。1.0.1 起没有 `tools` 但带图片的请求也走原生通道，以便回看历史图片。
@@ -189,15 +204,15 @@ TRAE_MOUTH_GLOBAL_IDE=1
 - **自动回退** — 原生通道不可用时退回提示词桥接，对客户端行为一致
 - **未声明的内置工具** — 模型调用客户端没声明的工具时，网关回灌「工具不可用」让它直接作答，不丢内容
 - **内置子代理映射** — 模型倾向调用上游 `Task` 子代理时，映射到客户端声明的子代理工具
+- **超长工具结果分段读取** — V3 截断工具结果时会把全文缓存在网关，模型可通过内部 `read_tool_result` 按偏移分段读取
 
 <details>
 <summary><strong>原生工具配置</strong></summary>
 
 ```dotenv
 TRAE_MOUTH_NATIVE_TOOLS=1            # 原生工具通道，默认开启
+TRAE_MOUTH_NATIVE_V5=0               # V5 增量工具独立开关（默认关闭）；开启后约 900k token 内支持原生工具，更高上下文回退 V3
 TRAE_MOUTH_NATIVE_INTERVAL=0         # 单账号两次原生请求的最小间隔（秒），默认 0 不等待
-TRAE_MOUTH_NATIVE_SERVER_HISTORY=0   # 服务端历史续聊（实验）：同一会话只发增量消息，历史由服务端 ID 引用
-TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY=1 # 工具结果后夹带用户输入时引用服务端历史续接，不整段重放（依赖上一项）
 ```
 
 </details>
@@ -214,6 +229,7 @@ TRAE_MOUTH_NATIVE_FOLLOWUP_HISTORY=1 # 工具结果后夹带用户输入时引�
 - **会话粘性** — 对话 key 由模型 + 首条消息 + API Key 派生，同一会话优先落同一账号，TTL 7 天
 - **失败换号** — 首字超时、限流、账号错误时自动换号，单次最多换 2 个；原生工具会话换号后用完整历史重建
 - **冷却与闸值** — 失败账号冷却 120 秒；余额低于 100 的账号不接新请求
+- **模拟设备** — 每账号独立生成对齐官方格式的模拟设备（机器码、设备号、主机名与硬件档案），首次使用时向上游 AHA 注册换取合法设备号并持久化
 - **临期积分优先** — 新对话优先选 14 天内最早到期积分的账号
 - **轮转分摊** — 空闲 30 分钟或消耗余额 20% 后允许换号
 - **按 Key 绑定** — 把不同 Key 的流量固定到不同账号
@@ -318,9 +334,12 @@ curl http://127.0.0.1:18792/v1/videos/generations \
 | `TRAE_MOUTH_ADMIN_PASSWORD` | — | 管理员初始密码，留空则首次访问时创建 |
 | `TRAE_MOUTH_ALLOW_LOCAL_IMPORT` | `1` | 允许读本机 Trae `storage.json`，公网置 0 |
 | `TRAE_MOUTH_NATIVE_TOOLS` | `1` | 原生工具通道 |
+| `TRAE_MOUTH_NATIVE_V5` | `0` | V5 增量工具独立开关，默认关闭；开启后约 900k token 内支持原生工具，更高上下文或不可用时回退 V3 |
 | `TRAE_MOUTH_GLOBAL_IDE` | `1` | 关闭 web 通道；开启后只走 IDE / SOLO，Remote / Work 不可用 |
 | `TRAE_MOUTH_FIRST_TOKEN_TIMEOUT` | `60` | 等待上游首字超时（秒） |
 | `TRAE_MOUTH_MIN_ACCOUNT_CREDITS` | `100` | 最低积分闸值，0 不限制 |
+| `TRAE_MOUTH_BILLING_WINDOW` | `60` | 账单结算等待窗口（秒），超过仍未到账单按估算落账 |
+| `TRAE_MOUTH_BILLING_SCAN` | `5` | 账单轮询与估算扫描间隔（秒） |
 | `TRAE_MOUTH_UPDATE_REPO` | `taylorpelisse/Trae-mouth` | 在线更新源，显式留空则不联网 |
 | `TRAE_MOUTH_DISABLE_SELF_UPDATE` | `0` | 容器部署置 1 |
 | `TRAE_MOUTH_LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |

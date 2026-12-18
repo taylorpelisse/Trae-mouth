@@ -51,7 +51,7 @@ class TokenRefresher:
         client_id: str = "ono9krqynydwx5",
         app_version: str = "0.1.7",
         ide_version: str = "3.4.30",
-        ide_version_code: str = "20260212",
+        ide_version_code: str = "20261216",
         use_device_info: bool = True,
     ) -> None:
         self.store = store

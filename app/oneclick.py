@@ -26,11 +26,12 @@ if not exist "%TMPDIR%\\login_helper.py" (
     pause
     exit /b 1
 )
-where python >nul 2>nul
+rem 微软商店的 python 占位符也会被 where 找到，必须实际运行一次才能确认
+python -c "import sys" >nul 2>nul
 if not errorlevel 1 (
     set "PY=python"
 ) else (
-    where py >nul 2>nul
+    py -3 -c "import sys" >nul 2>nul
     if errorlevel 1 (
         echo [x] Python 3 not found. Install Python 3.10+ and enable "Add Python to PATH".
         pause

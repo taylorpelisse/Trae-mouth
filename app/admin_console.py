@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import builtins
 import datetime as dt
 import json
 import os
 import time
-from typing import Any, AsyncIterator, Optional
+import uuid
+from typing import Any, AsyncIterator, Mapping, Optional
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -23,7 +24,8 @@ from .db import Database
 from . import features
 from . import media_gen
 from .security import now_ts
-from .upstream.ide_chat import map_usage
+from .upstream import ide_chat, native_agent, native_v5
+from .upstream.ide_chat import UpstreamError, map_usage
 
 SESSION_COOKIE = "tm_session"
 
@@ -56,14 +58,13 @@ class VideoGenerationBody(BaseModel):
 class PlaygroundBody(BaseModel):
     model: str = ""
     message: str = ""
+    # 必填：测试直接用这个账号的令牌发上游，没有默认账号可选
     account_id: str = ""
     one_m: bool = True
     reasoning_effort: str = ""
     stream: bool = True
-    # 工具探针：附带一个无参测试工具，用来验证整条工具链是否可用
+    # 工具探针：在原生工具通道上附带一个无参测试工具，验证整条工具链是否可用
     probe: bool = False
-    # 指定端点测试；填了就只在该端点找模型，找不到直接报错，不跨端点回落
-    channel: str = ""
 
 
 class CheckinBody(BaseModel):
@@ -156,6 +157,7 @@ def create_admin_console_router(
             "catalog_function": "chat_v3",
             "allow_unknown_models": False,
             "native_tools": config.native_tools,
+            "native_v5": config.native_v5,
             "send_max_tokens": False,
             "send_reasoning_effort": True,
             "sse_heartbeat": 0,
@@ -197,8 +199,6 @@ def create_admin_console_router(
             "history_max_messages": config.history_max_messages,
             "native_history_ratio": config.native_history_ratio,
             "text_history_ratio": config.text_history_ratio,
-            "native_compact_summary": config.native_compact_summary,
-            "native_compact_notice": config.native_compact_notice,
             "model_gateway": config.model_gateway,
             "auth_host": config.trae_auth_host,
             "client_id": config.trae_client_id,
@@ -318,7 +318,7 @@ def create_admin_console_router(
             }
             for label in labels
         }
-        # 读每日汇总而不是调用日志：日志只留最近 2000 条，按日志统计会让
+        # 读每日汇总而不是调用日志：日志只留最近 10000 条，按日志统计会让
         # 今日和近 7/14/30 天的数字随裁剪变少
         with db.read() as conn:
             rows = conn.execute(
@@ -814,7 +814,7 @@ def create_admin_console_router(
         with db.read() as conn:
             # 支出用逐请求账单回查的真实扣费，比按每日余额差推算准确：
             # 余额差受签到、充值、并发请求影响，算不准单日消耗。
-            # 读每日汇总，避免调用日志被裁到 2000 条后历史支出消失。
+            # 读每日汇总，避免调用日志被裁到 10000 条后历史支出消失。
             rows = conn.execute(
                 "SELECT day, credits AS amount FROM usage_daily "
                 "WHERE day >= ? ORDER BY day",
@@ -1022,13 +1022,12 @@ def create_admin_console_router(
             "models_list_remote",
             "models_list_work",
             "native_tools",
+            "native_v5",
             "prewarm_catalogs",
             "max_request_bytes",
             "tool_result_max_chars",
             "history_max_chars",
             "history_max_messages",
-            "native_compact_summary",
-            "native_compact_notice",
             "native_history_ratio",
             "text_history_ratio",
             "model_gateway",
@@ -1095,12 +1094,22 @@ def create_admin_console_router(
                 ) from exc
         # 时间类同样先校验再应用，避免中途 400 时前面的项已写入
         time_keys = {
-            "checkin_auto_time",
             "keepalive_time",
             "catalog_refresh_time",
         }
         for key, value in list(values.items()):
-            if key in time_keys:
+            if key == "checkin_auto_time":
+                text = (
+                    ""
+                    if value in (None, "")
+                    else checkin_service.normalize_time(value)
+                )
+                if not text:
+                    raise HTTPException(
+                        status_code=400, detail="签到时刻需写成 HH:MM，例如 09:00"
+                    )
+                values[key] = text
+            elif key in time_keys:
                 text = (
                     ""
                     if value in (None, "")
@@ -1124,12 +1133,14 @@ def create_admin_console_router(
                 number = max(1, int(value))
                 config.default_concurrency = number
                 accounts.default_concurrency = number
+                values[key] = number
                 for record in accounts.list():
                     accounts.set_concurrency(record.id, number)
             elif key in {"account_cooldown", "account_cooldown_seconds"}:
                 number = max(30, int(value))
                 config.account_cooldown = number
                 account_router.cooldown = number
+                values[key] = number
             elif key == "account_failover_limit":
                 max_failover = max(0, len(accounts.list()) - 1)
                 config.account_failover_limit = max(
@@ -1174,27 +1185,30 @@ def create_admin_console_router(
                 config.billing_window_seconds = max(30, min(900, int(value)))
                 values[key] = config.billing_window_seconds
             elif key == "billing_scan_seconds":
-                # 兜底扫描间隔：多久扫一次长期未结算的成功请求
-                config.billing_scan_seconds = max(15, min(600, int(value)))
+                # 轮询间隔：多久查一次上游账单，也是未结算兜底估算的扫描间隔
+                config.billing_scan_seconds = max(1, min(600, int(value)))
                 values[key] = config.billing_scan_seconds
             elif key == "model_catalog_ttl":
                 number = max(10, int(value))
                 config.model_catalog_ttl = number
                 catalog_cache.ttl = number
-                setattr(catalog_cache, "ttl", number)
+                values[key] = number
             elif key == "refresh_interval":
                 config.refresh_interval = max(30, int(value))
                 refresher.interval = config.refresh_interval
+                values[key] = config.refresh_interval
             elif key == "max_request_bytes":
                 config.max_request_bytes = max(1024, int(value))
+                values[key] = config.max_request_bytes
             elif key == "tool_result_max_chars":
                 config.tool_result_max_chars = max(
                     1000, min(1_000_000, int(value))
                 )
                 values[key] = config.tool_result_max_chars
             elif key == "history_max_chars":
-                config.history_max_chars = max(
-                    10_000, min(10_000_000, int(value))
+                number = max(0, int(value))
+                config.history_max_chars = (
+                    0 if number == 0 else max(10_000, min(10_000_000, number))
                 )
                 values[key] = config.history_max_chars
             elif key == "history_max_messages":
@@ -1209,6 +1223,8 @@ def create_admin_console_router(
                 config.global_ide = bool(value)
             elif key == "native_tools":
                 config.native_tools = bool(value)
+            elif key == "native_v5":
+                config.native_v5 = bool(value)
             elif key in {
                 "reasoning_as_content",
                 "strict_tool_args",
@@ -1218,8 +1234,6 @@ def create_admin_console_router(
                 "models_list_remote",
                 "models_list_work",
                 "prewarm_catalogs",
-                "native_compact_summary",
-                "native_compact_notice",
             }:
                 setattr(config, key, bool(value))
             elif key == "model_gateway":
@@ -1230,13 +1244,8 @@ def create_admin_console_router(
                 config.checkin_auto = bool(value)
                 values[key] = config.checkin_auto
             elif key == "checkin_auto_time":
-                text = checkin_service.normalize_time(value)
-                if not text:
-                    raise HTTPException(
-                        status_code=400, detail="签到时刻需写成 HH:MM，例如 09:00"
-                    )
-                config.checkin_auto_time = text
-                values[key] = text
+                config.checkin_auto_time = str(value)
+                values[key] = config.checkin_auto_time
             elif key in {"account_stagger_seconds", "account_jitter_seconds"}:
                 upper = 600 if key == "account_stagger_seconds" else 3600
                 setattr(config, key, max(0, min(upper, int(value))))
@@ -1324,6 +1333,7 @@ def create_admin_console_router(
             "remote_version_code",
             "work_version_code",
             "native_tools",
+            "native_v5",
             "default_concurrency",
             "account_cooldown",
             "account_failover_limit",
@@ -1341,8 +1351,6 @@ def create_admin_console_router(
             "reasoning_as_content",
             "strict_tool_args",
             "native_early_tool_header",
-            "native_compact_summary",
-            "native_compact_notice",
             "prewarm_catalogs",
             "max_request_bytes",
             "tool_result_max_chars",
@@ -1626,142 +1634,363 @@ def create_admin_console_router(
     ) -> dict[str, Any]:
         return _delete_media("video", job_id, user_id)
 
+    def _playground_text_events(events: AsyncIterator[dict[str, Any]]):
+        """文本通道事件流：累计正文与思考，结束时产出汇总。"""
+
+        async def run() -> AsyncIterator[dict[str, Any]]:
+            content = ""
+            reasoning = ""
+            usage: Optional[dict[str, Any]] = None
+            try:
+                async for event in events:
+                    name = str(event.get("event") or "")
+                    data = event.get("data")
+                    data = data if isinstance(data, Mapping) else {}
+                    if name == "error":
+                        # 上游业务错误（4011 限流、4023 模型不存在等）装在 HTTP 200
+                        # 的流里，必须显式转成错误：否则测试台会把失败显示成「没有
+                        # 返回文本」。带上业务码，前端据此给出归因说明。
+                        message = str(data.get("message") or data.get("error") or "upstream error")
+                        code = data.get("code")
+                        if code not in (None, "", 0):
+                            message = f"{message} (code {code})"
+                        yield {"type": "error", "message": message}
+                        return
+                    if name == "output":
+                        phase = str(data.get("phase") or "").lower()
+                        fragment = data.get("response")
+                        if (
+                            isinstance(fragment, str)
+                            and fragment
+                            and phase not in {"thinking", "reasoning", "thought", "analysis"}
+                        ):
+                            content += fragment
+                            yield {"type": "text", "text": fragment}
+                        thought = data.get("reasoning_content")
+                        if isinstance(thought, str) and thought:
+                            reasoning += thought
+                    elif name == "thought":
+                        fragment = data.get("thought") or data.get("content") or ""
+                        if isinstance(fragment, str) and fragment:
+                            content += fragment
+                            yield {"type": "text", "text": fragment}
+                    if data.get("usage"):
+                        mapped = map_usage(data.get("usage"))
+                        if mapped:
+                            usage = mapped
+            except UpstreamError as exc:
+                yield {"type": "error", "message": str(exc)}
+                return
+            result = {
+                "content": content,
+                "reasoning": reasoning,
+                "tool_calls": [],
+                "usage": usage,
+            }
+            yield {"type": "result", "result": result}
+            if usage:
+                yield {"type": "usage", **usage}
+            yield {"type": "finish", "reason": "stop"}
+
+        return run()
+
+    def _playground_account(account_id: str) -> tuple[Any, Any, Any]:
+        """测试要用的账号记录、令牌、设备档案；令牌临期先刷新一次。"""
+
+        record = accounts.get(account_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="account not found")
+        secrets = accounts.get_secrets(account_id)
+        if (
+            secrets.token_expires_at
+            and secrets.token_expires_at <= now_ts() + 60
+            and secrets.refresh_token
+        ):
+            refresher.refresh(account_id)
+            record = accounts.get(account_id) or record
+            secrets = accounts.get_secrets(account_id)
+        if not secrets.token:
+            raise HTTPException(status_code=400, detail="account has no token")
+        device = accounts.get_device(account_id)
+        if device is None:
+            raise HTTPException(status_code=400, detail="account has no device profile")
+        return record, secrets, device
+
+    def _playground_resolved(model: str, account_id: str) -> dict[str, Any]:
+        catalog = model_catalog_for(account_id, True) or {}
+        resolved = ide_chat.resolve_model(catalog, model)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="model not found")
+        return resolved
+
+    def _playground_tool_events(events: AsyncIterator[dict[str, Any]]):
+        """原生通道事件流：累计正文、思考与工具调用，结束时产出汇总。"""
+
+        async def run() -> AsyncIterator[dict[str, Any]]:
+            content = ""
+            reasoning = ""
+            calls: dict[str, dict[str, Any]] = {}
+            order: dict[str, int] = {}
+            usage: Optional[dict[str, Any]] = None
+            try:
+                async for event in events:
+                    name = str(event.get("event") or "")
+                    data = event.get("data")
+                    data = data if isinstance(data, Mapping) else {}
+                    if name == "text_delta":
+                        chunk = data.get("delta")
+                        if isinstance(chunk, str) and chunk:
+                            content += chunk
+                            yield {"type": "text", "text": chunk}
+                    elif name == "reasoning_delta":
+                        chunk = data.get("delta")
+                        if isinstance(chunk, str) and chunk:
+                            reasoning += chunk
+                    elif name == "tool_call":
+                        for call in data.get("tool_calls") or []:
+                            function = call.get("function") or {}
+                            call_id = str(call.get("id") or len(calls))
+                            entry = {
+                                "id": call_id,
+                                "name": function.get("name") or "",
+                                "arguments": function.get("arguments") or "",
+                            }
+                            calls[call_id] = entry
+                            index = order.setdefault(call_id, len(order))
+                            yield {
+                                "type": "tool_call",
+                                "index": index,
+                                "name": entry["name"],
+                                "arguments": entry["arguments"],
+                            }
+                    elif name in {"tool_call_start", "tool_call_delta", "tool_call_done"}:
+                        call_id = ""
+                        if name == "tool_call_start":
+                            item = data.get("tool_call")
+                            item = item if isinstance(item, Mapping) else {}
+                            call_id = str(item.get("id") or "")
+                            name_value = str(item.get("name") or "")
+                        else:
+                            call_id = str(data.get("id") or "")
+                            name_value = str(data.get("name") or "")
+                        if call_id:
+                            entry = calls.setdefault(
+                                call_id,
+                                {"id": call_id, "name": name_value, "arguments": ""},
+                            )
+                            if name_value:
+                                entry["name"] = name_value
+                            if name == "tool_call_delta":
+                                fragment = data.get("arguments_delta")
+                                if isinstance(fragment, str) and fragment:
+                                    entry["arguments"] += fragment
+                            elif name == "tool_call_done":
+                                arguments = data.get("arguments")
+                                if isinstance(arguments, str):
+                                    entry["arguments"] = arguments
+                            index = order.setdefault(call_id, len(order))
+                            yield {
+                                "type": "tool_call",
+                                "index": index,
+                                "name": entry["name"],
+                                "arguments": entry["arguments"],
+                            }
+                    elif name == "token_usage":
+                        mapped = map_usage(data.get("usage") or data)
+                        if mapped:
+                            usage = mapped
+            except (UpstreamError, native_agent.NativeUnavailable) as exc:
+                yield {
+                    "type": "error",
+                    "message": f"native tool channel failed: {exc}",
+                }
+                return
+            result = {
+                "content": content,
+                "reasoning": reasoning,
+                "tool_calls": list(calls.values()),
+                "usage": usage,
+            }
+            yield {"type": "result", "result": result}
+            if usage:
+                yield {"type": "usage", **usage}
+            yield {
+                "type": "finish",
+                "reason": "tool_calls" if calls else "stop",
+            }
+
+        return run()
+
+    def _playground_native(
+        record: Any, secrets: Any, device: Any, resolved: Mapping[str, Any], message: str
+    ) -> AsyncIterator[dict[str, Any]]:
+        """用所选账号直接在原生工具通道上发起一次任务。"""
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_current_time",
+                    "description": "返回当前时间（测试用，无参数）",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                    },
+                },
+            }
+        ]
+        entries, back_map = native_agent.tool_payload(tools)
+        conversation_id = uuid.uuid4().hex[:24]
+        playground_tokens = ide_chat._estimate_tokens(message)
+        if (
+            bool(getattr(config, "native_v5", False))
+            and playground_tokens <= native_v5.MAX_PROMPT_TOKENS
+        ):
+            playground_after = (
+                playground_tokens >= native_v5.COMPACTION_NUDGE_TOKENS
+            )
+            turn = native_agent.NativeTurn(
+                conversation_id=conversation_id,
+                session_id=conversation_id,
+                agent_run_id="r_" + uuid.uuid4().hex[:16],
+                protocol="v5",
+                user_message_id="m_" + uuid.uuid4().hex[:16],
+                after_compaction=playground_after,
+            )
+            body = native_v5.build_new_body(
+                resolved,
+                entries,
+                prompt=message,
+                turn=turn,
+                after_compaction=playground_after,
+            )
+
+            async def v5_then_v3() -> AsyncIterator[dict[str, Any]]:
+                emitted = False
+                try:
+                    async for event in native_v5.adapt_v5(
+                        config,
+                        secrets.token,
+                        record.user_id,
+                        device,
+                        turn,
+                        body,
+                        back_map,
+                        transport=transport,
+                    ):
+                        emitted = True
+                        yield event
+                    return
+                except native_agent.NativeUnavailable:
+                    if emitted:
+                        raise
+                v3_body = native_agent.build_create_body(
+                    resolved,
+                    config,
+                    device,
+                    conversation_id=conversation_id,
+                    prompt=message,
+                    entries=entries,
+                )
+                v3_turn = native_agent.NativeTurn(conversation_id=conversation_id)
+                raw = native_agent.stream_native(
+                    config,
+                    secrets.token,
+                    record.user_id,
+                    device,
+                    v3_body,
+                    native_agent.CREATE_PATH,
+                    transport=transport,
+                )
+                async for event in native_agent.adapt(
+                    raw,
+                    v3_turn,
+                    back_map,
+                    early_header=bool(config.native_early_tool_header),
+                ):
+                    yield event
+
+            return _playground_tool_events(v5_then_v3())
+
+        body = native_agent.build_create_body(
+            resolved,
+            config,
+            device,
+            conversation_id=conversation_id,
+            prompt=message,
+            entries=entries,
+        )
+        turn = native_agent.NativeTurn(conversation_id=conversation_id)
+        raw = native_agent.stream_native(
+            config,
+            secrets.token,
+            record.user_id,
+            device,
+            body,
+            native_agent.CREATE_PATH,
+            transport=transport,
+        )
+        adapted = native_agent.adapt(
+            raw, turn, back_map, early_header=bool(config.native_early_tool_header)
+        )
+        return _playground_tool_events(adapted)
+
     @router.post("/playground/chat")
     async def playground_chat(
         body: PlaygroundBody, _: str = Depends(current_admin)
     ) -> Any:
+        """测试台：直接拿所选账号的令牌向上游发一条消息。
+
+        不经过网关的 /v1 接口，也不需要 API key：没有选号、换号和重试夹在
+        中间，测到的就是这个账号本身能不能用。
+        """
+
         model = body.model.strip()
         message = body.message.strip()
+        account_id = body.account_id.strip()
         if not model:
             raise HTTPException(status_code=400, detail="invalid_model")
         if not message:
             raise HTTPException(status_code=400, detail="empty_message")
-        # 模型 ID 自带 ide- / solo- 等通道前缀，这里不再额外拼；
-        # 旧写法（裸模型名）已下线，交给网关按模型不存在处理。
+        if not account_id:
+            # 测试是按账号做的；不带账号就不知道测的是谁
+            raise HTTPException(status_code=400, detail="account_id required")
 
+        record, secrets, device = await asyncio.to_thread(
+            _playground_account, account_id
+        )
         if body.one_m and not model.lower().endswith((":1m", "-1m", "__max")):
             model = model + ":1m"
-        headers = {"Content-Type": "application/json"}
-        if config.api_key:
-            headers["Authorization"] = f"Bearer {config.api_key.split(',')[0].strip()}"
-        if body.account_id:
-            headers["X-Trae-Account-Id"] = body.account_id
-        host = config.host
-        if host in {"0.0.0.0", "::", "[::]"}:
-            host = "127.0.0.1"
-        url = f"http://{host}:{config.port}/v1/chat/completions"
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": message}],
-            "stream": True,
-            "reasoning_effort": body.reasoning_effort or None,
-        }
-        if body.probe:
-            # 只验工具链：声明一个无参工具，模型调用即算通过，不执行任何真实动作
-            payload["tools"] = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_current_time",
-                        "description": "返回当前时间（测试用，无参数）",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {},
-                            "required": [],
-                        },
-                    },
-                }
-            ]
-            payload["tool_choice"] = "auto"
-        timeout = httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=30.0)
-        client = httpx.AsyncClient(timeout=timeout)
+        resolved = _playground_resolved(model, account_id)
 
-        async def events() -> AsyncIterator[dict[str, Any]]:
-            content = ""
-            reasoning = ""
-            tool_calls: dict[int, dict[str, Any]] = {}
-            usage: Optional[dict[str, Any]] = None
-            finish_reason = "stop"
-            try:
-                request = client.build_request(
-                    "POST", url, headers=headers, json=payload
+        if body.probe:
+            events = _playground_native(record, secrets, device, resolved, message)
+        else:
+            body_upstream = ide_chat.build_body(
+                resolved,
+                [{"role": "user", "content": message}],
+                session_id=str(uuid.uuid4()),
+            )
+            events = _playground_text_events(
+                ide_chat.stream_raw(
+                    config,
+                    secrets.token,
+                    record.user_id,
+                    device,
+                    resolved,
+                    body_upstream,
+                    transport=transport,
                 )
-                response = await client.send(request, stream=True)
-                if response.status_code >= 400:
-                    detail = (await response.aread()).decode("utf-8", "replace")
-                    yield {"type": "error", "message": detail[:500]}
-                    return
-                try:
-                    async for line in response.aiter_lines():
-                        text = line.strip()
-                        if not text.startswith("data:"):
-                            continue
-                        raw = text[5:].strip()
-                        if raw == "[DONE]":
-                            break
-                        try:
-                            data = json.loads(raw)
-                        except ValueError:
-                            continue
-                        choices = data.get("choices") or []
-                        if choices:
-                            choice = choices[0]
-                            delta = choice.get("delta") or {}
-                            chunk = delta.get("content")
-                            if isinstance(chunk, str) and chunk:
-                                content += chunk
-                                yield {"type": "text", "text": chunk}
-                            thought = delta.get("reasoning_content")
-                            if isinstance(thought, str) and thought:
-                                reasoning += thought
-                            for call in delta.get("tool_calls") or []:
-                                index = int(call.get("index") or 0)
-                                item = tool_calls.setdefault(index, {})
-                                function = call.get("function") or {}
-                                if function.get("name"):
-                                    item["name"] = function["name"]
-                                if function.get("arguments"):
-                                    item["arguments"] = (
-                                        item.get("arguments", "")
-                                        + function["arguments"]
-                                    )
-                                yield {
-                                    "type": "tool_call",
-                                    "index": index,
-                                    "name": item.get("name", ""),
-                                    "arguments": item.get("arguments", ""),
-                                }
-                            if choice.get("finish_reason"):
-                                finish_reason = choice["finish_reason"]
-                        if data.get("usage"):
-                            usage = map_usage(data.get("usage"))
-                finally:
-                    await response.aclose()
-            except httpx.HTTPError as exc:
-                yield {"type": "error", "message": f"上游连接失败: {exc}"}
-            finally:
-                await client.aclose()
-            result = {
-                "content": content,
-                "reasoning": reasoning,
-                "tool_calls": list(tool_calls.values()),
-                "usage": usage,
-            }
-            if not body.stream:
-                yield {"type": "done", "result": result, "finish_reason": finish_reason}
-                return
-            yield {"type": "result", "result": result}
-            if usage:
-                yield {"type": "usage", **usage}
-            yield {"type": "finish", "reason": finish_reason}
+            )
 
         if not body.stream:
-            collected = [event async for event in events()]
+            collected = [event async for event in events]
             result = next(
                 (
                     event["result"]
                     for event in collected
-                    if event.get("type") == "done"
+                    if event.get("type") == "result"
                 ),
                 None,
             )
@@ -1777,7 +2006,7 @@ def create_admin_console_router(
             return result
 
         async def generator() -> AsyncIterator[str]:
-            async for event in events():
+            async for event in events:
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
             yield "data: [DONE]\n\n"
 

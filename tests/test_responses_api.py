@@ -387,6 +387,63 @@ def test_encoder_emits_error_and_skips_completed() -> None:
     assert events[-1][1]["message"] == "upstream exploded"
 
 
+def test_responses_reasoning_item_and_stream() -> None:
+    result = responses_routes.encode_result(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": "answer",
+                        "reasoning_content": "think",
+                    },
+                    "finish_reason": "stop",
+                }
+            ]
+        },
+        "test-model",
+    )
+    assert [item["type"] for item in result["output"]] == [
+        "reasoning",
+        "message",
+    ]
+    assert result["output"][0]["summary"] == [
+        {"type": "summary_text", "text": "think"}
+    ]
+
+    encoder = responses_routes.ResponsesStreamEncoder("test-model")
+    chunks = encoder.start()
+    for delta in ("th", "ink"):
+        chunks.extend(
+            encoder.feed(
+                {"choices": [{"delta": {"reasoning_content": delta}}]}
+            )
+        )
+    chunks.extend(
+        encoder.feed({"choices": [{"delta": {"content": "answer"}}]})
+    )
+    chunks.extend(
+        encoder.feed(
+            {
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            }
+        )
+    )
+    chunks.extend(encoder.finish())
+    events = parse_stream("".join(chunks))
+    names = [name for name, _data in events]
+    assert "response.reasoning_summary_part.added" in names
+    assert names.count("response.reasoning_summary_text.delta") == 2
+    assert "response.reasoning_summary_text.done" in names
+    assert "response.reasoning_summary_part.done" in names
+    completed = events[-1][1]["response"]
+    assert [item["type"] for item in completed["output"]] == [
+        "reasoning",
+        "message",
+    ]
+    assert completed["output"][0]["summary"][0]["text"] == "think"
+
+
 # ---------------------------------------------------------------------------
 # 端到端
 

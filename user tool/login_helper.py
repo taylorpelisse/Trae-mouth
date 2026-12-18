@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Trae Mouth login helper.
 
-Runs on the user's machine, opens a clean Chrome/Edge profile for the official
-Trae web authorization page, receives the loopback callback and forwards the
-result to a Trae Mouth relay.
+Runs on the user's machine, opens a clean Chrome profile for the official
+Trae web authorization page (or the system default browser when Chrome is
+not installed), receives the loopback callback and forwards the result to a
+Trae Mouth relay.
 
 Only the Python standard library is required.
 """
@@ -164,19 +165,22 @@ def warn_insecure(relay: str) -> None:
 
 def build_device() -> dict[str, Any]:
     spec = random.choice(DEVICE_SPECS)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    prefix = (str(spec["device_manufacturer"]).split() or ["DESKTOP"])[0].upper()
+    prefix = "".join(ch for ch in prefix if ch.isalnum()) or "DESKTOP"
     return {
-        "machine_id": secrets.token_hex(16),
-        "device_id": str(random.randint(10**18, 10**19 - 1)),
+        "machine_id": secrets.token_hex(32),
+        "device_id": str(10**15 + secrets.randbelow(9 * 10**15)),
         "brand": spec["device_model"],
         "cpu": spec["cpu_manufacturer"],
         "device_type": "windows",
         "os_version": spec["os_version"],
         "app_version": "0.1.7",
-        "ide_version": "3.4.22",
-        "ide_version_code": "20261118",
-        "web_id": str(random.randint(10**17, 10**18 - 1)),
-        "device_name": "DESKTOP-"
-        + "".join(random.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") for _ in range(7)),
+        "ide_version": "3.4.30",
+        "ide_version_code": "20261216",
+        "web_id": str(10**17 + secrets.randbelow(9 * 10**17)),
+        "device_name": f"{prefix}-"
+        + "".join(secrets.choice(alphabet) for _ in range(5)),
         "device_model": spec["device_model"],
         "device_manufacturer": spec["device_manufacturer"],
         "cpu_manufacturer": spec["cpu_manufacturer"],
@@ -248,6 +252,7 @@ def build_auth_url(
 
 
 def find_browser(preference: str) -> Optional[str]:
+    # 只用 Chrome 独立实例；没装 Chrome 就交给系统默认浏览器（无法隔离 profile）
     candidates: list[str] = []
     env = os.environ
     local = Path(env.get("LOCALAPPDATA", ""))
@@ -259,17 +264,7 @@ def find_browser(preference: str) -> Optional[str]:
         pf86 / "Google" / "Chrome" / "Application" / "chrome.exe",
         local / "Google" / "Chrome" / "Application" / "chrome.exe",
     ]
-    edge = [
-        pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        local / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-    ]
-    if preference == "chrome":
-        candidates = [str(p) for p in chrome]
-    elif preference == "edge":
-        candidates = [str(p) for p in edge]
-    else:
-        candidates = [str(p) for p in chrome + edge]
+    candidates = [str(p) for p in chrome]
     for candidate in candidates:
         if candidate and Path(candidate).exists():
             return candidate
@@ -328,7 +323,7 @@ def launch_browser(
             return proc
         except OSError as exc:
             print(f"[!] 启动浏览器失败：{exc}")
-    print("[!] 未找到 Chrome/Edge，改用系统默认浏览器（无法隔离 profile）。")
+    print("[!] 未找到 Chrome，改用系统默认浏览器（无法隔离 profile）。")
     webbrowser.open(url)
     return None
 
@@ -875,7 +870,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--client-id", default=DEFAULT_CLIENT_ID)
     parser.add_argument("--plugin-version", default="2.3.24254")
     parser.add_argument("--app-version", default="0.1.7")
-    parser.add_argument("--browser", choices=["auto", "chrome", "edge"], default="auto")
+    parser.add_argument("--browser", choices=["auto", "chrome"], default="auto")
     parser.add_argument("--profile-dir", default="")
     parser.add_argument("--keep-profile", action="store_true")
     parser.add_argument("--device-json", default="")

@@ -286,6 +286,16 @@ def test_db_key_auth_and_scopes(config) -> None:
             "/v1/models", headers={"Authorization": f"Bearer {ip_key}"}
         )
         assert blocked.status_code == 403
+        newline_key = client.post(
+            "/admin/api/keys",
+            json={"name": "ip-newline", "allowed_ips": "10.0.0.0/8\n127.0.0.1"},
+            headers=headers,
+        )
+        assert newline_key.status_code == 200, newline_key.text
+        from app.api_keys import _ip_allowed
+
+        assert _ip_allowed("10.0.0.0/8\n127.0.0.1", "127.0.0.1") is True
+        assert _ip_allowed("10.0.0.0/8\n127.0.0.1", "192.168.1.1") is False
 
         patched = client.patch(
             f"/admin/api/keys/{key_id}",
