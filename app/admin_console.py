@@ -130,6 +130,7 @@ def create_admin_console_router(
     media: Any,
     pools: Any,
     transport: Any = None,
+    ensure_device: Any = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/admin/api")
 
@@ -233,14 +234,18 @@ def create_admin_console_router(
         return accounts.pool_account_ids(pool_id)
 
     def all_credits(
-        refresh: bool = False, pool_id: str = ""
+        refresh: bool = False, pool_id: str = "", account_id: str = ""
     ) -> dict[str, Any]:
         """积分列表只读本地记录，不请求上游；带 refresh 时在后台错峰刷新一次。"""
-        started = (
-            maintenance.start_manual("credits", only=pool_scope(pool_id))
-            if refresh
-            else False
-        )
+        started = False
+        if refresh:
+            scope = pool_scope(pool_id)
+            account_id = str(account_id or "").strip()
+            if account_id:
+                if accounts.get(account_id) is None:
+                    raise HTTPException(status_code=404, detail="account not found")
+                scope = {account_id}
+            started = maintenance.start_manual("credits", only=scope)
         records = [row for row in accounts.list() if row.status == STATUS_ACTIVE]
         items = []
         for record in records:
@@ -787,15 +792,18 @@ def create_admin_console_router(
     async def credits(
         refresh: int = 0,
         pool_id: str = "",
+        account_id: str = "",
         _: str = Depends(current_admin),
     ) -> dict[str, Any]:
-        return all_credits(bool(refresh), pool_id)
+        return all_credits(bool(refresh), pool_id, account_id)
 
     @router.post("/credits")
     async def refresh_credits(
-        pool_id: str = "", _: str = Depends(current_admin)
+        pool_id: str = "",
+        account_id: str = "",
+        _: str = Depends(current_admin),
     ) -> dict[str, Any]:
-        return all_credits(True, pool_id)
+        return all_credits(True, pool_id, account_id)
 
     @router.get("/credits/history")
     def credit_history(
@@ -1711,7 +1719,11 @@ def create_admin_console_router(
             secrets = accounts.get_secrets(account_id)
         if not secrets.token:
             raise HTTPException(status_code=400, detail="account has no token")
-        device = accounts.get_device(account_id)
+        device = (
+            ensure_device(accounts, account_id, config)
+            if ensure_device is not None
+            else accounts.get_device(account_id)
+        )
         if device is None:
             raise HTTPException(status_code=400, detail="account has no device profile")
         return record, secrets, device

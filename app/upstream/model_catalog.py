@@ -326,12 +326,25 @@ def _ide_entry(raw: dict[str, Any], function: str, endpoint: str) -> Optional[Mo
                 usage_cost=_float(item.get("model_entitlement_usage_cost")),
             )
         )
+    # resolve_model 只会在 __max / __dev / providers[0] 中选择；不带后缀的
+    # 裸名变体（例如 deepseek-v4.1-flash，prompt_max_tokens=2097152）无法被
+    # 路由，不能把它的上限混进上下文预算——否则页面会显示 2.1M，历史按
+    # 2M token 放行，而实际请求走的是 936k 的 __max，长会话会撞上游压缩线。
+    routable = [
+        variant
+        for variant in variants
+        if variant.model_name.lower().endswith(("__dev", "__max"))
+    ] or variants
     max_output = max(
-        (variant.max_tokens for variant in variants if variant.max_tokens),
+        (variant.max_tokens for variant in routable if variant.max_tokens),
         default=None,
     )
     prompt_max = max(
-        (variant.prompt_max_tokens for variant in variants if variant.prompt_max_tokens),
+        (
+            variant.prompt_max_tokens
+            for variant in routable
+            if variant.prompt_max_tokens
+        ),
         default=None,
     )
     max_context = max(

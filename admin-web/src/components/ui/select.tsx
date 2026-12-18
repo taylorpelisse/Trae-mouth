@@ -54,11 +54,16 @@ export const SelectValue = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Value>,
   React.ComponentPropsWithoutRef<typeof SelectPrimitive.Value>
 >(({ className, ...props }, ref) => (
-  <SelectPrimitive.Value
-    ref={ref}
-    className={cn("min-w-0 flex-1 truncate text-left", className)}
-    {...props}
-  />
+  // Radix 1.2.6 的 SelectValue 会把 className/style 丢掉（内部固定 style），
+  // 所以截断必须放在外层 span 上，否则长文本仍会撑出触发框。
+  <span
+    className={cn(
+      "block min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-left",
+      className,
+    )}
+  >
+    <SelectPrimitive.Value ref={ref} {...props} />
+  </span>
 ));
 SelectValue.displayName = "SelectValue";
 

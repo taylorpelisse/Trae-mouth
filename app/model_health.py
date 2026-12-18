@@ -248,7 +248,7 @@ async def probe_all(
     """
 
     from .upstream import native_agent
-    from .main import _ensure_device  # 延迟导入，避免应用工厂循环依赖
+    from .main import _ensure_local_device  # 延迟导入，避免应用工厂循环依赖
 
     models = collect_models(catalog, global_ide=global_ide)
     if only:
@@ -279,7 +279,7 @@ async def probe_all(
         record, secret = records[index % len(records)]
         device = devices.get(record.id)
         if device is None:
-            device = _ensure_device(accounts, record.id, config)
+            device = _ensure_local_device(accounts, record.id, config)
             devices[record.id] = device
         first_token_ms, queue_position, error = await _probe_one(
             config,

@@ -123,7 +123,15 @@ class NativeTurn:
 
     @property
     def usage_id(self) -> str:
-        """查账单用的 id。"""
+        """查账单用的 id。
+
+        V5 的账单按每轮用户消息的 session_id（就是 ``user_message_id``，
+        ``m_`` 开头）统计；用 conversation_id 查不到记录，会被当成未结算
+        并退回估算。
+        """
+
+        if self.protocol == "v5" and self.user_message_id:
+            return self.user_message_id
         return self.session_id or self.conversation_id
 
 

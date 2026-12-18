@@ -1443,9 +1443,9 @@ def _coerce_tool_value(value: Any, schema: Mapping[str, Any], name: str) -> Any:
             return int(value)
         if isinstance(value, (int, float)):
             return value
-        if isinstance(value, str):
+        if isinstance(value, str) and value.strip():
             try:
-                return float(value)
+                return float(value.strip())
             except ValueError:
                 pass
         raise ValueError(f"tool {name!r} field expects number, got {type(value).__name__}")
@@ -1552,6 +1552,15 @@ def normalize_tool_arguments(
         prop = properties.get(key)
         if not isinstance(prop, Mapping) or value is None:
             continue
+        if isinstance(value, str) and not value.strip():
+            expected = prop.get("type")
+            if isinstance(expected, list):
+                expected = next((item for item in expected if item != "null"), None)
+            if expected not in (None, "string") and key not in required:
+                # 模型常把空字符串当「不传」的占位符（例如 Read 的 limit=""）。
+                # 可选字段直接删掉，否则客户端会按类型校验拒绝整条调用。
+                args.pop(key, None)
+                continue
         try:
             args[key] = _coerce_tool_value(value, prop, name)
         except ValueError:

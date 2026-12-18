@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.api.openai_routes import _image_scope
+from app.api.openai_routes import _image_scope, _native_tools_for_request
 from app.db import Database
 from app.image_history import ImageHistoryStore
 from app.upstream import native_agent
@@ -74,6 +74,39 @@ def test_image_scope_separates_clients() -> None:
     assert _image_scope(key, False, "1.1.1.1") != _image_scope(key, False, "2.2.2.2")
     assert _image_scope(key, False, "1.1.1.1") == _image_scope(key, False, "1.1.1.1")
     assert _image_scope(key, False, "") == key
+
+
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "天气",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
+def test_v5_tools_register_view_image_in_back_map() -> None:
+    entries, back_map = _native_tools_for_request([TOOL], "auto", True, True)
+    names = [entry["name"] for entry in entries]
+    assert names == ["get_weather", "view_image"]
+    assert back_map["mcp_local_get_weather"] == "get_weather"
+    assert back_map["mcp_local_view_image"] == "view_image"
+    assert "read_tool_result" not in names
+
+
+def test_v5_tools_without_images_skip_internal_tools() -> None:
+    entries, back_map = _native_tools_for_request([TOOL], "auto", True, False)
+    assert [entry["name"] for entry in entries] == ["get_weather"]
+    assert "mcp_local_view_image" not in back_map
+
+
+def test_v3_tools_keep_view_image_and_read_tool_result() -> None:
+    entries, back_map = _native_tools_for_request([TOOL], "auto", False, True)
+    names = [entry["name"] for entry in entries]
+    assert names == ["get_weather", "view_image", "read_tool_result"]
+    assert back_map["mcp_local_view_image"] == "view_image"
+    assert back_map["mcp_local_read_tool_result"] == "read_tool_result"
 
 
 def test_stale_images_are_dropped(tmp_path) -> None:

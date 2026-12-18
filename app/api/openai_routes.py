@@ -124,6 +124,8 @@ _NATIVE_REWRITE_ERRORS = frozenset(
         "model returned an unrecognized tool call",
     }
 )
+# 只出思考没发调用时最多重建两轮：一次重建仍失败的概率不低（实测约一半）。
+_NATIVE_REWRITE_ATTEMPTS = 2
 
 
 class EmptyUpstreamError(UpstreamError):
@@ -679,6 +681,35 @@ def _merge_char_budget(configured: int, computed: int) -> int:
     return configured or computed
 
 
+def _native_tools_for_request(
+    tools: Any, tool_choice: Any, use_v5: bool, has_images: bool
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """构造原生通道的工具清单与回映射。
+
+    带图片的会话额外注入网关自己的 view_image：历史图片在正文里只留引用，
+    模型需要时调用它把图片内容回灌给上游。V5 只把 back_map 里登记过的名字
+    当已声明工具，漏登记会把调用判成未声明工具，网关回「不可用」而不是
+    代答回灌历史图片。
+    """
+
+    entries, back_map = native_agent.tool_payload(tools, tool_choice)
+    if has_images:
+        entries = entries + [native_agent.view_image_entry()]
+        back_map = dict(back_map)
+        back_map[
+            native_agent.MCP_TOOL_PREFIX + native_agent.VIEW_IMAGE_NAME
+        ] = native_agent.VIEW_IMAGE_NAME
+    if not use_v5:
+        # V3 续接只保留单条工具结果前约 1.7 万字节；网关内部工具让模型
+        # 能按偏移读回被截断的完整结果，不暴露给下游客户端。
+        entries = entries + [native_agent.read_tool_result_entry()]
+        back_map = dict(back_map)
+        back_map[
+            native_agent.MCP_TOOL_PREFIX + native_agent.READ_TOOL_RESULT_NAME
+        ] = native_agent.READ_TOOL_RESULT_NAME
+    return entries, back_map
+
+
 def _input_token_limit(entry: Mapping[str, Any]) -> tuple[int, float]:
     """返回（输入上限 token、折算比例）。
 
@@ -879,7 +910,11 @@ class OpenAIStreamTranslator:
     def _stream_call_delta(
         self, data: Mapping[str, Any], chunks: list[str]
     ) -> None:
-        """V5 原生通道：先下发调用头，再把参数增量逐段发给客户端。"""
+        """V5 原生通道：先下发调用头，参数本地攒齐后在校验过的 done 里整段下发。
+
+        模型的增量参数不能直接透传（空串占位、类型写错会触发客户端校验
+        失败），所以这里只累积，等 tool_call_done 经 schema 规范化后再发。
+        """
 
         call_id = str(data.get("id") or data.get("call_id") or "")
         name = str(data.get("name") or "")
@@ -909,59 +944,30 @@ class OpenAIStreamTranslator:
                 return
         if isinstance(delta, str) and delta:
             record["args"] += delta
-            self._start(chunks)
-            chunks.append(
-                self._chunk(
-                    {
-                        "tool_calls": [
-                            {
-                                "index": record["index"],
-                                "function": {"arguments": delta},
-                            }
-                        ]
-                    }
-                )
-            )
 
     def _stream_call_done(
         self, data: Mapping[str, Any], chunks: list[str]
     ) -> None:
         call_id = str(data.get("id") or data.get("call_id") or "")
         record = self._stream_calls.get(call_id)
-        if record is None or record.get("added"):
+        if record is None:
+            name = str(data.get("name") or "")
+            if not call_id or not name:
+                return
+            record = {
+                "name": name,
+                "args": "",
+                "index": self._assign_index(call_id),
+            }
+            self._stream_calls[call_id] = record
+        if record.get("added"):
             return
         name = str(data.get("name") or record.get("name") or "")
         arguments = data.get("arguments")
-        if not isinstance(arguments, str):
+        if not isinstance(arguments, str) or not arguments:
             arguments = str(record.get("args") or "{}")
-        if arguments != record.get("args"):
-            # 增量 writer 与最终参数不一致时，以最终参数为准补齐尾部；
-            # 正常路径两者完全相同。
-            tail = record.get("args") or ""
-            if arguments.startswith(tail):
-                extra = arguments[len(tail):]
-                if extra:
-                    self._start(chunks)
-                    chunks.append(
-                        self._chunk(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "index": record["index"],
-                                        "function": {"arguments": extra},
-                                    }
-                                ]
-                            }
-                        )
-                    )
-                record["args"] = arguments
-            else:
-                logger.warning(
-                    "v5 streamed arguments mismatch model=%s name=%s",
-                    self.model,
-                    name,
-                )
-                arguments = record.get("args") or "{}"
+        # 参数增量只在本地累积、从未下发，最终参数一律以 tool_call_done 为准：
+        # 增量写入器丢了片段时两者会不同，原生层已换成合并后的完整参数。
         try:
             parsed = json.loads(arguments or "{}")
         except ValueError:
@@ -972,17 +978,59 @@ class OpenAIStreamTranslator:
                 name,
             )
             return
+        if not isinstance(parsed, Mapping):
+            self.invalid_tool_arguments = True
+            logger.warning(
+                "v5 streamed tool call arguments is not an object model=%s name=%s",
+                self.model,
+                name,
+            )
+            return
         if self.tool_schemas and name not in self.tool_schemas:
             return
+        schema = self.tool_schemas.get(name)
+        if schema is not None:
+            try:
+                parsed = ide_chat.normalize_tool_arguments(
+                    name, parsed, schema, strict=self.strict_tool_args
+                )
+            except ValueError as exc:
+                self.invalid_tool_arguments = True
+                logger.warning(
+                    "v5 streamed tool call invalid arguments model=%s name=%s: %s",
+                    self.model,
+                    name,
+                    exc,
+                )
+                return
+        arguments = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
         record["added"] = True
+        record["args"] = arguments
+        if call_id not in self._opened_calls:
+            self._open_call(
+                {"tool_call": {"id": call_id, "name": name}}, chunks
+            )
+            if call_id not in self._opened_calls:
+                return
+        self._start(chunks)
+        chunks.append(
+            self._chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": record["index"],
+                            "function": {"arguments": arguments},
+                        }
+                    ]
+                }
+            )
+        )
         call = {
             "id": call_id,
             "type": "function",
             "function": {
                 "name": name,
-                "arguments": arguments
-                if isinstance(parsed, Mapping)
-                else "{}",
+                "arguments": arguments,
             },
         }
         self.calls.append(call)
@@ -2883,21 +2931,12 @@ def create_openai_router(
             for message in payload.messages
         ):
             native_choice = None
-        entries, back_map = native_agent.tool_payload(
-            payload.tools, native_choice
+        entries, back_map = _native_tools_for_request(
+            payload.tools,
+            native_choice,
+            use_v5,
+            _has_images(payload.messages) or bool(history_images),
         )
-        # 带图片的会话额外注入网关自己的 view_image：历史图片在正文里只留
-        # 引用，模型需要时调用它把图片内容回灌给上游。
-        if _has_images(payload.messages) or history_images:
-            entries = entries + [native_agent.view_image_entry()]
-        if not use_v5:
-            # V3 续接只保留单条工具结果前约 1.7 万字节；网关内部工具让模型
-            # 能按偏移读回被截断的完整结果，不暴露给下游客户端。
-            entries = entries + [native_agent.read_tool_result_entry()]
-            back_map = dict(back_map)
-            back_map[
-                native_agent.MCP_TOOL_PREFIX + native_agent.READ_TOOL_RESULT_NAME
-            ] = native_agent.READ_TOOL_RESULT_NAME
         if not entries:
             raise native_agent.NativeUnavailable("no usable tool definitions")
         # 原生通道原样发送完整 schema（不压缩），记体积便于判断请求体为什么大。
@@ -3148,6 +3187,7 @@ def create_openai_router(
                 histories=(
                     list(session.histories) if session.histories else None
                 ),
+                entries=entries,
             )
             path = native_v5.GENERATE_PATH
             turn_args = dict(
@@ -4634,16 +4674,20 @@ def create_openai_router(
 
                 if not payload.stream:
                     try:
-                        try:
-                            await consume_native(translator)
-                        except UpstreamError as exc:
-                            # 只出思考、调用被截断/写坏：同请求重建一轮让模型重写
-                            if (
-                                str(exc) not in _NATIVE_REWRITE_ERRORS
-                                or not await recover_native_turn()
-                            ):
-                                raise
-                            await consume_native(translator)
+                        rewrites = 0
+                        while True:
+                            try:
+                                await consume_native(translator)
+                                break
+                            except UpstreamError as exc:
+                                # 只出思考、调用被截断/写坏：同请求重建一轮让模型重写
+                                if (
+                                    str(exc) not in _NATIVE_REWRITE_ERRORS
+                                    or rewrites >= _NATIVE_REWRITE_ATTEMPTS
+                                    or not await recover_native_turn()
+                                ):
+                                    raise
+                                rewrites += 1
                     except UpstreamError as exc:
                         if isinstance(exc, EmptyUpstreamError):
                             last_error = exc
@@ -4813,33 +4857,12 @@ def create_openai_router(
                                 )
                             yield chunk
 
-                    recovered = False
+                    rewrites = 0
                     try:
                         for event in buffered:
                             for chunk in emit(translator.feed(event)):
                                 yield chunk
-                        async for event in _with_heartbeat(stream):
-                            if event.get("event") == "__heartbeat__":
-                                yield ": ping\n\n"
-                                continue
-                            for chunk in emit(translator.feed(event)):
-                                yield chunk
-                        for chunk in emit(translator.finalize()):
-                            yield chunk
-                    except UpstreamError as exc:
-                        if (
-                            not recovered
-                            and str(exc) in _NATIVE_REWRITE_ERRORS
-                            # 调用头已经发出去了就不能整轮重试：客户端会收到
-                            # 一个永远补不齐参数的孤立调用。
-                            and (
-                                str(exc) == _REASONING_ONLY_ERROR
-                                or not translator.opened_calls
-                            )
-                            and await recover_native_turn()
-                        ):
-                            # 只出思考没调用：同一请求里重建一轮，客户端无感
-                            recovered = True
+                        while True:
                             try:
                                 async for event in _with_heartbeat(stream):
                                     if event.get("event") == "__heartbeat__":
@@ -4850,8 +4873,23 @@ def create_openai_router(
                                 for chunk in emit(translator.finalize()):
                                     yield chunk
                                 return
-                            except UpstreamError as retry_exc:
-                                exc = retry_exc
+                            except UpstreamError as exc:
+                                if (
+                                    rewrites < _NATIVE_REWRITE_ATTEMPTS
+                                    and str(exc) in _NATIVE_REWRITE_ERRORS
+                                    # 调用头已经发出去了就不能整轮重试：客户端会收到
+                                    # 一个永远补不齐参数的孤立调用。
+                                    and (
+                                        str(exc) == _REASONING_ONLY_ERROR
+                                        or not translator.opened_calls
+                                    )
+                                    and await recover_native_turn()
+                                ):
+                                    # 只出思考没调用：同一请求里重建一轮，客户端无感
+                                    rewrites += 1
+                                    continue
+                                raise
+                    except UpstreamError as exc:
                         status_code = exc.status_code
                         error_text = str(exc)
                         # 诊断：区分「上游中途掐断」和「收尾判定」——正文或

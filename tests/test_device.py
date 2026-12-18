@@ -227,3 +227,27 @@ def test_ensure_device_creates_distinct_registered_profiles(
     assert again.public_key == device1.public_key
     assert store.get_device_private_key(record1.id) == device1.private_key_pem
     assert len(calls) == 2
+
+
+def test_ensure_local_device_does_not_register_upstream(
+    config, monkeypatch
+) -> None:
+    from app import main as main_module
+
+    calls: list[str] = []
+
+    def fake_register(device):
+        calls.append(device.device_name)
+        return "665626515866379"
+
+    monkeypatch.setattr(main_module, "register_aha_device", fake_register)
+    store = AccountStore(Database(config.db_path), SecretBox(b"d" * 32))
+    store.db.migrate()
+    _, storage = auth_payload()
+    record, _ = store.add_imported(importer.import_from_storage(storage))
+
+    device = main_module._ensure_local_device(store, record.id, config)
+    assert device is not None
+    assert main_module._device_marker(store, record.id) == "simulate"
+    assert main_module._device_registered(store, record.id) == "0"
+    assert calls == []

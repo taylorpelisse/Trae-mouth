@@ -4,7 +4,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   CircleAlert,
+  Coins,
   Download,
+  Fingerprint,
   FolderInput,
   FolderOutput,
   GripVertical,
@@ -215,6 +217,7 @@ export function AccountsPage() {
   const [poolFilter, setPoolFilter] = useState(POOL_ALL);
   const [newPoolOpen, setNewPoolOpen] = useState(false);
   const [poolDataOpen, setPoolDataOpen] = useState(false);
+  const [deviceOpen, setDeviceOpen] = useState(false);
   const [moving, setMoving] = useState<Account | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [detail, setDetail] = useState<Account | null>(null);
@@ -241,6 +244,7 @@ export function AccountsPage() {
     queryFn: () =>
       apiGet<
         CreditSummary & {
+          refreshing?: boolean;
           accounts?: {
             account_id: string;
             balance: number;
@@ -253,7 +257,9 @@ export function AccountsPage() {
         "/credits",
         { silent: true },
       ),
-    refetchInterval: 60_000,
+    // 后台刷新进行中时加快轮询，结果出来得更快；空闲时保持 60 秒
+    refetchInterval: (query) =>
+      query.state.data?.refreshing ? 2_000 : 60_000,
   });
   const poolsQuery = useQuery({
     queryKey: ["admin", "pools"],
@@ -527,6 +533,16 @@ export function AccountsPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   });
+  const refreshAccountCredits = useMutation({
+    mutationFn: (account: Account) =>
+      apiPost(`/credits?refresh=1&account_id=${encodeURIComponent(account.id)}`),
+    onSuccess: (_, account) => {
+      const name = account.username || account.label || account.id;
+      toast.success(`已开始刷新「${name}」的积分，稍后自动更新`);
+      queryClient.invalidateQueries({ queryKey: ["admin", "credits"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
   const refreshAll = useMutation({
     mutationFn: () =>
       apiPost(
@@ -627,6 +643,10 @@ export function AccountsPage() {
             <Button variant="outline" onClick={() => setCheckinOpen(true)}>
               <CheckCircle2 className="h-4 w-4" />
               每日签到
+            </Button>
+            <Button variant="outline" onClick={() => setDeviceOpen(true)}>
+              <Fingerprint className="h-4 w-4" />
+              设备注册
             </Button>
             <Button onClick={() => setAddOpen(true)}>
               <Plus className="h-4 w-4" />
@@ -939,6 +959,16 @@ export function AccountsPage() {
                           <Power className="h-4 w-4" />
                         </IconAction>
                         <IconAction
+                          label="刷新积分"
+                          disabled={
+                            refreshAccountCredits.isPending &&
+                            refreshAccountCredits.variables?.id === account.id
+                          }
+                          onClick={() => refreshAccountCredits.mutate(account)}
+                        >
+                          <Coins className="h-4 w-4" />
+                        </IconAction>
+                        <IconAction
                           label="刷新令牌"
                           disabled={!account.has_refresh_token || refreshToken.isPending}
                           onClick={() => refreshToken.mutate(account)}
@@ -961,6 +991,11 @@ export function AccountsPage() {
           </Table>
         </div>
       )}
+
+      <DeviceRegisterDialog
+        open={deviceOpen}
+        onOpenChange={setDeviceOpen}
+      />
 
       <AddAccountDialog
         open={addOpen}
@@ -2157,6 +2192,219 @@ function LocalPanel({
         )}
       </Button>
     </form>
+  );
+}
+
+type DeviceStatus = "registered" | "unregistered" | "unknown";
+
+type DeviceStatusRow = {
+  account_id: string;
+  label: string;
+  username: string;
+  account_status: string;
+  device_status: DeviceStatus;
+  device_id: string;
+  device_name: string;
+  device_model: string;
+};
+
+type DeviceStatusResponse = {
+  ok: boolean;
+  summary: {
+    total: number;
+    registered: number;
+    unregistered: number;
+    unknown: number;
+  };
+  accounts: DeviceStatusRow[];
+};
+
+type DeviceRegisterResult = {
+  account_id: string;
+  label?: string;
+  username?: string;
+  ok: boolean;
+  skipped?: boolean;
+  device_status: string;
+  device_id: string;
+  error: string;
+};
+
+type DeviceRegisterResponse = {
+  ok: boolean;
+  results: DeviceRegisterResult[];
+  summary: { total: number; ok: number; failed: number };
+};
+
+function deviceStatusLabel(status: DeviceStatus | string): string {
+  if (status === "registered") return "已注册";
+  if (status === "unregistered") return "未注册";
+  return "未确认";
+}
+
+function deviceStatusClass(status: DeviceStatus | string): string {
+  if (status === "registered") return "text-success";
+  if (status === "unregistered") return "text-danger";
+  return "text-warning";
+}
+
+function DeviceRegisterDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const queryClient = useQueryClient();
+  const [results, setResults] = useState<Record<string, DeviceRegisterResult>>({});
+  const [running, setRunning] = useState(false);
+  const [summary, setSummary] = useState("");
+  const statusQuery = useQuery({
+    queryKey: ["admin", "device-status"],
+    queryFn: () => apiGet<DeviceStatusResponse>("/accounts/device-status"),
+    enabled: open,
+    refetchOnMount: "always",
+  });
+
+  useEffect(() => {
+    if (!open) {
+      setResults({});
+      setSummary("");
+    }
+  }, [open]);
+
+  const rows = statusQuery.data?.accounts ?? [];
+  const summaryData = statusQuery.data?.summary;
+  const pendingRows = rows.filter((row) => row.device_status !== "registered");
+
+  async function register(ids: string[]) {
+    if (!ids.length || running) return;
+    setRunning(true);
+    setSummary("");
+    try {
+      const data = await apiPost<DeviceRegisterResponse>(
+        "/accounts/register-devices",
+        { account_ids: ids },
+      );
+      const next: Record<string, DeviceRegisterResult> = {};
+      for (const item of data.results ?? []) {
+        next[item.account_id] = item;
+      }
+      setResults((current) => ({ ...current, ...next }));
+      const ok = data.summary?.ok ?? 0;
+      const failed = data.summary?.failed ?? 0;
+      setSummary(
+        `设备注册完成：成功 ${ok} / ${ids.length}${failed ? `，失败 ${failed}` : ""}`,
+      );
+      if (failed) {
+        toast.error(`有 ${failed} 个账号设备注册失败`);
+      } else {
+        toast.success(`设备注册完成：${ok} 个账号`);
+      }
+      queryClient.invalidateQueries({ queryKey: ["admin", "device-status"] });
+      queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "设备注册失败");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle>设备注册</DialogTitle>
+          <DialogDescription>
+            检查账号的模拟设备注册状态；未注册账号可能触发上游 4011，点「补注册」重新换取设备号。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-wrap items-center gap-2 text-13">
+          {statusQuery.isLoading ? (
+            <span className="text-muted">检查中…</span>
+          ) : summaryData ? (
+            <>
+              <span className="text-muted">共 {summaryData.total} 个账号</span>
+              <Badge variant="success">已注册 {summaryData.registered}</Badge>
+              <Badge variant="danger">未注册 {summaryData.unregistered}</Badge>
+              <Badge variant="warning">未确认 {summaryData.unknown}</Badge>
+            </>
+          ) : null}
+          {statusQuery.error ? (
+            <span className="text-danger">
+              {statusQuery.error instanceof Error
+                ? statusQuery.error.message
+                : "检查失败"}
+            </span>
+          ) : null}
+        </div>
+        <div className="max-h-[320px] overflow-y-auto overscroll-contain rounded-tile border border-border bg-canvas/40">
+          {rows.length === 0 && !statusQuery.isLoading ? (
+            <p className="p-3 text-xs text-muted">暂无账号</p>
+          ) : (
+            <div className="divide-y divide-border/70">
+              {rows.map((row) => {
+                const result = results[row.account_id];
+                const ok = Boolean(result?.ok);
+                const status = ok ? "registered" : row.device_status;
+                return (
+                  <div
+                    key={row.account_id}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-13 text-ink">
+                        {row.label || row.username || row.account_id}
+                      </p>
+                      <p className="truncate text-xs text-muted">
+                        UID {row.username || "-"} · {row.device_name || "无设备档案"}
+                        {row.device_id ? ` · ${row.device_id}` : ""}
+                      </p>
+                      {result && !result.ok && result.error ? (
+                        <p className="mt-0.5 truncate text-xs text-danger">
+                          {result.error}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className={cn("text-13", deviceStatusClass(status))}>
+                        {deviceStatusLabel(status)}
+                      </span>
+                      {status !== "registered" ? (
+                        <Button
+                          variant="outline"
+                          className="h-7 px-2 text-12"
+                          disabled={running}
+                          onClick={() => register([row.account_id])}
+                        >
+                          {running ? "注册中…" : "补注册"}
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        {summary ? <p className="text-13 text-muted">{summary}</p> : null}
+        <DialogFooter>
+          <Button
+            variant="outline"
+            disabled={statusQuery.isFetching || running}
+            onClick={() => statusQuery.refetch()}
+          >
+            {statusQuery.isFetching ? "检查中…" : "重新检查"}
+          </Button>
+          <Button
+            disabled={running || pendingRows.length === 0}
+            onClick={() => register(pendingRows.map((row) => row.account_id))}
+          >
+            {running ? "注册中…" : `补注册 ${pendingRows.length} 个`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

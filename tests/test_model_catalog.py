@@ -174,6 +174,49 @@ def test_fetch_catalog_groups_and_capabilities(config) -> None:
     assert groups["solo"]["functions"] == ["solo_agent", "builder_v3"]
 
 
+def test_ide_entry_ignores_unroutable_bare_variant_context() -> None:
+    """裸名变体（无 __dev/__max 后缀）不会被路由，不能抬高上下文预算。
+
+    实测 deepseek-v4.1-flash 的裸名变体 prompt_max_tokens=2097152，
+    resolve_model 只会选 __dev / __max，若把 2M 算进上下文，模型页会
+    显示 2.1M，历史预算也会按 2M 放行，长会话会撞上游压缩线。
+    """
+
+    entry = model_catalog._ide_entry(
+        {
+            "config_name": "deepseek-v4.1-flash",
+            "config_source": 1,
+            "usage": "chat_completion",
+            "context_window_tokens": {"dev": 116000, "max": 0},
+            "display_config": {"display_name": "DeepSeek-V4.1-Flash"},
+            "model_detail_list": [
+                {
+                    "model_name": "deepseek-v4.1-flash__dev",
+                    "max_tokens": 16000,
+                    "prompt_max_tokens": 100000,
+                },
+                {
+                    "model_name": "deepseek-v4.1-flash__max",
+                    "max_tokens": 64000,
+                    "prompt_max_tokens": 936000,
+                },
+                {
+                    "model_name": "deepseek-v4.1-flash",
+                    "prompt_max_tokens": 2097152,
+                },
+            ],
+        },
+        "chat_v3",
+        "ide",
+    )
+    assert entry is not None
+    assert entry.prompt_max_tokens == 936000
+    assert entry.max_context == 936000
+    assert entry.max_output == 64000
+    # 裸名变体仍保留在 provider_models 里：路由选择不依赖它的上限
+    assert "deepseek-v4.1-flash" in entry.provider_models
+
+
 def test_catalog_cache() -> None:
     cache = CatalogCache(ttl=60)
     assert cache.get("ide") is None

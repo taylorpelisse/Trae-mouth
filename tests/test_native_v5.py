@@ -59,6 +59,37 @@ def test_incremental_writer_nested_objects_and_arrays() -> None:
     assert merged == {"a": "xy", "b": {"c": "12", "d": ["p", "q"]}}
 
 
+def test_incremental_writer_swaps_empty_string_placeholder_for_numbers() -> None:
+    # 上游对数值/布尔字段常先发空串占位，随后再给真实值。
+    deltas = [
+        {"params": {"items": [{"name": "可用性", "score": ""}]}},
+        {"params": {"items": [{"score": 98, "tags": ["可用性"]}]}},
+        {"params": {"items": [{}, {"name": "延迟", "score": ""}]}},
+        {"params": {"items": [{}, {"score": 88, "done": ""}]}},
+        {"params": {"items": [{}, {"done": True}], "meta": {"version": ""}}},
+        {"params": {"meta": {"version": 2}}},
+    ]
+    merged, text, _chunks = _run_writer(deltas)
+    assert json.loads(text) == merged
+    assert merged == {
+        "items": [
+            {"name": "可用性", "score": 98, "tags": ["可用性"]},
+            {"name": "延迟", "score": 88, "done": True},
+        ],
+        "meta": {"version": 2},
+    }
+
+
+def test_incremental_writer_keeps_unused_empty_string_placeholder() -> None:
+    deltas = [
+        {"params": {"score": ""}},
+        {"params": {"other": "x"}},
+    ]
+    merged, text, _chunks = _run_writer(deltas)
+    assert json.loads(text) == merged
+    assert merged == {"score": "", "other": "x"}
+
+
 def test_build_v5_body_fields() -> None:
     entries = [
         {
@@ -524,6 +555,51 @@ def test_translator_streams_tool_call_deltas() -> None:
     assert message["tool_calls"][0]["function"]["arguments"] == '{"city":"Paris"}'
 
 
+def test_translator_keeps_final_arguments_when_streamed_dropped_content() -> None:
+    """写入器丢了片段时增量与最终参数不同：参数增量从未下发，最终参数以 done 为准。"""
+
+    translator = OpenAIStreamTranslator(
+        "test-model",
+        tools_expected=True,
+        tool_schemas={"write_script": {"type": "object"}},
+    )
+    translator.feed(
+        {
+            "event": "tool_call_start",
+            "data": {"tool_call": {"id": "call_1", "name": "write_script"}},
+        }
+    )
+    # 写入器提前关闭 script 之后拼出的增量
+    for fragment in ['{"description":"save","script":', '"","timeout":30}']:
+        translator.feed(
+            {
+                "event": "tool_call_delta",
+                "data": {
+                    "id": "call_1",
+                    "name": "write_script",
+                    "arguments_delta": fragment,
+                },
+            }
+        )
+    translator.feed(
+        {
+            "event": "tool_call_done",
+            "data": {
+                "id": "call_1",
+                "name": "write_script",
+                "arguments": '{"description":"save","script":"print(1)","timeout":30}',
+            },
+        }
+    )
+    translator.feed({"event": "done", "data": {"finish_reason": "tool_calls"}})
+    translator.finalize()
+    message = translator.result()["choices"][0]["message"]
+    assert (
+        message["tool_calls"][0]["function"]["arguments"]
+        == '{"description":"save","script":"print(1)","timeout":30}'
+    )
+
+
 def test_v5_resume_history_matching_and_body() -> None:
     from app.api.openai_routes import _v5_history_matches_payload
 
@@ -616,6 +692,30 @@ def test_v5_resume_history_matching_and_body() -> None:
     assert resumed["after_compaction"] is True
     continued = native_v5.build_continue_body(turn, [])
     assert continued["after_compaction"] is True
+
+
+def test_v5_resume_body_reapplies_tool_protocol_rule() -> None:
+    turn = native_agent.NativeTurn(
+        conversation_id="c1",
+        agent_run_id="r1",
+        protocol="v5",
+        context_id="ctx_1",
+        user_message_id="m2",
+        history_ids=["h1"],
+    )
+    entries = [
+        {"name": "get_weather", "description": "", "input_schema": "{}"}
+    ]
+    body = native_v5.build_resume_body(
+        turn, prompt="继续", entries=entries
+    )
+    text = body["input"]["user_message"]["messages"][0]["text_content"]
+    assert text.startswith("继续")
+    assert "V5 Tool Calling Protocol" in text
+    assert "DeferExecuteTool" in text
+    # 没有工具时不追加协议约束
+    plain = native_v5.build_resume_body(turn, prompt="继续")
+    assert "V5 Tool Calling Protocol" not in plain["input"]["user_message"]["messages"][0]["text_content"]
     fresh = native_v5.build_new_body(
         {"config_name": "m"}, [], prompt="hi", turn=turn
     )
@@ -779,6 +879,66 @@ def test_adapt_v5_mixed_internal_and_client_calls_stores_auto_results(monkeypatc
         and e["data"]["tool_call"]["name"] == "get_weather"
         for e in events
     )
+    assert events[-1]["event"] == "turn_completion"
+
+
+def test_adapt_v5_final_arguments_use_merged_params_when_writer_drops(
+    monkeypatch,
+) -> None:
+    """上游把新参数和另一个参数的开头放进同一片段：拼接会丢内容，最终参数以合并结果为准。"""
+
+    # 实测顺序：timeout 与 script 的开头同片到达，之后 script 还在继续写
+    fragments = [
+        '{"toolName":"mcp_local_write_"}',
+        '{"params":{"description":"save"},"toolName":"script"}',
+        '{"params":{"description":" the file","script":"import "}}',
+        '{"params":{"script":" json\\n","timeout":30}}',
+        '{"params":{"script":"print(1)\\n"}}',
+        '{"params":{"script":"print(2)\\n"}}',
+    ]
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        for fragment in fragments:
+            yield {
+                "event": "tool_call_delta",
+                "data": {
+                    "index": 0,
+                    "tool_call_id": "call_1",
+                    "tool_name": "DeferExecuteTool",
+                    "execution_target": "harness",
+                    "arguments_delta": fragment,
+                },
+            }
+        yield {"event": "tool_call_done", "data": {"tool_call_id": "call_1"}}
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "tool_calls"},
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1", agent_run_id="r1", protocol="v5", user_message_id="m1"
+    )
+    body = {
+        "history_id_list": [],
+        "input": {"user_message": {"messages": [{"type": "text", "text_content": "hi"}]}},
+        "run_context": {},
+    }
+    events = _collect(
+        native_v5.adapt_v5(
+            object(), "t", "u", None, turn, body, {"mcp_local_write_script": "write_script"}
+        )
+    )
+    expected = {
+        "description": "save the file",
+        "script": "import  json\nprint(1)\nprint(2)\n",
+        "timeout": 30,
+    }
+    done = next(e for e in events if e["event"] == "tool_call_done")
+    assert json.loads(done["data"]["arguments"]) == expected
+    assert json.loads(turn.pending[0]["arguments"]) == expected
     assert events[-1]["event"] == "turn_completion"
 
 

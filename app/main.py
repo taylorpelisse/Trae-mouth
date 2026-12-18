@@ -147,6 +147,11 @@ class AccountOrderBody(BaseModel):
     ids: list[str] = Field(default_factory=list)
 
 
+class RegisterDevicesBody(BaseModel):
+    account_ids: list[str] = Field(default_factory=list)
+    force: bool = False
+
+
 class PasswordBody(BaseModel):
     current_password: str
     new_password: str
@@ -349,6 +354,22 @@ def _set_device_marker(store: AccountStore, account_id: str, mode: str) -> None:
         logger.debug("failed to persist device mode marker", exc_info=True)
 
 
+def _device_registered(store: AccountStore, account_id: str) -> str:
+    try:
+        return str(store.db.get_setting(f"device:registered:{account_id}") or "")
+    except Exception:
+        return ""
+
+
+def _set_device_registered(
+    store: AccountStore, account_id: str, value: str
+) -> None:
+    try:
+        store.db.set_setting(f"device:registered:{account_id}", value)
+    except Exception:
+        logger.debug("failed to persist device registered marker", exc_info=True)
+
+
 def _simulated_device(config: Config, existing=None, private_key: str = ""):
     """生成一套格式对齐官方、内部自洽的模拟设备；尽量沿用已有 web_id 与密钥。"""
 
@@ -381,42 +402,37 @@ def _is_simulated_device(device: Any) -> bool:
     )
 
 
-def _register_simulated_device(device: Any) -> bool:
+def _register_simulated_device(device: Any) -> tuple[bool, str]:
     """向 AHA 注册模拟设备，拿到上游认可的合法 device_id。"""
 
     try:
         device_id = register_aha_device(device)
-    except Exception:
+    except Exception as exc:
         logger.warning("failed to register simulated device upstream", exc_info=True)
-        return False
+        return False, str(exc)[:200]
     if not device_id:
-        return False
+        return False, "empty device id"
     device.device_id = str(device_id)
-    return True
+    return True, ""
 
 
-def _ensure_device(store: AccountStore, account_id: str, config: Config):
+def _ensure_local_device(store: AccountStore, account_id: str, config: Config):
+    """只维护本地模拟设备档案，不发上游请求（模型请求链路用）。
+
+    新生成的设备号未被上游 AHA 认可，登记为未注册；需要补注册时走导入
+    链路或账号页「设备注册」，避免请求时同步注册拖长首字。
+    """
+
     device = store.get_device(account_id)
     private_key = store.get_device_private_key(account_id)
     marker = _device_marker(store, account_id)
     if marker != "simulate" or not _is_simulated_device(device):
-        # 每账号独立模拟设备：格式对齐官方且整套档案自洽，并向上游注册换取合法设备号；
-        # 首次生成后持久化，重启与刷新都不再变化，避免设备号漂移触发绑定校验。
+        # 每账号独立模拟设备：格式对齐官方且整套档案自洽；首次生成后持久化，
+        # 重启与刷新都不再变化，避免设备号漂移触发绑定校验。
         device = _simulated_device(config, device, private_key)
-        if _register_simulated_device(device):
-            logger.info(
-                "account %s simulated device registered upstream: %s",
-                account_id,
-                device.device_id,
-            )
-        else:
-            logger.warning(
-                "account %s simulated device kept local id after register failure: %s",
-                account_id,
-                device.device_id,
-            )
         store.set_device(account_id, device)
         _set_device_marker(store, account_id, "simulate")
+        _set_device_registered(store, account_id, "0")
         return device
     changed = False
     if (
@@ -433,6 +449,80 @@ def _ensure_device(store: AccountStore, account_id: str, config: Config):
         store.set_device(account_id, device)
     device.private_key_pem = store.get_device_private_key(account_id)
     return device
+
+
+def _ensure_device(store: AccountStore, account_id: str, config: Config):
+    """导入瞬间 / 账号页用：本地档案缺失时生成并向上游 AHA 注册。"""
+
+    device = store.get_device(account_id)
+    marker = _device_marker(store, account_id)
+    if marker == "simulate" and _is_simulated_device(device):
+        return _ensure_local_device(store, account_id, config)
+    # 每账号独立模拟设备：格式对齐官方且整套档案自洽，并向上游注册换取合法设备号；
+    # 首次生成后持久化，重启与刷新都不再变化，避免设备号漂移触发绑定校验。
+    device = _ensure_local_device(store, account_id, config)
+    ok, _error = _register_simulated_device(device)
+    if ok:
+        logger.info(
+            "account %s simulated device registered upstream: %s",
+            account_id,
+            device.device_id,
+        )
+    else:
+        logger.warning(
+            "account %s simulated device kept local id after register failure: %s",
+            account_id,
+            device.device_id,
+        )
+    store.set_device(account_id, device)
+    _set_device_registered(store, account_id, "1" if ok else "0")
+    return device
+
+
+def _register_account_device(
+    store: AccountStore,
+    account_id: str,
+    config: Config,
+    *,
+    force: bool = True,
+) -> tuple[bool, Any, str]:
+    """Force-register (or first-create) a simulated device for one account."""
+
+    device = store.get_device(account_id)
+    private_key = store.get_device_private_key(account_id)
+    marker = _device_marker(store, account_id)
+    registered = _device_registered(store, account_id)
+    if marker != "simulate" or not _is_simulated_device(device):
+        device = _simulated_device(config, device, private_key)
+    elif not force and registered == "1":
+        return True, device, ""
+    ok, error = _register_simulated_device(device)
+    store.set_device(account_id, device)
+    _set_device_marker(store, account_id, "simulate")
+    _set_device_registered(store, account_id, "1" if ok else "0")
+    if ok:
+        logger.info(
+            "account %s simulated device registered upstream: %s",
+            account_id,
+            device.device_id,
+        )
+    else:
+        logger.warning(
+            "account %s simulated device register failed: %s", account_id, error
+        )
+    return ok, device, error
+
+
+def _device_status(
+    device: Any, marker: str, registered: str
+) -> str:
+    if marker == "simulate" and _is_simulated_device(device):
+        if registered == "1":
+            return "registered"
+        if registered == "0":
+            return "unregistered"
+        return "unknown"
+    return "unregistered"
 
 
 def _import_device(config: Config):
@@ -725,7 +815,7 @@ def create_app(
         db=db,
         accounts=accounts,
         api_keys=api_keys,
-        ensure_device=_ensure_device,
+        ensure_device=_ensure_local_device,
         transport=transport,
     )
     admin = AdminStore(db)
@@ -884,6 +974,7 @@ def create_app(
                 "/admin/api/update",
                 "/admin/api/accounts/import",
                 "/admin/api/accounts/manual",
+                "/admin/api/accounts/register-devices",
                 "/admin/api/pools",
             )
         ):
@@ -1223,7 +1314,7 @@ def create_app(
             secrets = accounts.get_secrets(record.id)
         if not secrets.token:
             raise HTTPException(status_code=400, detail="account has no token")
-        device = _ensure_device(accounts, record.id, config)
+        device = _ensure_local_device(accounts, record.id, config)
         result = model_catalog.fetch_catalog(
             config,
             secrets.token,
@@ -1320,6 +1411,100 @@ def create_app(
         ordered = accounts.set_order(body.ids)
         admin.audit(user_id, "account_reorder", f"{len(ordered)} accounts")
         return {"ok": True, "order": ordered}
+
+    @app.get("/admin/api/accounts/device-status")
+    def list_device_status(_: str = Depends(current_admin)) -> dict[str, Any]:
+        """检查账号的模拟设备注册状态，不调用上游、不改数据。"""
+
+        rows: list[dict[str, Any]] = []
+        counts = {"registered": 0, "unregistered": 0, "unknown": 0}
+        for record in accounts.list():
+            device = accounts.get_device(record.id)
+            marker = _device_marker(accounts, record.id)
+            registered = _device_registered(accounts, record.id)
+            status = _device_status(device, marker, registered)
+            counts[status] += 1
+            rows.append(
+                {
+                    "account_id": record.id,
+                    "label": record.label,
+                    "username": record.username,
+                    "account_status": record.status,
+                    "device_status": status,
+                    "device_id": getattr(device, "device_id", ""),
+                    "device_name": getattr(device, "device_name", ""),
+                    "device_model": getattr(device, "device_model", ""),
+                }
+            )
+        return {
+            "ok": True,
+            "summary": {"total": len(rows), **counts},
+            "accounts": rows,
+        }
+
+    @app.post("/admin/api/accounts/register-devices")
+    def register_devices(
+        body: RegisterDevicesBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        """为指定账号（空列表 = 全部账号）重新注册模拟设备。"""
+
+        records = accounts.list()
+        by_id = {record.id: record for record in records}
+        targets = list(body.account_ids) or [record.id for record in records]
+        unknown = [account_id for account_id in targets if account_id not in by_id]
+        if unknown:
+            raise HTTPException(
+                status_code=404, detail=f"account not found: {unknown[0]}"
+            )
+        results: list[dict[str, Any]] = []
+        for account_id in targets:
+            record = by_id[account_id]
+            device = accounts.get_device(account_id)
+            marker = _device_marker(accounts, account_id)
+            registered = _device_registered(accounts, account_id)
+            before = _device_status(device, marker, registered)
+            if before == "registered" and not body.force:
+                results.append(
+                    {
+                        "account_id": account_id,
+                        "label": record.label,
+                        "username": record.username,
+                        "ok": True,
+                        "skipped": True,
+                        "device_status": "registered",
+                        "device_id": getattr(device, "device_id", ""),
+                        "error": "",
+                    }
+                )
+                continue
+            ok, device, error = _register_account_device(
+                accounts, account_id, config, force=True
+            )
+            results.append(
+                {
+                    "account_id": account_id,
+                    "label": record.label,
+                    "username": record.username,
+                    "ok": ok,
+                    "skipped": False,
+                    "device_status": "registered" if ok else "unregistered",
+                    "device_id": getattr(device, "device_id", ""),
+                    "error": error,
+                }
+            )
+        ok_count = sum(1 for item in results if item["ok"])
+        admin.audit(
+            user_id, "account_device_register", f"{ok_count}/{len(results)}"
+        )
+        return {
+            "ok": ok_count == len(results),
+            "results": results,
+            "summary": {
+                "total": len(results),
+                "ok": ok_count,
+                "failed": len(results) - ok_count,
+            },
+        }
 
     # -- account pools ----------------------------------------------------
     def _checked_pool(pool_id: str) -> str:
@@ -1423,7 +1608,7 @@ def create_app(
         record = accounts.get(account_id)
         if not record:
             raise HTTPException(status_code=404, detail="account not found")
-        device = _ensure_device(accounts, account_id, config)
+        device = _ensure_local_device(accounts, account_id, config)
         return {
             "ok": True,
             "account": record.to_public(),
@@ -1509,6 +1694,11 @@ def create_app(
         imported: ImportedAccount, label: str = "", pool_id: str = "", actor: str = "admin"
     ) -> tuple[dict[str, Any], bool]:
         record, created = accounts.add_imported(imported, label=label, actor=actor)
+        # 导入后立刻生成并注册模拟设备，避免首次测试仍带未注册设备号。
+        try:
+            _ensure_device(accounts, record.id, config)
+        except Exception:
+            logger.debug("ensure device after import failed", exc_info=True)
         if pool_id and pools.get(pool_id) is not None:
             # 池在签发导入码时校验过；校验后又被删掉的极端情况留作未分组
             accounts.set_pool(record.id, pool_id)
@@ -1620,6 +1810,12 @@ def create_app(
             ),
             actor="admin",
         )
+        # 手动/批量导入也走同一路径：立即生成并注册模拟设备，
+        # 否则首次测试仍会带上未注册设备号触发上游 4011。
+        try:
+            _ensure_device(accounts, record.id, config)
+        except Exception:
+            logger.debug("ensure device after manual import failed", exc_info=True)
         pool_id = _checked_pool(body.pool_id)
         if pool_id:
             accounts.set_pool(record.id, pool_id)
@@ -1690,7 +1886,7 @@ def create_app(
             secrets = accounts.get_secrets(account_id)
         if not secrets.token:
             raise HTTPException(status_code=400, detail="account has no token")
-        device = _ensure_device(accounts, account_id, config)
+        device = _ensure_local_device(accounts, account_id, config)
         result = catalog.test_account(
             config, secrets.token, record.user_id, device, transport=transport
         )
@@ -2415,7 +2611,8 @@ exit /b %RC%
             api_keys=api_keys,
             refresher=refresher,
             transport=transport,
-            ensure_device=_ensure_device,
+            # 聊天请求只读本地设备档案；未注册设备不在首字路径上同步注册。
+            ensure_device=_ensure_local_device,
             model_catalog_for=_model_catalog_for,
             account_router=account_router,
             async_client=http_client,
@@ -2442,6 +2639,7 @@ exit /b %RC%
             maintenance=maintenance,
             media=media,
             pools=pools,
+            ensure_device=_ensure_local_device,
         )
     )
 

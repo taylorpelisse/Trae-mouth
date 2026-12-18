@@ -220,12 +220,19 @@ def build_resume_body(
     image_ids: Optional[list[str]] = None,
     effort: str = "",
     histories: Optional[list[dict[str, Any]]] = None,
+    entries: Optional[list[dict[str, Any]]] = None,
     user_message_extra: Optional[Mapping[str, Any]] = None,
     input_extra: Optional[Mapping[str, Any]] = None,
     body_extra: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """已有 V5 上下文的新用户轮：只带本轮输入，历史由 history_id_list 给出。"""
+    """已有 V5 上下文的新用户轮：只带本轮输入，历史由 history_id_list 给出。
 
+    续接轮同样要带 V5 工具协议约束：初始轮里那段规则离新输入越来越远，
+    模型在后续轮容易照历史记忆直接输出裸工具名，被服务端以 unknown_name
+    拒绝。每轮末尾重申一次，和新建上下文保持一致。
+    """
+
+    prompt = prompt_with_tool_rules(prompt, list(entries or []))
     messages: list[dict[str, Any]] = [
         {"type": "text", "text_content": prompt}
     ]
@@ -762,7 +769,8 @@ class IncrementalParamsWriter:
             elif kind == "arr":
                 self._emit("]")
             elif kind == "str":
-                self._emit('"')
+                # 未写出左引号的占位串（空串占位且没有后续字符串）要补一对引号
+                self._emit('"' if node.get("opened") else '""')
 
     def _open_root(self) -> None:
         if not self._opened:
@@ -832,7 +840,7 @@ class IncrementalParamsWriter:
         if isinstance(value, list):
             return {"kind": "arr", "children": [], "emitted": 0}
         if isinstance(value, str):
-            return {"kind": "str", "value": "", "closed": False}
+            return {"kind": "str", "value": "", "opened": False}
         return {"kind": "scalar", "value": value, "emitted": False}
 
     def _apply_new(self, node: dict[str, Any], value: Any) -> None:
@@ -848,16 +856,38 @@ class IncrementalParamsWriter:
             if isinstance(value, list):
                 self._apply_arr(node, value)
         elif kind == "str":
-            self._emit('"')
+            # 空串先不输出引号：上游常拿 "" 当数值/布尔字段的占位符，
+            # 等随后真正的值到达时再按实际类型写；流式过程中提前写引号
+            # 会让下游拼出 "score":"98 这种坏 JSON。
             self.stack.append(node)
             if isinstance(value, str) and value:
+                node["opened"] = True
                 node["value"] = value
+                self._emit('"')
                 self._emit(_escape_fragment(value))
         else:
             node["emitted"] = True
             self._emit(
                 json.dumps(node["value"], ensure_ascii=False, separators=(",", ":"))
             )
+
+    def _convert_placeholder(self, node: dict[str, Any], value: Any) -> None:
+        """空串占位节点收到非字符串值时，原位改成真实的标量。"""
+
+        if node not in self.stack:
+            self.broken = True
+            logger.warning("v5 incremental writer: late scalar update")
+            return
+        if self.stack[-1] is not node:
+            self.broken = True
+            logger.warning("v5 incremental writer: scalar update not at top")
+            return
+        self.stack.pop()
+        node["kind"] = "scalar"
+        node["value"] = value
+        node["emitted"] = True
+        node.pop("opened", None)
+        self._emit(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
     def _apply_value(self, node: dict[str, Any], value: Any, path: str) -> None:
         kind = node["kind"]
@@ -871,6 +901,15 @@ class IncrementalParamsWriter:
             return
         if kind == "str":
             if not isinstance(value, str):
+                if not node.get("opened"):
+                    self._convert_placeholder(node, value)
+                    return
+                # 字符串已经开始下发，后面再来数值无法改写已发出的字节
+                self.broken = True
+                logger.warning(
+                    "v5 incremental writer: non-string update after string path=%s",
+                    path,
+                )
                 return
             if not value:
                 return
@@ -888,6 +927,9 @@ class IncrementalParamsWriter:
                     path,
                 )
                 return
+            if not node.get("opened"):
+                node["opened"] = True
+                self._emit('"')
             node["value"] += value
             self._emit(_escape_fragment(value))
             return
@@ -967,6 +1009,26 @@ class _V5Call:
     finished: bool = False
     done: bool = False
     saw_params: bool = False
+
+
+def _final_arguments(call: _V5Call) -> str:
+    """发给下游的最终参数。
+
+    增量写入器按片段到达顺序拼参数：上游把新参数和另一个参数的开头放进
+    同一片段时，写入器会提前关闭那个字符串并丢掉后续内容。合并后的 params
+    不受片段顺序影响；两者不一致时以它为准，一致时保持原来的输出不变。
+    """
+
+    text = call.writer.text if call.writer is not None else ""
+    params = call.args_obj.get("params")
+    if not isinstance(params, Mapping):
+        return text or "{}"
+    try:
+        if json.loads(text) == params:
+            return text
+    except ValueError:
+        pass
+    return json.dumps(params, ensure_ascii=False, separators=(",", ":"))
 
 
 def _raise_v5_error(data: Mapping[str, Any]) -> None:
@@ -1415,7 +1477,7 @@ async def adapt_v5(
                                     "data": {
                                         "id": call.id,
                                         "name": call.mapped_name,
-                                        "arguments": call.writer.text,
+                                        "arguments": _final_arguments(call),
                                     },
                                 }
                             )
@@ -1677,7 +1739,7 @@ async def adapt_v5(
                 mapped, declared = _map_client_tool(native_name, back_map)
                 params = call.args_obj.get("params")
                 if call.started and call.finished and call.writer is not None:
-                    args_json = call.writer.text
+                    args_json = _final_arguments(call)
                 elif isinstance(params, Mapping):
                     args_json = json.dumps(
                         params, ensure_ascii=False, separators=(",", ":")

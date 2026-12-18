@@ -42,6 +42,12 @@ class State:
     floor: dict[str, Any] = field(default_factory=lambda: dict(ZERO))
     updated_at: float = field(default_factory=time.time)
     poll_task: Optional[asyncio.Task] = None
+    # 上一轮的结算查询：与本次上游请求并行，after() 再等它
+    settle_task: Optional[asyncio.Task] = None
+
+
+def _pending(task: Optional[asyncio.Task]) -> bool:
+    return task is not None and not task.done()
 
 
 class NativeBillingTracker:
@@ -57,8 +63,8 @@ class NativeBillingTracker:
         # 正常结算几十秒内到账；超大会话是上游封顶、等再久也没有增量，
         # 60 秒后仍无增量就按估算落账，别白等也别一直显示「—」。
         poll_timeout: float = 60.0,
-        # 基线查询挡在每轮请求前面，只给很短的时间：查不到就用上次轮询
-        # 的总量当基线，差量留给后台 _poll 补，不能拖慢首字。
+        # 上一轮的结算查询与本次上游请求并行发出，只给很短的时间：
+        # 查不到就用上次轮询的总量当基线，差量留给后台 _poll 补。
         fetch_timeout: float = 0.8,
         # 后台轮询不受首字影响，给足时间：大上下文（几十万 token）的账单
         # 往往要几秒才出来，按首字那种短超时会一直查不到、最后记成未结算。
@@ -138,7 +144,11 @@ class NativeBillingTracker:
         account_id: str = "",
         model: str = "",
     ) -> None:
-        """请求发出前记录基线，并结算已经能确认的上一轮。"""
+        """请求发出前登记本轮；上一轮的结算查询与上游请求并行，不挡首字。
+
+        上游要等本轮生成完才会计入它的用量，所以结算查询和上游请求同时
+        发出，取到的仍是「本轮之前」的总量；查询受 fetch_timeout 限制。
+        """
 
         if not session_id or not token:
             return
@@ -148,13 +158,23 @@ class NativeBillingTracker:
             state.rounds = [
                 item for item in state.rounds if item.prompt_tokens > 0
             ]
-            if state.rounds:
-                totals = await self._totals(state)
-                if totals:
-                    self._settle(state, totals, force=False)
             state.rounds.append(
                 Round(request_id=request_id, baseline=dict(state.floor))
             )
+            # 已有查询在途时不必再发：它返回时只结算有 prompt 的旧轮次
+            if len(state.rounds) > 1 and not _pending(state.settle_task):
+                state.settle_task = asyncio.create_task(
+                    self._settle_previous(state)
+                )
+
+    async def _settle_previous(self, state: State) -> None:
+        """查一次上游总量，把能确认的旧轮次先结算掉。"""
+
+        totals = await self._totals(state)
+        if not totals:
+            return
+        async with self._lock(state.session_id):
+            self._settle(state, totals, force=False)
 
     async def after(
         self, session_id: str, request_id: str, prompt_tokens: int
@@ -171,6 +191,17 @@ class NativeBillingTracker:
                 request_id,
             )
             return
+        # 上一轮的结算查询还在路上时先等它收尾：本轮用量此刻还没进上游账单
+        pending = state.settle_task
+        state.settle_task = None
+        if _pending(pending):
+            try:
+                await pending
+            except asyncio.CancelledError:
+                if not pending.cancelled():
+                    raise
+            except Exception:
+                logger.debug("native billing settle failed", exc_info=True)
         found = False
         async with self._lock(session_id):
             for item in state.rounds:
@@ -188,6 +219,15 @@ class NativeBillingTracker:
             )
 
     async def close(self) -> None:
+        # 在途的结算查询让它跑完：最多再等 fetch_timeout，旧轮次照常落账
+        for state in self._states.values():
+            pending = state.settle_task
+            state.settle_task = None
+            if _pending(pending):
+                try:
+                    await pending
+                except (asyncio.CancelledError, Exception):
+                    pass
         for state in self._states.values():
             if state.poll_task is not None and not state.poll_task.done():
                 state.poll_task.cancel()

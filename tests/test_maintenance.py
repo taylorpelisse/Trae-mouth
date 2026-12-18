@@ -630,6 +630,50 @@ def test_manual_refresh_follows_selected_pool(config, env) -> None:
         assert len(env.upstream.paths(ENT_USAGE)) == 5
 
 
+def test_single_account_credit_refresh(config, env) -> None:
+    first = env.add("user-0", token_seconds=3600)
+    second = env.add("user-1", token_seconds=3600)
+
+    def wait_credits() -> dict:
+        for _ in range(100):
+            status = env.client.get("/admin/api/maintenance").json()
+            if not status["jobs"]["credits"]["running"]:
+                return status["jobs"]["credits"]["last"]
+            time.sleep(0.05)
+        raise AssertionError("credits still running")
+
+    with env.client:
+        headers = setup_admin(env.client)
+        response = env.client.post(
+            f"/admin/api/credits?refresh=1&account_id={first}",
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["started"] is True
+        last = wait_credits()
+        assert (last["ok"], last["total"]) == (1, 1)
+        assert [item["account_id"] for item in last["items"]] == [first]
+        assert env.upstream.paths(ENT_USAGE) == [ENT_USAGE]
+
+        # 账号不存在：直接 404，不能悄悄刷成全部账号
+        missing = env.client.post(
+            "/admin/api/credits?refresh=1&account_id=missing",
+            headers=headers,
+        )
+        assert missing.status_code == 404
+        assert len(env.upstream.paths(ENT_USAGE)) == 1
+
+        # GET 形式同样支持单账号刷新
+        get_response = env.client.get(
+            f"/admin/api/credits?refresh=1&account_id={second}"
+        )
+        assert get_response.status_code == 200, get_response.text
+        assert get_response.json()["started"] is True
+        last = wait_credits()
+        assert [item["account_id"] for item in last["items"]] == [second]
+        assert len(env.upstream.paths(ENT_USAGE)) == 2
+
+
 def test_stagger_order_is_shuffled_and_gap_includes_jitter(config, env) -> None:
     maintenance = env.app.state.maintenance
     config.account_stagger_seconds = 10

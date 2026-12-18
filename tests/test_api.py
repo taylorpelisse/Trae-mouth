@@ -383,3 +383,77 @@ def test_account_actions(config) -> None:
         assert client.delete(
             f"/admin/api/accounts/{account_id}", headers=headers
         ).status_code == 200
+
+
+def test_device_status_and_register_endpoints(config) -> None:
+    client = make_client(config)
+    with client:
+        headers = setup_admin(client)
+        token = make_jwt({"data": {"id": "device-user"}, "exp": 4102444800})
+        imported = client.post(
+            "/admin/api/accounts/import/manual",
+            json={"token": token},
+            headers=headers,
+        )
+        assert imported.status_code == 200, imported.text
+        account_id = imported.json()["account"]["id"]
+
+        # 手动导入后立刻注册模拟设备，状态接口应显示已注册。
+        status = client.get("/admin/api/accounts/device-status", headers=headers)
+        assert status.status_code == 200, status.text
+        payload = status.json()
+        row = next(
+            item for item in payload["accounts"] if item["account_id"] == account_id
+        )
+        assert row["device_status"] == "registered"
+        assert payload["summary"]["registered"] >= 1
+
+        # 旧数据缺少注册标记时显示未确认，标记 0 显示未注册。
+        db = client.app.state.db
+        db.set_setting(f"device:registered:{account_id}", "")
+        payload = client.get(
+            "/admin/api/accounts/device-status", headers=headers
+        ).json()
+        row = next(
+            item for item in payload["accounts"] if item["account_id"] == account_id
+        )
+        assert row["device_status"] == "unknown"
+        db.set_setting(f"device:registered:{account_id}", "0")
+        payload = client.get(
+            "/admin/api/accounts/device-status", headers=headers
+        ).json()
+        row = next(
+            item for item in payload["accounts"] if item["account_id"] == account_id
+        )
+        assert row["device_status"] == "unregistered"
+
+        registered = client.post(
+            "/admin/api/accounts/register-devices",
+            json={"account_ids": [account_id]},
+            headers=headers,
+        )
+        assert registered.status_code == 200, registered.text
+        result = registered.json()["results"][0]
+        assert result["ok"] is True
+        assert result["device_status"] == "registered"
+        payload = client.get(
+            "/admin/api/accounts/device-status", headers=headers
+        ).json()
+        row = next(
+            item for item in payload["accounts"] if item["account_id"] == account_id
+        )
+        assert row["device_status"] == "registered"
+
+        # 访问令牌即使带 admin scope，也不能调用改设备的高危接口。
+        minted = client.post(
+            "/admin/api/access-tokens",
+            json={"name": "admin-device", "scope": "admin"},
+            headers=headers,
+        )
+        assert minted.status_code == 200, minted.text
+        blocked = client.post(
+            "/admin/api/accounts/register-devices",
+            json={"account_ids": [account_id]},
+            headers={"Authorization": f"Bearer {minted.json()['token']}"},
+        )
+        assert blocked.status_code == 403

@@ -39,6 +39,41 @@ def test_before_settles_previous_round() -> None:
     assert seen == [("r1", 80, 0.1)]
 
 
+def test_before_does_not_wait_for_slow_bill() -> None:
+    """账单接口慢时 before() 不等它：结算查询与上游请求并行，旧轮次照常结算。"""
+
+    seen: list[tuple[str, int, float]] = []
+    started = asyncio.Event()
+
+    async def slow_fetch(token: str, session_id: str):
+        started.set()
+        await asyncio.sleep(0.5)
+        return {"input_tokens": 100, "cached_tokens": 80, "credits": 0.1}
+
+    tracker = NativeBillingTracker(
+        slow_fetch,
+        lambda request_id, cached, credits, estimated=False: seen.append(
+            (request_id, cached, credits)
+        ),
+        poll_interval=999,
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100)
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        await tracker.before("session", "token", "r2")
+        assert loop.time() - started_at < 0.2
+        await asyncio.sleep(0)
+        assert started.is_set()
+        await tracker.after("session", "r2", 50)
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 80, 0.1)]
+
+
 def test_unsettled_rounds_are_apportioned() -> None:
     seen: list[tuple[str, int, float]] = []
     tracker = make_tracker(
