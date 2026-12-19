@@ -17,6 +17,11 @@ SKIP_NAMES = {".env", "master.key", "admin-password.txt", "trae_mouth.lock"}
 # 重启后由新进程的版本核对收尾到 100
 COPY_START = 90
 COPY_END = 97
+# 待确认标记的文件名。固定放在 root/data/update 下：启动入口在读取配置之前
+# 就要能找到它，所以不跟随自定义的数据目录
+PENDING_FILE = "pending.json"
+# 重启前给在途请求留出的收尾时间；超过后再强制结束
+GRACEFUL_STOP_SECONDS = 30
 
 
 def log(log_path: Path, message: str) -> None:
@@ -42,6 +47,33 @@ def write_state(path: Path, **changes: Any) -> None:
         pass
 
 
+def pending_path(root: Path) -> Path:
+    return root / "data" / "update" / PENDING_FILE
+
+
+def write_pending(root: Path, data: dict[str, Any]) -> None:
+    path = pending_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def clear_pending(root: Path) -> None:
+    try:
+        pending_path(root).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
 def wait_for_exit(pid: int, timeout: float = 90.0) -> None:
     if pid <= 0:
         return
@@ -64,38 +96,66 @@ def wait_for_exit(pid: int, timeout: float = 90.0) -> None:
             return
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except OSError:
+        if not _alive(pid):
             return
         time.sleep(0.2)
 
 
 def stop_server(pid: int, log_path: Path) -> None:
-    # 更新期间旧进程继续提供服务，装完才结束它
+    """更新期间旧进程继续提供服务，装完才结束它。
+
+    类 Unix 系统先发终止信号让服务把在途请求处理完，超时才强制结束；
+    Windows 没有对应的信号，只能直接结束进程。
+    """
+
     if pid <= 0:
         return
+    if os.name == "nt":
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as exc:
+            log(log_path, f"stop pid={pid} failed: {exc}")
+        wait_for_exit(pid)
+        return
     try:
-        os.kill(pid, signal.SIGKILL if hasattr(signal, "SIGKILL") else signal.SIGTERM)
+        os.kill(pid, signal.SIGTERM)
     except OSError as exc:
         log(log_path, f"stop pid={pid} failed: {exc}")
+    deadline = time.monotonic() + GRACEFUL_STOP_SECONDS
+    while time.monotonic() < deadline and _alive(pid):
+        time.sleep(0.2)
+    if _alive(pid):
+        log(log_path, f"pid={pid} did not exit in {GRACEFUL_STOP_SECONDS}s; killing")
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError as exc:
+            log(log_path, f"kill pid={pid} failed: {exc}")
     wait_for_exit(pid)
 
 
-def swap_dir(new_dir: Path, target: Path) -> None:
-    old = target.with_name(target.name + ".old")
+def _move(source: Path, target: Path) -> None:
+    # 同一文件系统上改名是原子的；跨文件系统时退回复制
     target.parent.mkdir(parents=True, exist_ok=True)
-    if old.exists():
-        shutil.rmtree(old, ignore_errors=True)
     if target.exists():
-        os.replace(target, old)
+        shutil.rmtree(target, ignore_errors=True) if target.is_dir() else target.unlink(missing_ok=True)
+    try:
+        os.replace(source, target)
+    except OSError:
+        shutil.move(str(source), str(target))
+
+
+def swap_dir(new_dir: Path, target: Path, keep: Path) -> None:
+    """用新目录替换目标目录。旧目录整体挪进 keep 保存，回滚时原样挪回。"""
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        _move(target, keep)
     try:
         os.replace(new_dir, target)
     except Exception:
-        if old.exists() and not target.exists():
-            os.replace(old, target)
+        if keep.exists() and not target.exists():
+            _move(keep, target)
         raise
-    shutil.rmtree(old, ignore_errors=True)
 
 
 def copy_file(source: Path, target: Path, log_path: Path) -> None:
@@ -111,19 +171,41 @@ def copy_file(source: Path, target: Path, log_path: Path) -> None:
     raise RuntimeError(f"copy failed: {source} -> {target}: {last_error}")
 
 
+def _write_manifest(backup: Path, manifest: dict[str, Any]) -> None:
+    backup.mkdir(parents=True, exist_ok=True)
+    (backup / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+
+
 def apply_tree(
-    staging: Path, root: Path, log_path: Path, progress: Callable[[int, str], None]
+    staging: Path,
+    root: Path,
+    log_path: Path,
+    progress: Callable[[int, str], None],
+    backup: Path,
 ) -> None:
+    """替换目录并拷贝其余文件。
+
+    每一步都记进备份目录里的 manifest：哪个目录被整体替换、哪个文件被覆盖、
+    被覆盖的文件原来是否存在。替换途中出错时按这份清单原样还原。
+    """
+
+    manifest: dict[str, Any] = {"dirs": [], "files": []}
     app_new = staging / "app"
     if app_new.is_dir():
-        progress(85, "正在替换 app/")
-        swap_dir(app_new, root / "app")
+        progress(85, "正在备份并替换 app/")
+        swap_dir(app_new, root / "app", backup / "app")
+        manifest["dirs"].append("app")
+        _write_manifest(backup, manifest)
         log(log_path, "swapped app/")
 
     dist_new = staging / "admin-web" / "dist"
     if dist_new.is_dir():
-        progress(88, "正在替换 admin-web/dist/")
-        swap_dir(dist_new, root / "admin-web" / "dist")
+        progress(88, "正在备份并替换 admin-web/dist/")
+        swap_dir(dist_new, root / "admin-web" / "dist", backup / "admin-web" / "dist")
+        manifest["dirs"].append("admin-web/dist")
+        _write_manifest(backup, manifest)
         log(log_path, "swapped admin-web/dist/")
 
     files: list[tuple[Path, Path]] = []
@@ -142,13 +224,56 @@ def apply_tree(
             continue
         files.append((source, root / relative))
     for index, (source, target) in enumerate(files, start=1):
+        relative = target.relative_to(root)
+        existed = target.exists()
+        if existed:
+            keep = backup / "files" / relative
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, keep)
         copy_file(source, target, log_path)
+        manifest["files"].append({"path": relative.as_posix(), "existed": existed})
+        _write_manifest(backup, manifest)
         span = COPY_END - COPY_START
         progress(COPY_START + span * index // max(len(files), 1), "正在拷贝文件")
     log(log_path, "copied remaining files")
 
 
-def start_server(root: Path, python: str, log_path: Path) -> None:
+def restore_tree(root: Path, backup: Path, log_path: Path) -> None:
+    """按 manifest 把被替换的目录和被覆盖的文件还原到更新前。"""
+
+    manifest_path = backup / "manifest.json"
+    if not manifest_path.exists():
+        return
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    for item in reversed(manifest.get("files") or []):
+        target = root / str(item.get("path") or "")
+        keep = backup / "files" / str(item.get("path") or "")
+        if item.get("existed") and keep.exists():
+            copy_file(keep, target, log_path)
+        elif not item.get("existed"):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for name in reversed(manifest.get("dirs") or []):
+        keep = backup / name
+        if not keep.exists():
+            continue
+        current = root / name
+        if current.exists():
+            shutil.rmtree(current)
+        _move(keep, current)
+    log(log_path, f"restored files from {backup.name}")
+
+
+def start_server(root: Path, python: str, log_path: Path) -> bool:
+    """拉起新进程；由 systemd 托管时交给 systemd 重启，这里不再另起进程。"""
+
+    if os.environ.get("INVOCATION_ID"):
+        # systemd 会在主进程退出后清理整个 cgroup 并自行重启服务，
+        # 脚本再拉起的进程会被一并结束，还会和 systemd 的重启抢实例锁。
+        log(log_path, "restart left to the service manager")
+        return True
     kwargs: dict[str, object] = {}
     if os.name == "nt":
         kwargs["creationflags"] = (
@@ -169,6 +294,7 @@ def start_server(root: Path, python: str, log_path: Path) -> None:
             **kwargs,
         )
     log(log_path, "server restarted")
+    return True
 
 
 def main() -> int:
@@ -180,6 +306,7 @@ def main() -> int:
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--log", default="")
     parser.add_argument("--state", default="")
+    parser.add_argument("--target", default="")
     args = parser.parse_args()
 
     root = Path(args.root).resolve()
@@ -191,6 +318,8 @@ def main() -> int:
         else root / "data" / "update" / "update.log"
     )
     state_path = Path(args.state) if args.state else None
+    update_dir = state_path.parent if state_path is not None else root / "data" / "update"
+    backup = update_dir / f"backup-{time.strftime('%Y%m%d-%H%M%S')}"
 
     def progress(percent: int, detail: str = "", status: str = "installing") -> None:
         if state_path is not None:
@@ -199,13 +328,35 @@ def main() -> int:
             )
 
     log(log_path, f"updater started pid={args.pid} root={root}")
+    # 待确认标记：新进程启动成功后删除；启动失败则由启动入口按备份回滚。
+    # 标记写不进去不影响更新本身，只是失去了启动失败后自动回滚的保护。
+    try:
+        write_pending(
+            root,
+            {
+                "target": args.target,
+                "backup": str(backup),
+                "state": str(state_path) if state_path is not None else "",
+                "started_at": int(time.time()),
+                "started_once": False,
+            },
+        )
+    except OSError as exc:
+        log(log_path, f"pending marker not written: {exc}")
     error = ""
     try:
-        apply_tree(staging, root, log_path, progress)
+        apply_tree(staging, root, log_path, progress, backup)
         log(log_path, "update applied")
     except Exception as exc:
         error = f"安装失败：{str(exc)[:200]}"
         log(log_path, f"update failed: {exc}")
+        try:
+            restore_tree(root, backup, log_path)
+            log(log_path, "rolled back: previous files restored")
+        except Exception as rollback_exc:
+            log(log_path, f"rollback failed: {rollback_exc}")
+            error = f"安装失败且回滚未完成：{str(rollback_exc)[:160]}"
+        clear_pending(root)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
         try:

@@ -36,6 +36,7 @@ from ..upstream.ide_chat import (
     map_usage,
 )
 from .. import features
+from .. import fingerprint
 from .. import media_gen
 from ..image_history import ImageHistoryStore
 from ..tool_result_store import READ_TOOL_RESULT_NAME, ToolResultStore
@@ -4087,6 +4088,10 @@ def create_openai_router(
                     status_code=400,
                     detail=f"tool_choice references undeclared tool {forced_name!r}",
                 )
+        # 请求指纹清洗只改系统提示和工具描述里的客户端名称。放在会话键计算
+        # 之前，同一会话每次请求看到的内容才一致。
+        if getattr(config, "fingerprint_clean", False):
+            fingerprint.clean_request(payload.messages, payload.tools)
         started = time.time()
         request_id = "req_" + uuid.uuid4().hex
         # 协议适配层（Anthropic / Responses）会先把真实入口写进 state，

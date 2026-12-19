@@ -22,6 +22,7 @@ from . import maintenance as maintenance_service
 from .config import Config
 from .db import Database
 from . import features
+from . import fingerprint
 from . import media_gen
 from .security import now_ts
 from .upstream import ide_chat, native_agent, native_v5
@@ -35,6 +36,10 @@ class SettingsPatchBody(BaseModel):
 
 
 class ModelAliasesBody(BaseModel):
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class FingerprintRulesBody(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -194,6 +199,7 @@ def create_admin_console_router(
             "models_list_remote": config.models_list_remote,
             "models_list_work": config.models_list_work,
             "prewarm_catalogs": config.prewarm_catalogs,
+            "fingerprint_clean": config.fingerprint_clean,
             "max_request_bytes": config.max_request_bytes,
             "tool_result_max_chars": config.tool_result_max_chars,
             "history_max_chars": config.history_max_chars,
@@ -1032,6 +1038,7 @@ def create_admin_console_router(
             "native_tools",
             "native_v5",
             "prewarm_catalogs",
+            "fingerprint_clean",
             "max_request_bytes",
             "tool_result_max_chars",
             "history_max_chars",
@@ -1242,6 +1249,7 @@ def create_admin_console_router(
                 "models_list_remote",
                 "models_list_work",
                 "prewarm_catalogs",
+                "fingerprint_clean",
             }:
                 setattr(config, key, bool(value))
             elif key == "model_gateway":
@@ -1360,6 +1368,7 @@ def create_admin_console_router(
             "strict_tool_args",
             "native_early_tool_header",
             "prewarm_catalogs",
+            "fingerprint_clean",
             "max_request_bytes",
             "tool_result_max_chars",
             "history_max_chars",
@@ -1406,6 +1415,21 @@ def create_admin_console_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         admin.audit(user_id, "feature_model_aliases", f"{len(items)} aliases")
         return {"ok": True, "items": items, "count": len(items)}
+
+    @router.get("/features/fingerprint-rules")
+    def fingerprint_rules(_: str = Depends(current_admin)) -> dict[str, Any]:
+        return {"ok": True, "enabled": bool(config.fingerprint_clean), **fingerprint.list_rules()}
+
+    @router.post("/features/fingerprint-rules")
+    def save_fingerprint_rules(
+        body: FingerprintRulesBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        try:
+            data = fingerprint.save(db, body.items)
+        except fingerprint.RuleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        admin.audit(user_id, "feature_fingerprint_rules", f"{len(data['custom'])} rules")
+        return {"ok": True, "enabled": bool(config.fingerprint_clean), **data}
 
     @router.post("/features/media/upload")
     async def media_upload(

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Plus, RotateCcw, Save, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "../lib/api";
 import type {
@@ -14,16 +15,25 @@ import type {
   UpdateStatus,
 } from "../lib/types";
 import { formatTime } from "../lib/format";
-import { Progress } from "../components/ui/badge";
+import { Badge, Progress } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { SectionCard } from "../components/ui/card";
 import { PageHeader } from "../components/ui/feedback";
 import { FormField } from "../components/ui/form-field";
+import { IconAction } from "../components/ui/icon-action";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { SegmentedControl } from "../components/ui/segmented";
 import { Skeleton } from "../components/ui/skeleton";
 import { Switch } from "../components/ui/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "../components/ui/table";
 import { AccessTokensSection } from "./access-tokens-section";
 
 type SettingsResponse = AdminSettings & {
@@ -61,6 +71,7 @@ const BOOLEAN_KEYS = [
   "native_early_tool_header",
   "global_ide",
   "prewarm_catalogs",
+  "fingerprint_clean",
   "native_tools",
   "native_v5",
   "prefer_expiring_credits",
@@ -648,6 +659,8 @@ export function SettingsPage() {
             </div>
           </SectionCard>
 
+          <FingerprintRulesSection enabled={Boolean(values.fingerprint_clean)} />
+
           <SectionCard
             title="请求限制"
             description="限制请求体、工具输出和历史上下文大小"
@@ -990,6 +1003,244 @@ export function SettingsPage() {
   );
 }
 
+// 请求指纹清洗：rule.builtin 区分内置规则和自定义追加的规则
+type FingerprintRule = {
+  source: string;
+  target: string;
+  disabled: boolean;
+  builtin: boolean;
+};
+
+type FingerprintRulesResponse = {
+  builtin: { source: string; target: string }[];
+  custom: { source: string; target: string; disabled?: boolean }[];
+};
+
+const EMPTY_FINGERPRINT_RULES: FingerprintRulesResponse = { builtin: [], custom: [] };
+
+function fingerprintRows(data: FingerprintRulesResponse): FingerprintRule[] {
+  const rows: FingerprintRule[] = (data.builtin ?? []).map((item) => ({
+    source: item.source,
+    target: item.target,
+    disabled: false,
+    builtin: true,
+  }));
+  for (const item of data.custom ?? []) {
+    // 自定义规则的原文与内置规则相同时，是对该内置规则的覆盖或停用
+    const row = rows.find((candidate) => candidate.source === item.source);
+    if (row) {
+      row.target = item.target;
+      row.disabled = Boolean(item.disabled);
+    } else {
+      rows.push({
+        source: item.source,
+        target: item.target,
+        disabled: Boolean(item.disabled),
+        builtin: false,
+      });
+    }
+  }
+  return rows;
+}
+
+function fingerprintPayload(
+  rows: FingerprintRule[],
+  data: FingerprintRulesResponse,
+) {
+  const defaults = new Map(
+    (data.builtin ?? []).map((item) => [item.source, item.target]),
+  );
+  return rows
+    .map((row) => ({
+      source: row.source.trim(),
+      target: row.target.trim(),
+      disabled: row.disabled,
+    }))
+    .filter((item) => !(defaults.get(item.source) === item.target && !item.disabled));
+}
+
+function FingerprintRulesSection({ enabled }: { enabled: boolean }) {
+  const queryClient = useQueryClient();
+  const [rows, setRows] = useState<FingerprintRule[]>([]);
+  const [dirty, setDirty] = useState(false);
+
+  const rulesQuery = useQuery({
+    queryKey: ["admin", "feature", "fingerprint-rules"],
+    queryFn: () => apiGet<FingerprintRulesResponse>("/features/fingerprint-rules"),
+    staleTime: 30_000,
+  });
+  const data = rulesQuery.data ?? EMPTY_FINGERPRINT_RULES;
+
+  useEffect(() => {
+    if (rulesQuery.data && !dirty) {
+      setRows(fingerprintRows(rulesQuery.data));
+    }
+  }, [rulesQuery.data, dirty]);
+
+  const save = useMutation({
+    mutationFn: () => {
+      const seen = new Set<string>();
+      for (const row of rows) {
+        const source = row.source.trim();
+        if (!source) throw new Error("原文不能为空");
+        if (seen.has(source)) throw new Error(`原文 ${source} 重复`);
+        seen.add(source);
+      }
+      return apiPost<FingerprintRulesResponse>("/features/fingerprint-rules", {
+        items: fingerprintPayload(rows, data),
+      });
+    },
+    onSuccess: (response) => {
+      setRows(fingerprintRows(response));
+      setDirty(false);
+      toast.success("请求指纹清洗规则已保存，对下一条请求生效");
+      queryClient.invalidateQueries({ queryKey: ["admin", "feature", "fingerprint-rules"] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
+  function update(index: number, patch: Partial<FingerprintRule>) {
+    setRows((current) =>
+      current.map((row, position) => (position === index ? { ...row, ...patch } : row)),
+    );
+    setDirty(true);
+  }
+
+  const defaults = new Map(
+    (data.builtin ?? []).map((item) => [item.source, item.target]),
+  );
+  const activeCount = rows.filter((row) => !row.disabled && row.source.trim()).length;
+
+  return (
+    <SectionCard
+      title="请求指纹清洗规则"
+      description="把系统提示和工具描述里的客户端名称逐字替换成中性说法；不改用户消息、历史对话和工具结果"
+    >
+      {!enabled ? (
+        <p className="mb-3 text-13 text-warning">请求指纹清洗已关闭，以下规则暂不生效。</p>
+      ) : null}
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <p className="text-13 text-muted">
+          共 {rows.length} 条，生效 {activeCount} 条。内置规则始终生效，可以覆盖改写结果、停用或追加新规则；保存后对下一条请求生效，无需重启。
+        </p>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            onClick={() => {
+              setRows((current) => [
+                ...current,
+                { source: "", target: "", disabled: false, builtin: false },
+              ]);
+              setDirty(true);
+            }}
+          >
+            <Plus className="h-4 w-4" />
+            新增规则
+          </Button>
+          <Button onClick={() => save.mutate()} disabled={!dirty || save.isPending}>
+            <Save className="h-4 w-4" />
+            {save.isPending ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      </div>
+      {rulesQuery.isLoading ? (
+        <p className="text-13 text-muted">正在加载规则…</p>
+      ) : rulesQuery.isError ? (
+        <p className="text-13 text-danger">
+          {rulesQuery.error instanceof Error ? rulesQuery.error.message : "规则加载失败"}
+        </p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {["原文", "改写为", "来源", "启用", "操作"].map((label) => (
+                <TableHead key={label}>{label}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((row, index) => {
+              // 内置规则被改过（改写结果不同或已停用）时可以一键恢复
+              const changed =
+                row.builtin &&
+                (row.target.trim() !== (defaults.get(row.source) ?? "") || row.disabled);
+              return (
+                <TableRow
+                  key={row.builtin ? row.source : `custom-${index}`}
+                  className={row.disabled ? "opacity-60" : undefined}
+                >
+                  <TableCell className="w-[30%]">
+                    {row.builtin ? (
+                      <span className="text-13 text-ink">{row.source}</span>
+                    ) : (
+                      <Input
+                        value={row.source}
+                        placeholder="要替换的原文，例如 Claude Code"
+                        onChange={(event) => update(index, { source: event.target.value })}
+                      />
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Input
+                      value={row.target}
+                      placeholder="留空表示直接删除该名称"
+                      onChange={(event) => update(index, { target: event.target.value })}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    {row.builtin ? (
+                      <Badge variant="muted">内置</Badge>
+                    ) : (
+                      <Badge variant="accent">自定义</Badge>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Switch
+                      checked={!row.disabled}
+                      onCheckedChange={(checked) => update(index, { disabled: !checked })}
+                      aria-label={`启用规则 ${row.source || index + 1}`}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-1">
+                      {changed ? (
+                        <IconAction
+                          label="恢复内置默认"
+                          onClick={() =>
+                            update(index, {
+                              target: defaults.get(row.source) ?? "",
+                              disabled: false,
+                            })
+                          }
+                        >
+                          <RotateCcw className="h-4 w-4" />
+                        </IconAction>
+                      ) : null}
+                      {!row.builtin ? (
+                        <IconAction
+                          label="删除该规则"
+                          onClick={() => {
+                            setRows((current) =>
+                              current.filter((_, position) => position !== index),
+                            );
+                            setDirty(true);
+                          }}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </IconAction>
+                      ) : null}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      )}
+    </SectionCard>
+  );
+}
+
 const BOOLEAN_LABELS: Record<string, string> = {
   reasoning_as_content: "推理内容回退正文",
   strict_tool_args: "严格工具参数",
@@ -1002,6 +1253,7 @@ const BOOLEAN_LABELS: Record<string, string> = {
   native_tools: "原生工具通道",
   native_v5: "V5 原生通道",
   prewarm_catalogs: "模型目录预热",
+  fingerprint_clean: "请求指纹清洗",
   prefer_expiring_credits: "临期积分优先",
   refresh_device_info: "续期走设备签名",
 };
@@ -1018,6 +1270,7 @@ const BOOLEAN_HINTS: Record<string, string> = {
   native_tools: "工具走 /api/agent/v3 原生调用，失败自动退回文本通道",
   native_v5: "独立开关，默认关闭；开启后工具走 V5 增量通道，失败或大上下文自动回退 V3",
   prewarm_catalogs: "启动时预加载模型目录，首次打开更快（下次启动生效）",
+  fingerprint_clean: "转发前把系统提示和工具描述里的第三方客户端名称改成中性说法，默认关闭；规则在下方调整",
   prefer_expiring_credits: "新对话优先挑选 14 天内有过期积分的账号，先花会作废的额度",
   refresh_device_info: "开启时续期走带设备签名的原生接口；反复失败可关闭改走旧接口",
 };

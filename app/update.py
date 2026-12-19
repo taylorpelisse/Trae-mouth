@@ -414,6 +414,19 @@ def _prepare(
     if not expected or actual != expected:
         archive_path.unlink(missing_ok=True)
         raise ValueError("安装包校验失败，请重新更新")
+    # 安装前核对安装包里的版本号：对不上说明发布包有问题。此时取消更新，
+    # 不会改动任何文件；装完再发现的话，文件已被替换却只能报失败。
+    try:
+        packaged = _archive_version(archive_path)
+    except ValueError as exc:
+        archive_path.unlink(missing_ok=True)
+        raise ValueError(f"安装包无效，已取消更新：{exc}") from exc
+    if _version(packaged) != _version(str(info["latest"])):
+        archive_path.unlink(missing_ok=True)
+        raise ValueError(
+            f"安装包内的版本号 {packaged} 与 Release {info['latest']} 不一致，"
+            "已取消更新，未改动任何文件"
+        )
     _progress(job, path, "downloading", VERIFY_END, "校验通过")
     staging = _extract_into(config, archive_path, job, path, tag)
     return archive_path, staging
@@ -423,6 +436,7 @@ def _launch(
     config: Any,
     archive_path: Path,
     staging: Path,
+    target: str = "",
 ) -> None:
     updater = Path(config.root) / "app" / "update_apply.py"
     if not updater.exists():
@@ -449,6 +463,8 @@ def _launch(
         str(update_dir / "update.log"),
         "--state",
         str(update_dir / STATE_FILE),
+        "--target",
+        target,
     ]
     kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
@@ -478,7 +494,7 @@ def _run(config: Any, info: dict[str, Any], job: dict[str, Any]) -> None:
         archive_path, staging = _prepare(config, info, job, path)
         # 先落 85 再拉起安装脚本：脚本自己会接着写到 88-97，顺序反了会盖回去
         _progress(job, path, "installing", DEPLOY_START, "正在替换文件")
-        process = _launch(config, archive_path, staging)
+        process = _launch(config, archive_path, staging, str(info.get("latest") or ""))
     except Exception as exc:
         job.update(status="failed", percent=None, detail="", error=str(exc)[:300])
         _write_job(path, job)
@@ -537,7 +553,7 @@ def _run_import(
         _progress(job, path, "downloading", VERIFY_END, "校验通过")
         staging = _extract_into(config, archive_path, job, path, _safe_tag(version))
         _progress(job, path, "installing", DEPLOY_START, "正在替换文件")
-        process = _launch(config, archive_path, staging)
+        process = _launch(config, archive_path, staging, "v" + version.lstrip("vV"))
     except Exception as exc:
         job.update(status="failed", percent=None, detail="", error=str(exc)[:300])
         _write_job(path, job)
@@ -557,6 +573,23 @@ def _run_import(
     )
     _write_job(path, job)
     _applying = False
+
+
+def commit_pending(config: Any) -> None:
+    """新版本启动完成后调用：清除待确认标记，只保留最近两份更新备份。
+
+    标记还在的话，下次启动会认为新版本没能启动成功，并按备份回滚。
+    """
+
+    from . import update_apply
+
+    try:
+        update_apply.clear_pending(Path(config.root))
+    except OSError:
+        pass
+    backups = sorted((Path(config.data_dir) / "update").glob("backup-*"))
+    for stale in backups[:-2]:
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def import_update(config: Any, current: str, upload: Path) -> dict[str, Any]:

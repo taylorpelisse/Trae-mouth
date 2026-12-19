@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import signal
 import sys
 import threading
 import time
 import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -415,6 +419,8 @@ def test_apply_script_installs_tree_and_reports_progress(tmp_path, monkeypatch) 
             str(tmp_path / "update.log"),
             "--state",
             str(state),
+            "--target",
+            "v9.9.9",
         ],
     )
 
@@ -424,8 +430,16 @@ def test_apply_script_installs_tree_and_reports_progress(tmp_path, monkeypatch) 
     assert (root / "admin-web" / "dist" / "index.html").read_text("utf-8") == "new page"
     assert (root / "release-notes" / "v9.md").exists()
     assert (root / ".env").read_text("utf-8") == "keep"
-    assert not (root / "data").exists()
+    # 安装包里的运行数据不会被带进来；root/data 下只有待确认标记
+    assert not (root / "data" / "secret.db").exists()
     assert not staging.exists()
+    # 旧文件进了备份，新进程启动成功前保留待确认标记
+    marker = json.loads((root / "data" / "update" / "pending.json").read_text("utf-8"))
+    assert marker["target"] == "v9.9.9"
+    assert marker["started_once"] is False
+    backup = Path(marker["backup"])
+    assert (backup / "app" / "main.py").read_text("utf-8") == "old"
+    assert (backup / "manifest.json").exists()
     data = json.loads(state.read_text("utf-8"))
     assert data["status"] == "restarting"
     # 重启阶段只报到 97，新进程启动时核对版本后才收尾到 100
@@ -515,3 +529,217 @@ def test_restart_reports_update_that_did_not_take_effect(config) -> None:
 
     assert job is not None and job["status"] == "failed"
     assert "版本未变化" in job["error"]
+
+
+def test_online_update_checks_package_version_before_installing(
+    tmp_path, monkeypatch
+) -> None:
+    """安装包里的版本号必须与 Release 标签一致，否则取消更新、不动任何文件。"""
+
+    config = SimpleNamespace(data_dir=tmp_path / "data", root=tmp_path)
+    config.data_dir.mkdir()
+    # 安装包里的 VERSION 是 0.9.9
+    archive = _write_release(tmp_path)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        update,
+        "_download",
+        lambda client, url, target, on_progress=None: (
+            shutil.copyfile(archive, target),
+            digest,
+        )[1],
+    )
+    monkeypatch.setattr(update, "_fetch_checksum", lambda client, url: digest)
+    launched: list[object] = []
+    monkeypatch.setattr(update, "_extract_into", lambda *args: launched.append("extract"))
+    monkeypatch.setattr(update, "_launch", lambda *args: launched.append(args))
+
+    job = {"target": "v1.2.3", "status": "downloading"}
+    update._applying = True
+    update._run(config, {"latest": "v1.2.3", "zip_url": "x", "sha_url": "y"}, job)
+
+    assert job["status"] == "failed"
+    assert "0.9.9" in job["error"] and "v1.2.3" in job["error"]
+    assert "未改动任何文件" in job["error"]
+    assert launched == []
+    assert update._applying is False
+
+    # 版本号一致时正常进入解压和安装，并把目标版本号交给安装脚本
+    job = {"target": "v0.9.9", "status": "downloading"}
+    update._applying = True
+    update._run(config, {"latest": "v0.9.9", "zip_url": "x", "sha_url": "y"}, job)
+
+    assert launched[0] == "extract"
+    assert launched[1][-1] == "v0.9.9"
+
+
+def _stage_failed_update(root: Path, backup: Path, state: Path) -> None:
+    """模拟一次已替换文件、但新版本有问题的更新。"""
+
+    shutil.rmtree(root / "app", ignore_errors=True)
+    (root / "app").mkdir(parents=True)
+    (root / "app" / "main.py").write_text("broken", "utf-8")
+    (root / "run.py").write_text("new run", "utf-8")
+    shutil.rmtree(backup, ignore_errors=True)
+    (backup / "app").mkdir(parents=True)
+    (backup / "app" / "main.py").write_text("old", "utf-8")
+    (backup / "files").mkdir()
+    (backup / "files" / "run.py").write_text("old run", "utf-8")
+    (backup / "manifest.json").write_text(
+        json.dumps({"dirs": ["app"], "files": [{"path": "run.py", "existed": True}]}),
+        "utf-8",
+    )
+    state.write_text(json.dumps({"status": "restarting"}), "utf-8")
+    marker = root / "data" / "update" / "pending.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(
+        json.dumps(
+            {
+                "target": "v9.9.9",
+                "backup": str(backup),
+                "state": str(state),
+                "started_once": False,
+            }
+        ),
+        "utf-8",
+    )
+
+
+def test_apply_script_restores_previous_files_when_install_fails(
+    tmp_path, monkeypatch
+) -> None:
+    staging = tmp_path / "staging"
+    (staging / "app").mkdir(parents=True)
+    (staging / "app" / "main.py").write_text("new", "utf-8")
+    (staging / "admin-web" / "dist").mkdir(parents=True)
+    (staging / "admin-web" / "dist" / "index.html").write_text("new page", "utf-8")
+
+    root = tmp_path / "root"
+    (root / "app").mkdir(parents=True)
+    (root / "app" / "main.py").write_text("old", "utf-8")
+    (root / "admin-web" / "dist").mkdir(parents=True)
+    (root / "admin-web" / "dist" / "index.html").write_text("old page", "utf-8")
+    state = tmp_path / "state.json"
+    state.write_text(
+        json.dumps({"target": "v9.9.9", "status": "installing", "percent": 85}),
+        "utf-8",
+    )
+
+    real_swap = update_apply.swap_dir
+    swaps: list[str] = []
+
+    def flaky_swap(new_dir, target, keep):
+        # app/ 替换成功，替换 admin-web/dist 时出错
+        swaps.append(target.name)
+        if len(swaps) == 2:
+            raise OSError("disk error")
+        real_swap(new_dir, target, keep)
+
+    monkeypatch.setattr(update_apply, "swap_dir", flaky_swap)
+    monkeypatch.setattr(update_apply, "stop_server", lambda pid, log_path: None)
+    monkeypatch.setattr(update_apply, "start_server", lambda *args: True)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "apply.py",
+            "--root",
+            str(root),
+            "--staging",
+            str(staging),
+            "--archive",
+            str(tmp_path / "missing.zip"),
+            "--pid",
+            "0",
+            "--log",
+            str(tmp_path / "update.log"),
+            "--state",
+            str(state),
+            "--target",
+            "v9.9.9",
+        ],
+    )
+
+    assert update_apply.main() == 1
+
+    # 报失败时文件必须已经还原，不能停在换了一半的状态
+    assert (root / "app" / "main.py").read_text("utf-8") == "old"
+    assert (root / "admin-web" / "dist" / "index.html").read_text("utf-8") == "old page"
+    assert not (root / "data" / "update" / "pending.json").exists()
+    data = json.loads(state.read_text("utf-8"))
+    assert data["status"] == "failed"
+    assert "安装失败" in data["error"]
+    assert "rolled back" in (tmp_path / "update.log").read_text("utf-8")
+
+
+def test_run_guard_rolls_back_when_new_version_is_broken(tmp_path, monkeypatch) -> None:
+    import run as run_module
+
+    root = tmp_path
+    backup = tmp_path / "backup-test"
+    state = tmp_path / "state.json"
+    marker = root / "data" / "update" / "pending.json"
+
+    # 新代码加载不了：还原旧文件，并把原因写进更新进度
+    _stage_failed_update(root, backup, state)
+    monkeypatch.setattr(run_module, "_precheck", lambda root: 1)
+    message = run_module.guard_pending_update(root)
+
+    assert "已自动回滚" in message
+    assert (root / "app" / "main.py").read_text("utf-8") == "old"
+    assert (root / "run.py").read_text("utf-8") == "old run"
+    assert not marker.exists()
+    job = json.loads(state.read_text("utf-8"))
+    assert job["status"] == "failed"
+    assert "回滚" in job["error"]
+
+    # 新代码能加载：只记下「已用新代码启动」，等服务启动完成后再确认这次更新
+    _stage_failed_update(root, backup, state)
+    monkeypatch.setattr(run_module, "_precheck", lambda root: 0)
+    assert run_module.guard_pending_update(root) == ""
+    assert json.loads(marker.read_text("utf-8"))["started_once"] is True
+    assert (root / "app" / "main.py").read_text("utf-8") == "broken"
+
+    # 上一个进程用新代码启动过却没能完成启动：下次启动时回滚
+    assert "已自动回滚" in run_module.guard_pending_update(root)
+    assert (root / "app" / "main.py").read_text("utf-8") == "old"
+    assert not marker.exists()
+
+    # 没有待确认标记时不做任何事
+    assert run_module.guard_pending_update(root) == ""
+
+
+def test_commit_pending_clears_marker_and_keeps_two_backups(tmp_path) -> None:
+    config = SimpleNamespace(data_dir=tmp_path / "data", root=tmp_path)
+    update_dir = tmp_path / "data" / "update"
+    update_dir.mkdir(parents=True)
+    for name in (
+        "backup-20260101-000000",
+        "backup-20260102-000000",
+        "backup-20260103-000000",
+    ):
+        (update_dir / name).mkdir()
+    marker = tmp_path / "data" / "update" / "pending.json"
+    marker.write_text("{}", "utf-8")
+
+    update.commit_pending(config)
+
+    assert not marker.exists()
+    assert sorted(item.name for item in update_dir.glob("backup-*")) == [
+        "backup-20260102-000000",
+        "backup-20260103-000000",
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_stop_server_lets_in_flight_requests_finish(monkeypatch, tmp_path) -> None:
+    sent: list[int] = []
+    monkeypatch.setattr(update_apply.os, "kill", lambda pid, sig: sent.append(sig))
+    monkeypatch.setattr(update_apply, "_alive", lambda pid: signal.SIGKILL not in sent)
+    monkeypatch.setattr(update_apply, "GRACEFUL_STOP_SECONDS", 0.2)
+
+    update_apply.stop_server(4242, tmp_path / "update.log")
+
+    # 先发终止信号并等待；超时才强制结束
+    assert sent[0] == signal.SIGTERM
+    assert sent[-1] == signal.SIGKILL

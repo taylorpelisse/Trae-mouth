@@ -194,6 +194,9 @@ class Config:
     account_rotation_credit_share: float = 0.2
     # 目录快照已经落库，重启不需要重新拉；只在完全没有快照时后台补一次
     prewarm_catalogs: bool = True
+    # 请求指纹清洗：转发前把系统提示和工具描述里的第三方客户端名称改成中性说法。
+    # 默认关闭，由管理员在设置页按需开启
+    fingerprint_clean: bool = False
     max_request_bytes: int = 64 * 1024 * 1024
     # 容器部署时关闭自更新：替换的是容器层，重启即丢，应改用镜像升级
     disable_self_update: bool = False
@@ -332,6 +335,7 @@ class Config:
                 "TRAE_MOUTH_ROTATION_CREDIT_SHARE", 0.2
             ),
             prewarm_catalogs=_env_bool("TRAE_MOUTH_PREWARM_CATALOGS", True),
+            fingerprint_clean=_env_bool("TRAE_MOUTH_FINGERPRINT_CLEAN", False),
             disable_self_update=_env_bool(
                 "TRAE_MOUTH_DISABLE_SELF_UPDATE", False
             ),

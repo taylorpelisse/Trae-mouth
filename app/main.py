@@ -63,6 +63,7 @@ from .config import Config
 from .db import Database
 from . import import_handoff
 from . import features
+from . import fingerprint
 from .events import EventBus
 from .oneclick import build_bat
 from .security import (
@@ -77,7 +78,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -607,6 +608,7 @@ PERSISTED_SETTING_KEYS = (
     "strict_tool_args",
     "native_early_tool_header",
     "prewarm_catalogs",
+    "fingerprint_clean",
     "max_request_bytes",
     "tool_result_max_chars",
     "history_max_chars",
@@ -805,6 +807,7 @@ def create_app(
         logger.debug("failed to prune billing state", exc_info=True)
     _apply_persisted_settings(config, db)
     features.load(db)
+    fingerprint.load(db)
     responses_routes.bind_db(db)
     secrets = SecretBox(config.master_key)
     accounts = AccountStore(db, secrets, default_concurrency=config.default_concurrency)
@@ -889,6 +892,11 @@ def create_app(
         media_cleanup_task = asyncio.create_task(
             _media_cleanup_loop(media, config)
         )
+        # 启动流程走到这里说明新版本可以正常工作：确认这次更新并清理旧备份
+        try:
+            update_service.commit_pending(config)
+        except Exception:
+            logger.debug("failed to commit pending update", exc_info=True)
         try:
             yield
         finally:
@@ -2028,6 +2036,7 @@ def create_app(
             "native_tools": config.native_tools,
             "native_v5": config.native_v5,
             "prewarm_catalogs": config.prewarm_catalogs,
+            "fingerprint_clean": config.fingerprint_clean,
             "max_request_bytes": config.max_request_bytes,
             "tool_result_max_chars": config.tool_result_max_chars,
             "history_max_chars": config.history_max_chars,
