@@ -266,13 +266,56 @@ def restore_tree(root: Path, backup: Path, log_path: Path) -> None:
     log(log_path, f"restored files from {backup.name}")
 
 
-def start_server(root: Path, python: str, log_path: Path) -> bool:
+def _parent_pid(pid: int) -> int:
+    """父进程号；读不到时返回 -1。"""
+
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return -1
+    try:
+        # 进程名里可能有空格和括号，从最后一个右括号之后开始解析
+        return int(stat[stat.rfind(")") + 2 :].split()[1])
+    except (ValueError, IndexError):
+        return -1
+
+
+def _parent_comm(parent: int) -> str:
+    try:
+        return Path(f"/proc/{parent}/comm").read_text().strip()
+    except OSError:
+        return ""
+
+
+def _under_systemd(pid: int) -> bool:
+    """服务进程是否由 systemd 直接托管。
+
+    托管时主进程退出后 systemd 会清理整个进程组并自动重启服务，安装脚本
+    不必、也不能自己拉起新进程。只看 INVOCATION_ID 不够：从 systemd 服务里
+    派生出来的进程（例如 CI 构建机）也带着这个变量，所以还要确认父进程就是
+    systemd：系统级服务的父进程是 1 号进程，用户级服务的父进程是用户级的
+    systemd 实例。
+    """
+
+    if pid <= 0 or not os.environ.get("INVOCATION_ID"):
+        return False
+    parent = _parent_pid(pid)
+    if parent <= 0:
+        return False
+    return parent == 1 or _parent_comm(parent) == "systemd"
+
+
+def managed_by_systemd(pid: int) -> bool:
+    if os.name == "nt" or not Path("/run/systemd/system").is_dir():
+        return False
+    return _under_systemd(pid)
+
+
+def start_server(root: Path, python: str, log_path: Path, pid: int = 0) -> bool:
     """拉起新进程；由 systemd 托管时交给 systemd 重启，这里不再另起进程。"""
 
-    if os.environ.get("INVOCATION_ID"):
-        # systemd 会在主进程退出后清理整个 cgroup 并自行重启服务，
-        # 脚本再拉起的进程会被一并结束，还会和 systemd 的重启抢实例锁。
-        log(log_path, "restart left to the service manager")
+    if managed_by_systemd(pid):
+        log(log_path, "restart left to systemd")
         return True
     kwargs: dict[str, object] = {}
     if os.name == "nt":
@@ -371,7 +414,7 @@ def main() -> int:
         progress(97, "正在重启服务", "restarting")
     stop_server(max(0, args.pid), log_path)
     try:
-        start_server(root, args.python, log_path)
+        start_server(root, args.python, log_path, max(0, args.pid))
     except Exception as exc:
         log(log_path, f"restart failed: {exc}")
         if state_path is not None and not error:

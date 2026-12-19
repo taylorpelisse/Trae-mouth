@@ -743,3 +743,26 @@ def test_stop_server_lets_in_flight_requests_finish(monkeypatch, tmp_path) -> No
     # 先发终止信号并等待；超时才强制结束
     assert sent[0] == signal.SIGTERM
     assert sent[-1] == signal.SIGKILL
+
+
+def test_systemd_detection_needs_systemd_as_parent(monkeypatch) -> None:
+    """只凭 INVOCATION_ID 不能认定由 systemd 托管：CI 构建机也带着这个变量。"""
+
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    monkeypatch.setattr(update_apply, "_parent_pid", lambda pid: 1)
+    assert update_apply._under_systemd(777) is False
+
+    monkeypatch.setenv("INVOCATION_ID", "job-1")
+    monkeypatch.setattr(update_apply, "_parent_pid", lambda pid: 4242)
+    monkeypatch.setattr(update_apply, "_parent_comm", lambda parent: "Runner.Worker")
+    assert update_apply._under_systemd(777) is False
+
+    monkeypatch.setattr(update_apply, "_parent_pid", lambda pid: 1)
+    assert update_apply._under_systemd(777) is True
+
+    # 用户级 systemd 服务：父进程是用户级的 systemd 实例，不是 1 号进程
+    monkeypatch.setattr(update_apply, "_parent_pid", lambda pid: 4242)
+    monkeypatch.setattr(update_apply, "_parent_comm", lambda parent: "systemd")
+    assert update_apply._under_systemd(777) is True
+
+    assert update_apply._under_systemd(0) is False
