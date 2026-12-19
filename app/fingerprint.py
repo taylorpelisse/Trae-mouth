@@ -45,6 +45,9 @@ SYSTEM_ROLES = {"system", "developer"}
 
 _lock = threading.Lock()
 _custom: list[dict[str, Any]] = []
+# 多 worker 同步用：记住读取来源与上次原文，内容变化时重新载入
+_db: Any = None
+_last_raw: str | None = None
 
 
 class RuleError(ValueError):
@@ -185,11 +188,13 @@ def clean_request(messages: Any, tools: Any, rules: Any = None) -> int:
 def load(db: Any) -> None:
     """启动时载入自定义规则；存量数据不合法时按空配置处理，不影响服务启动。"""
 
-    global _custom
+    global _custom, _db, _last_raw
+    _db = db
     try:
         raw = db.get_setting(SETTING_KEY)
     except Exception:
         raw = ""
+    _last_raw = raw
     items: list[dict[str, Any]] = []
     if raw:
         try:
@@ -198,6 +203,19 @@ def load(db: Any) -> None:
             items = []
     with _lock:
         _custom = items
+
+
+def refresh() -> None:
+    """多 worker 时由后台同步循环调用：设置表里的规则变了就重新载入。"""
+
+    if _db is None:
+        return
+    try:
+        raw = _db.get_setting(SETTING_KEY)
+    except Exception:
+        return
+    if raw != _last_raw:
+        load(_db)
 
 
 def list_rules() -> dict[str, Any]:
@@ -212,8 +230,11 @@ def list_rules() -> dict[str, Any]:
 
 def save(db: Any, items: Any) -> dict[str, Any]:
     normalized = normalize(items)
-    db.set_setting(SETTING_KEY, json.dumps(normalized, ensure_ascii=False))
-    global _custom
+    raw = json.dumps(normalized, ensure_ascii=False)
+    db.set_setting(SETTING_KEY, raw)
+    global _custom, _db, _last_raw
+    _db = db
+    _last_raw = raw
     with _lock:
         _custom = [dict(item) for item in normalized]
     return list_rules()

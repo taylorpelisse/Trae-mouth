@@ -10,18 +10,21 @@ import {
   LayoutDashboard,
   LogOut,
   MessageSquare,
+  RotateCw,
   ScrollText,
   Search,
   Settings,
   Users,
   Wand2,
 } from "lucide-react";
+import { toast } from "sonner";
 import { apiGet, apiPost } from "../../lib/api";
-import type { Account, AdminModel, ApiKey, UpdateInfo } from "../../lib/types";
+import type { Account, AdminModel, ApiKey, InstanceInfo, UpdateInfo } from "../../lib/types";
 import { applyLocale } from "../../lib/locale";
 import { BottomDock } from "./bottom-dock";
 import { PageTransition } from "./page-transition";
 import { Button } from "../ui/button";
+import { ConfirmDialog } from "../ui/confirm-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { SegmentedControl } from "../ui/segmented";
@@ -98,8 +101,45 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
     refetchInterval: 3_600_000,
   });
 
+  const [restartOpen, setRestartOpen] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+
+  async function restartInstance() {
+    setRestartOpen(false);
+    if (restarting) return;
+    setRestarting(true);
+    try {
+      const response = await apiPost<{ ok: boolean; boot_id?: string }>("/restart", {});
+      const baseline = String(response.boot_id || "");
+      toast.info("正在重启服务…");
+      const deadline = Date.now() + 120_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        try {
+          const info = await apiGet<InstanceInfo>("/instance", {
+            silent: true,
+            redirectOn401: false,
+          });
+          if (baseline && info.boot_id && info.boot_id !== baseline) {
+            toast.success("服务已重启");
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // 重启期间服务不可达，继续等待
+        }
+      }
+      setRestarting(false);
+      toast.error("重启超时，请检查服务状态");
+    } catch (error) {
+      setRestarting(false);
+      toast.error(error instanceof Error ? error.message : "重启失败");
+    }
+  }
+
   return (
-    <header className="app-header sticky top-0 z-30 border-b border-border bg-canvas/85 backdrop-blur">
+    <>
+      <header className="app-header sticky top-0 z-30 border-b border-border bg-canvas/85 backdrop-blur">
       <div className="mx-auto flex h-14 w-full max-w-content items-center justify-between gap-4 px-6">
         <div className="flex items-center gap-2.5">
           <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="" className="h-7 w-7 shrink-0 rounded-tile" />
@@ -208,6 +248,20 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
               <Button
                 variant="ghost"
                 size="iconSm"
+                aria-label="重启服务"
+                disabled={restarting}
+                onClick={() => setRestartOpen(true)}
+              >
+                <RotateCw className={restarting ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{restarting ? "正在重启…" : "重启服务"}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="iconSm"
                 aria-label="退出登录"
                 onClick={async () => {
                   try {
@@ -224,7 +278,17 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
           </Tooltip>
         </div>
       </div>
-    </header>
+      </header>
+      <ConfirmDialog
+        open={restartOpen}
+        onOpenChange={setRestartOpen}
+        title="重启服务实例"
+        description="将重启项目实例以加载最新代码与配置，正在处理的请求会中断，通常在几秒内恢复。"
+        confirmLabel="重启"
+        danger
+        onConfirm={restartInstance}
+      />
+    </>
   );
 }
 

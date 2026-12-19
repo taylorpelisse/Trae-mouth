@@ -29,6 +29,9 @@ Estimate = Callable[[str, int, str], tuple[int, float]]
 class Round:
     request_id: str
     prompt_tokens: int = 0
+    # 这条用量记录在 usage_events 里写入的单轮 prompt（V5 多轮请求的累加值
+    # 只用于积分分摊，缓存命中要按单轮输入折算）
+    reported_prompt: int = 0
     baseline: dict[str, Any] = field(default_factory=lambda: dict(ZERO))
 
 
@@ -177,9 +180,18 @@ class NativeBillingTracker:
             self._settle(state, totals, force=False)
 
     async def after(
-        self, session_id: str, request_id: str, prompt_tokens: int
+        self,
+        session_id: str,
+        request_id: str,
+        prompt_tokens: int,
+        reported_prompt: int = 0,
     ) -> None:
-        """记录本轮 prompt 并启动后台结算轮询。"""
+        """记录本轮 prompt 并启动后台结算轮询。
+
+        ``prompt_tokens`` 是计费权重（V5 多轮请求是各轮输入之和），
+        ``reported_prompt`` 是写入用量记录的单轮 prompt；不传或为 0 时
+        两者相同。
+        """
 
         if not session_id or not request_id:
             return
@@ -207,6 +219,7 @@ class NativeBillingTracker:
             for item in state.rounds:
                 if item.request_id == request_id:
                     item.prompt_tokens = max(0, int(prompt_tokens or 0))
+                    item.reported_prompt = max(0, int(reported_prompt or 0))
                     found = True
                     break
         if found:
@@ -272,9 +285,10 @@ class NativeBillingTracker:
         ratio = min(1.0, delta_cached / delta_input) if delta_input else 0.0
         weight_total = sum(item.prompt_tokens for item in rounds) or 1
         for item in rounds:
-            cached = min(
-                item.prompt_tokens, int(round(item.prompt_tokens * ratio))
-            )
+            # 缓存按「写入用量记录的单轮 prompt」折算：V5 多轮请求的 prompt_tokens
+            # 是各轮之和，直接乘比例会让缓存超过这条记录的单轮 prompt。
+            base = item.reported_prompt or item.prompt_tokens
+            cached = min(base, int(round(base * ratio)))
             self.inject(
                 item.request_id,
                 cached,

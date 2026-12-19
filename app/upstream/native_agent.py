@@ -120,6 +120,15 @@ class NativeTurn:
     # V5 高上下文/已压缩后的请求需要持续带 after_compaction=true，
     # 否则工具续接时服务端会再次要求压缩并报 5100012。
     after_compaction: bool = False
+    # V5 同一请求里各轮 generate 的输入 token 之和。上游按轮计费，账单分摊
+    # 拿它当权重；给客户端的 prompt_tokens 是单轮的上下文大小。
+    billed_prompt_tokens: int = 0
+    # 给客户端和用量记录的单轮输入 token 最大值。账单结算算缓存命中时
+    # 要拿它当基数，否则累计值算出的缓存会超过这条记录的单轮 prompt。
+    reported_prompt_tokens: int = 0
+    # V5 这一轮模型直接按工具名发出的调用被服务端拒绝时，记下这些名字；
+    # 同一请求内重建时据此追加提醒。
+    rejected_tool_names: list[str] = field(default_factory=list)
 
     @property
     def usage_id(self) -> str:
@@ -1651,6 +1660,15 @@ async def adapt(
 # ---------------------------------------------------------------------------
 # 会话状态
 
+def _row_value(row: Any, name: str) -> Any:
+    """按列名取值；测试里手搭的行可能缺列，缺了当作空值。"""
+
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return None
+
+
 @dataclass
 class NativeSession:
     conversation_key: str = ""
@@ -1668,6 +1686,9 @@ class NativeSession:
     histories: list[dict[str, Any]] = field(default_factory=list)
     auto_results: list[dict[str, Any]] = field(default_factory=list)
     after_compaction: bool = False
+    # 同一段对话的族号（与模型无关）和这条会话所属的模型
+    family: str = ""
+    model: str = ""
 
 
 class NativeSessionStore:
@@ -1716,6 +1737,8 @@ class NativeSessionStore:
             histories=histories if isinstance(histories, list) else [],
             auto_results=auto_results if isinstance(auto_results, list) else [],
             after_compaction=bool(row["after_compaction"]),
+            family=str(_row_value(row, "family") or ""),
+            model=str(_row_value(row, "model") or ""),
         )
 
     def get(
@@ -1749,14 +1772,28 @@ class NativeSessionStore:
             ).fetchall()
         return [self._row(row) for row in rows]
 
+    def list_family(self, family: str) -> list[NativeSession]:
+        """同一段对话（与模型无关）留下的会话，最近用过的在前。"""
+
+        if not family:
+            return []
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM native_sessions WHERE family = ? "
+                "ORDER BY updated_at DESC, rowid DESC",
+                (family,),
+            ).fetchall()
+        return [self._row(row) for row in rows]
+
     def save(self, session: NativeSession) -> None:
         with self.db.tx() as conn:
             conn.execute(
                 "INSERT INTO native_sessions(conversation_key, conversation_id, "
                 "task_id, agent_run_id, account_id, request_seq, pending, updated_at, "
                 "protocol, context_id, user_message_id, history_ids, histories, "
-                "auto_results, after_compaction) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(conversation_key, conversation_id) "
+                "auto_results, after_compaction, family, model) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(conversation_key, conversation_id) "
                 "DO UPDATE SET task_id=excluded.task_id, "
                 "agent_run_id=excluded.agent_run_id, account_id=excluded.account_id, "
                 "request_seq=excluded.request_seq, pending=excluded.pending, "
@@ -1765,7 +1802,8 @@ class NativeSessionStore:
                 "user_message_id=excluded.user_message_id, "
                 "history_ids=excluded.history_ids, histories=excluded.histories, "
                 "auto_results=excluded.auto_results, "
-                "after_compaction=excluded.after_compaction",
+                "after_compaction=excluded.after_compaction, "
+                "family=excluded.family, model=excluded.model",
                 (
                     session.conversation_key,
                     session.conversation_id,
@@ -1782,6 +1820,8 @@ class NativeSessionStore:
                     json.dumps(session.histories, ensure_ascii=False),
                     json.dumps(session.auto_results, ensure_ascii=False),
                     1 if session.after_compaction else 0,
+                    session.family or "",
+                    session.model or "",
                 ),
             )
             # 分支数有上限：只留最近用过的几条，避免并发的短请求把表撑大
@@ -1967,6 +2007,38 @@ def has_followup_instruction(
         elif role == "user" and _has_payload(message.get("content")):
             last_user = index
     return first_tool >= 0 and last_user > first_tool
+
+
+def followup_user_messages(
+    session: Optional[NativeSession], messages: Iterable[Mapping[str, Any]]
+) -> list[Mapping[str, Any]]:
+    """工具结果之后追加的用户消息；追加的内容里还有别的角色时返回空列表。
+
+    V5 的续接请求可以同时带工具结果和新的用户消息，这样的轮次不必整段重放。
+    追加的内容里出现助手或系统消息时（客户端重排过历史），和上游已有的上下文
+    对不上，只能整段重放。
+    """
+
+    if session is None or not session.pending:
+        return []
+    pending_ids = {str(item.get("id") or "") for item in session.pending}
+    seen_tool = False
+    tail: list[Mapping[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "user").lower()
+        if role == "tool":
+            if str(message.get("tool_call_id") or "") in pending_ids:
+                seen_tool = True
+            continue
+        if not seen_tool:
+            continue
+        if role != "user":
+            return []
+        if _has_payload(message.get("content")):
+            tail.append(message)
+    return tail
 
 
 # ---------------------------------------------------------------------------

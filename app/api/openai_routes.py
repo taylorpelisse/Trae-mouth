@@ -38,6 +38,7 @@ from ..upstream.ide_chat import (
 from .. import features
 from .. import fingerprint
 from .. import media_gen
+from .. import update as update_service
 from ..image_history import ImageHistoryStore
 from ..tool_result_store import READ_TOOL_RESULT_NAME, ToolResultStore
 from . import anthropic_routes, responses_routes
@@ -333,23 +334,11 @@ def _assistant_message_signature(message: Mapping[str, Any]) -> tuple[str, tuple
     return text, tuple(calls)
 
 
-def _v5_history_matches_payload(
-    session: Any, messages: Iterable[Mapping[str, Any]]
-) -> bool:
-    """只有服务端历史与本轮请求的上一轮 assistant 对得上才复用 V5 上下文。"""
+def _v5_last_assistant_signature(session: Any) -> Optional[tuple[str, tuple]]:
+    """服务端历史里最后一条助手消息的签名（文本 + 工具调用 id/name）。"""
 
-    if session is None or session.pending:
-        return False
-    expected: Optional[tuple[str, tuple]] = None
-    for message in messages:
-        if not isinstance(message, Mapping):
-            continue
-        if str(message.get("role") or "").lower() == "assistant":
-            expected = _assistant_message_signature(message)
-    if expected is None:
-        return False
     actual: Optional[tuple[str, tuple]] = None
-    for history in session.histories or []:
+    for history in getattr(session, "histories", None) or []:
         if not isinstance(history, Mapping):
             continue
         raw = history.get("messages")
@@ -397,12 +386,128 @@ def _v5_history_matches_payload(
                     )
                 )
             actual = ("".join(text_parts).strip(), tuple(calls))
-    if actual is None:
+    # 文本或工具调用至少一项非空；两者都为空视为没有可用的签名。
+    if actual is not None and not actual[0] and not actual[1]:
+        return None
+    return actual
+
+
+def _v5_history_matches_payload(
+    session: Any, messages: Iterable[Mapping[str, Any]]
+) -> bool:
+    """只有服务端历史与本轮请求的上一轮 assistant 对得上才复用 V5 上下文。"""
+
+    if session is None or session.pending:
         return False
-    # 文本或工具调用至少一项非空且完全一致；两者都为空则视为匹配不上。
-    if not expected[0] and not expected[1]:
+    expected: Optional[tuple[str, tuple]] = None
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        if str(message.get("role") or "").lower() == "assistant":
+            expected = _assistant_message_signature(message)
+    if expected is None:
         return False
-    return actual == expected
+    actual = _v5_last_assistant_signature(session)
+    return actual is not None and actual == expected
+
+
+def _v5_first_user_text(history: Mapping[str, Any]) -> str:
+    """一条服务端历史（user_input）里最早出现的用户文字。"""
+
+    raw = history.get("messages")
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(parsed, Mapping):
+        return ""
+    for item in parsed.get("raw_messages") or []:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("role") or "").lower() != "user":
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, Mapping)
+            )
+        return ""
+    return ""
+
+
+def _v5_carry_plan(
+    sources: Iterable[Any], messages: Iterable[Mapping[str, Any]]
+) -> Optional[tuple[Any, list[Any]]]:
+    """为新建的 V5 上下文找一段可以带过去的历史。
+
+    返回（来源会话，这次请求里位于来源最后一轮之后的消息）。来源会话的最后一轮
+    必须能在请求的消息里对上：还有未回灌的调用时按调用 id 对，否则按助手消息的
+    签名对；开头那条用户消息也要对得上。对不上说明客户端的历史已经和上游留存
+    的不是同一段，不能带，返回 None。
+    """
+
+    items = [message for message in messages if isinstance(message, Mapping)]
+    opening = next(
+        (
+            _message_fingerprint_text(message)
+            for message in items
+            if str(message.get("role") or "").lower() == "user"
+        ),
+        "",
+    ).strip()
+    for source in sources:
+        histories = list(getattr(source, "histories", None) or [])
+        history_ids = list(getattr(source, "history_ids", None) or [])
+        if not histories or not history_ids:
+            continue
+        pending_ids = {
+            str(item.get("id") or "")
+            for item in (getattr(source, "pending", None) or [])
+            if isinstance(item, Mapping)
+        }
+        signature = None if pending_ids else _v5_last_assistant_signature(source)
+        if not pending_ids and signature is None:
+            continue
+        if opening:
+            first_entry = next(
+                (
+                    history
+                    for history in histories
+                    if isinstance(history, Mapping)
+                    and str(history.get("source") or "") == "user_input"
+                ),
+                None,
+            )
+            if first_entry is None or opening[:120] not in _v5_first_user_text(first_entry):
+                continue
+        index = -1
+        for position, message in enumerate(items):
+            if str(message.get("role") or "").lower() != "assistant":
+                continue
+            if pending_ids:
+                call_ids = {
+                    str(call.get("id") or "")
+                    for call in message.get("tool_calls") or []
+                    if isinstance(call, Mapping)
+                }
+                if call_ids & pending_ids:
+                    index = position
+            elif _assistant_message_signature(message) == signature:
+                index = position
+        if index < 0:
+            continue
+        return source, items[index + 1:]
+    return None
+
+
+# 上游表示「这个账号没有额度了」的业务码。4008 实测对应
+# 「Your requests have exceeded the quota」；1008 由管理员确认同为积分不足。
+CREDITS_EXHAUSTED_CODES = ("4008", "1008")
+_CREDITS_EXHAUSTED_CODE = re.compile(r"code\s*[=:]\s*(?:4008|1008)(?!\d)|\(code\s*(?:4008|1008)\)")
 
 
 def _credits_exhausted(exc: BaseException) -> bool:
@@ -410,9 +515,15 @@ def _credits_exhausted(exc: BaseException) -> bool:
 
     命中时把本地有效余额直接压到 0，选号立刻跳过它；等下次积分校准
     再从上游拿真实余额，不必等到定时刷新才发现。
+
+    先看上游业务码（4008 / 1008），再看报错文字：上游换文案时业务码不变。
     """
 
+    if str(getattr(exc, "code", "") or "").strip() in CREDITS_EXHAUSTED_CODES:
+        return True
     text = str(exc).lower()
+    if _CREDITS_EXHAUSTED_CODE.search(text):
+        return True
     return any(
         part in text
         for part in (
@@ -557,6 +668,74 @@ def _conversation_key(
         )
     )
     return str(uuid.uuid5(uuid.NAMESPACE_URL, material)), False, ""
+
+
+def _model_key(model: Any) -> str:
+    """模型在会话记录里的记法：小写，去掉上下档位的后缀。"""
+
+    model_key = str(model or "").strip().lower()
+    for suffix in (":1m", "-1m", "__max"):
+        if model_key.endswith(suffix):
+            return model_key[: -len(suffix)]
+    return model_key
+
+
+def _conversation_family(
+    payload: ChatRequest, request: Request, namespace: str = ""
+) -> str:
+    """同一段对话的族号，与模型无关：切换模型后会话键会变，族号不变。
+
+    客户端显式给了会话号时，会话号本身跨模型不变，直接用它；否则按
+    「Key + 首条用户消息」派生，和会话键的差别只是不含模型。
+    """
+
+    extras = getattr(payload, "model_extra", None) or {}
+    metadata = extras.get("metadata")
+    values = (
+        request.headers.get("x-conversation-id"),
+        request.headers.get("x-session-id"),
+        request.headers.get("x-trae-session-id"),
+        request.headers.get("x-prompt-cache-key"),
+        extras.get("conversation_id"),
+        extras.get("conversationId"),
+        extras.get("session_id"),
+        extras.get("sessionId"),
+        extras.get("prompt_cache_key"),
+        extras.get("promptCacheKey"),
+    )
+    if isinstance(metadata, Mapping):
+        values += (
+            metadata.get("conversation_id"),
+            metadata.get("session_id"),
+            metadata.get("prompt_cache_key"),
+        )
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            scoped, _external = _explicit_session_key(value, namespace)
+            if scoped:
+                return "explicit:" + scoped
+    first_user = ""
+    system_text = ""
+    for message in payload.messages:
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "").lower()
+        text = _message_fingerprint_text(message)
+        if role == "system" and not system_text:
+            system_text = text
+        elif role == "user" and not first_user:
+            first_user = text
+    user_key = str(extras.get("user") or extras.get("safety_identifier") or "")
+    material = "\x1f".join(
+        (
+            "trae-mouth-conversation-family-v1",
+            str(namespace or ""),
+            user_key,
+            first_user,
+            "" if first_user else system_text,
+        )
+    )
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, material))
 
 
 def _image_scope(
@@ -785,6 +964,7 @@ class OpenAIStreamTranslator:
         strict_tool_args: bool = True,
         tools_required: bool = False,
         max_tokens: int = 0,
+        stream_tool_args: bool = True,
     ) -> None:
         self.model = model
         self.id = "chatcmpl-" + uuid.uuid4().hex
@@ -826,6 +1006,8 @@ class OpenAIStreamTranslator:
         self.tool_schemas = dict(tool_schemas or {})
         self.strict_tool_args = strict_tool_args
         self.tools_required = tools_required
+        # V5：大字符串参数边收边下发（可配置关闭）
+        self.stream_tool_args = bool(stream_tool_args)
         # 下游声明的输出上限。上游不读这个参数，只能在网关侧按下发内容截断，
         # 并把收尾标成 length，客户端才知道自己拿到的是截断结果。
         self.max_tokens = max(0, int(max_tokens or 0))
@@ -908,29 +1090,26 @@ class OpenAIStreamTranslator:
                 self._call_index[call_id] = index
         return index
 
-    def _stream_call_delta(
-        self, data: Mapping[str, Any], chunks: list[str]
-    ) -> None:
-        """V5 原生通道：先下发调用头，参数本地攒齐后在校验过的 done 里整段下发。
+    @staticmethod
+    def _json_string_fragment(text: str) -> str:
+        """把一段文本转成 JSON 字符串内容（不含两侧引号）。"""
 
-        模型的增量参数不能直接透传（空串占位、类型写错会触发客户端校验
-        失败），所以这里只累积，等 tool_call_done 经 schema 规范化后再发。
-        """
+        return json.dumps(text, ensure_ascii=False)[1:-1]
 
-        call_id = str(data.get("id") or data.get("call_id") or "")
-        name = str(data.get("name") or "")
-        delta = data.get("arguments_delta")
+    def _ensure_stream_record(
+        self, call_id: str, name: str, chunks: list[str]
+    ) -> Optional[dict[str, Any]]:
         if not call_id:
-            return
+            return None
         record = self._stream_calls.get(call_id)
         if record is None:
             if not name:
-                return
+                return None
             if self.tool_schemas:
                 if name not in self.tool_schemas:
-                    return
+                    return None
             elif not self.tools_expected:
-                return
+                return None
             record = {
                 "name": name,
                 "args": "",
@@ -942,9 +1121,185 @@ class OpenAIStreamTranslator:
                 {"tool_call": {"id": call_id, "name": record["name"]}}, chunks
             )
             if call_id not in self._opened_calls:
-                return
+                return None
+        return record
+
+    def _stream_call_delta(
+        self, data: Mapping[str, Any], chunks: list[str]
+    ) -> None:
+        """V5 原生通道：调用头提前下发，参数增量先攒着，收齐后统一下发。
+
+        参数由 tool_call_params 事件按结构化快照增量下发（见
+        _stream_call_params）；这里的写入器片段只作收齐前的兜底，不再发给客户端。
+        """
+
+        call_id = str(data.get("id") or data.get("call_id") or "")
+        name = str(data.get("name") or "")
+        delta = data.get("arguments_delta")
+        if not call_id:
+            return
+        record = self._ensure_stream_record(call_id, name, chunks)
+        if record is None:
+            return
         if isinstance(delta, str) and delta:
             record["args"] += delta
+
+    def _streamable_field(self, name: str, key: str) -> bool:
+        """这个字段能否边收边下发：schema 里必须是普通字符串。"""
+
+        schema = self.tool_schemas.get(name)
+        if not isinstance(schema, Mapping):
+            return False
+        props = schema.get("properties")
+        if not isinstance(props, Mapping):
+            return False
+        prop = props.get(key)
+        if not isinstance(prop, Mapping):
+            return False
+        expected = prop.get("type")
+        if isinstance(expected, list):
+            expected = next((item for item in expected if item != "null"), None)
+        if expected != "string":
+            return False
+        # 枚举字段会被规范化改写大小写，不流式
+        return not isinstance(prop.get("enum"), list)
+
+    def _emit_args_fragment(
+        self, record: dict[str, Any], chunks: list[str], fragment: str
+    ) -> None:
+        if not fragment:
+            return
+        record["streamed"] = str(record.get("streamed") or "") + fragment
+        self._start(chunks)
+        chunks.append(
+            self._chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": record["index"],
+                            "function": {"arguments": fragment},
+                        }
+                    ]
+                }
+            )
+        )
+
+    def _stream_call_params(
+        self, data: Mapping[str, Any], chunks: list[str]
+    ) -> None:
+        """V5 结构化参数快照：只把字符串字段按增量发给客户端。
+
+        数值、布尔、对象等字段留到 tool_call_done 按 schema 规范化后补发，
+        避免空串占位和类型错误被客户端拒绝；流式字段在 JSON 里保持未闭合，
+        直到收尾才闭合并补齐其余字段，模型乱序追加也能接上。
+        """
+
+        if not self.stream_tool_args:
+            return
+        call_id = str(data.get("id") or data.get("call_id") or "")
+        name = str(data.get("name") or "")
+        fields = data.get("params")
+        if not call_id or not isinstance(fields, Mapping):
+            return
+        record = self._ensure_stream_record(call_id, name, chunks)
+        if record is None:
+            return
+        name = str(record.get("name") or name)
+        if name not in self.tool_schemas:
+            return
+        seen = record.setdefault("seen", {})
+        streamed_values = record.setdefault("streamed_values", {})
+        order = record.setdefault("streamed_order", [])
+        open_key = str(record.get("open_key") or "")
+        grew: list[tuple[str, str]] = []
+        for key, value in fields.items():
+            if not isinstance(value, str):
+                continue
+            key = str(key)
+            previous = seen.get(key)
+            seen[key] = len(value)
+            if previous is not None and len(value) <= previous:
+                continue
+            if key in streamed_values and key != open_key:
+                # 已经关闭的字段又变长：已发出的 JSON 无法回改，收尾时记日志
+                continue
+            if not self._streamable_field(name, key):
+                continue
+            grew.append((key, value))
+        for key, value in grew:
+            if not value:
+                continue
+            if key == open_key:
+                emitted = str(streamed_values.get(key) or "")
+                if not value.startswith(emitted) or len(value) <= len(emitted):
+                    continue
+                streamed_values[key] = value
+                self._emit_args_fragment(
+                    record,
+                    chunks,
+                    self._json_string_fragment(value[len(emitted):]),
+                )
+                continue
+            if key in streamed_values:
+                continue
+            fragment = '"' if open_key else "{"
+            if order:
+                fragment += ","
+            fragment += json.dumps(key, ensure_ascii=False) + ':"'
+            fragment += self._json_string_fragment(value)
+            order.append(key)
+            streamed_values[key] = value
+            record["open_key"] = key
+            open_key = key
+            self._emit_args_fragment(record, chunks, fragment)
+
+    def _finish_streamed_arguments(
+        self,
+        record: dict[str, Any],
+        parsed: Mapping[str, Any],
+        name: str,
+    ) -> str:
+        """把流式前缀闭合、补齐剩余字段，返回要追加的尾部片段。"""
+
+        open_key = str(record.get("open_key") or "")
+        streamed_values = record.get("streamed_values") or {}
+        order = record.get("streamed_order") or []
+        suffix = ""
+        for key in order:
+            if key == open_key:
+                continue
+            if parsed.get(key) != streamed_values.get(key):
+                logger.warning(
+                    "v5 streamed arguments changed after close model=%s name=%s key=%s",
+                    self.model,
+                    name,
+                    key,
+                )
+        if open_key:
+            final_value = parsed.get(open_key)
+            emitted = str(streamed_values.get(open_key) or "")
+            if isinstance(final_value, str) and final_value.startswith(emitted):
+                suffix += self._json_string_fragment(final_value[len(emitted):])
+            else:
+                logger.warning(
+                    "v5 streamed arguments changed after close model=%s name=%s key=%s",
+                    self.model,
+                    name,
+                    open_key,
+                )
+            suffix += '"'
+        emitted_keys = set(streamed_values)
+        for key, value in parsed.items():
+            if key in emitted_keys:
+                continue
+            suffix += (
+                ","
+                + json.dumps(str(key), ensure_ascii=False)
+                + ":"
+                + json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            )
+        suffix += "}"
+        return suffix
 
     def _stream_call_done(
         self, data: Mapping[str, Any], chunks: list[str]
@@ -1004,28 +1359,33 @@ class OpenAIStreamTranslator:
                     exc,
                 )
                 return
-        arguments = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
-        record["added"] = True
-        record["args"] = arguments
         if call_id not in self._opened_calls:
             self._open_call(
                 {"tool_call": {"id": call_id, "name": name}}, chunks
             )
             if call_id not in self._opened_calls:
                 return
-        self._start(chunks)
-        chunks.append(
-            self._chunk(
-                {
-                    "tool_calls": [
-                        {
-                            "index": record["index"],
-                            "function": {"arguments": arguments},
-                        }
-                    ]
-                }
+        if str(record.get("streamed") or ""):
+            suffix = self._finish_streamed_arguments(record, parsed, name)
+            self._emit_args_fragment(record, chunks, suffix)
+            arguments = str(record.get("streamed") or "")
+        else:
+            arguments = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+            self._start(chunks)
+            chunks.append(
+                self._chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": record["index"],
+                                "function": {"arguments": arguments},
+                            }
+                        ]
+                    }
+                )
             )
-        )
+        record["added"] = True
+        record["args"] = arguments
         call = {
             "id": call_id,
             "type": "function",
@@ -1409,6 +1769,9 @@ class OpenAIStreamTranslator:
             return chunks
         if name == "tool_call_delta":
             self._stream_call_delta(data, chunks)
+            return chunks
+        if name == "tool_call_params":
+            self._stream_call_params(data, chunks)
             return chunks
         if name == "tool_call_done":
             self._stream_call_done(data, chunks)
@@ -2906,8 +3269,17 @@ def create_openai_router(
         request_id: str,
         *,
         protocol: str = "v3",
+        retry_note: str = "",
+        conversation_family: str = "",
+        rebuild: bool = False,
     ) -> tuple[AsyncIterator[dict[str, Any]], Any]:
-        """打开原生工具通道；不可用时抛 NativeUnavailable 交给文本通道。"""
+        """打开原生工具通道；不可用时抛 NativeUnavailable 交给文本通道。
+
+        ``retry_note`` 是同一请求内重建时追加到提示词末尾的提醒，首轮为空。
+        ``conversation_family`` 是这段对话与模型无关的族号，切换模型后靠它找到
+        旧模型的会话。``rebuild`` 表示这是同一请求内的重建：上一轮已经向上游发过
+        这次请求的内容，重建按老办法整段重放。
+        """
 
         use_v5 = protocol == "v5"
         # 闲置超过这个时长就不再续接：客户端换新任务时可能撞上同一个会话键
@@ -2955,11 +3327,19 @@ def create_openai_router(
         # 同一个 key 下可能有并行分支各自留着原生任务；优先选与本次工具结果
         # 匹配得最多的那一条，匹配不上再退回最近使用的一条（用于识别追加提问）。
         # 闲置超过 ttl 的任务不再参与：它可能属于另一个会话（第一句相同）。
-        sessions = [
+        model_key = _model_key(payload.model)
+        stored = [
             item
             for item in native_store.list(conversation_key)
             if native_agent.state_is_fresh(item, history_ttl)
             and (str(getattr(item, "protocol", "v3") or "v3") == protocol)
+        ]
+        # 模型不同的旧上下文不能续接：上下文建立时模型就固定了，续上去用的
+        # 仍是旧模型。这类会话只作为「带着历史新建上下文」的来源。
+        sessions = [
+            item
+            for item in stored
+            if not getattr(item, "model", "") or item.model == model_key
         ]
         session = sessions[0] if sessions else None
         matched, contents = [], {}
@@ -2971,15 +3351,40 @@ def create_openai_router(
                 session, matched, contents = candidate, hit, hit_contents
         # 诊断：记下这一轮为什么没走续接。只用于日志，不改变判定。
         replay_reason = ""
+        # V5：工具结果之后追加的用户消息可以和工具结果放进同一次续接，原上下文
+        # 照常沿用，模型也就不必面对一段压成文字的重放。重建那一轮、追加的内容
+        # 不只是用户消息、消息里带图片、或者工具结果没有全部回来时，仍然放弃原
+        # 上下文，由后面按「带着历史新建上下文」或整段重放处理。
+        followup_tail: list[Any] = []
         if session is not None and native_agent.has_followup_instruction(
             session, payload.messages
         ):
-            # commit 只能回灌工具结果，接不住同一请求里追加的用户指令或图片：
-            # 这个任务不能续，整段历史重开一个原生任务。
-            replay_reason = "followup_instruction"
-            native_store.clear(conversation_key, session.conversation_id)
-            session = None
-            matched, contents = [], {}
+            if (
+                use_v5
+                and not rebuild
+                and len(matched) == len(session.pending)
+                and record.id == session.account_id
+                and session.context_id
+                and session.history_ids
+                and getattr(config, "native_v5_followup_continue", True)
+            ):
+                followup_tail = native_agent.followup_user_messages(
+                    session, payload.messages
+                )
+                if ide_chat.collect_image_urls(followup_tail):
+                    followup_tail = []
+            if followup_tail:
+                logger.info(
+                    "native v5 continue with follow-up: messages=%d",
+                    len(followup_tail),
+                )
+            else:
+                # V3 的续接只能回灌工具结果，接不住同一请求里追加的用户指令或
+                # 图片：这个任务不能续，整段历史重开一个原生任务。
+                replay_reason = "followup_instruction"
+                native_store.clear(conversation_key, session.conversation_id)
+                session = None
+                matched, contents = [], {}
         # 没命中任何待回灌调用时 session 只是「最近更新的那条」，可能是
         # 同键下另一条会话的任务；此时不能否决也不能清掉它。
         if (
@@ -3097,6 +3502,43 @@ def create_openai_router(
             and session.history_ids
             and _v5_history_matches_payload(session, payload.messages)
         )
+        carry: Optional[tuple[Any, list[Any]]] = None
+        if (
+            use_v5
+            and not continuation
+            and not resume_v5
+            and not rebuild
+            and replay_reason != "builtin_subagent"
+            and getattr(config, "native_v5_carry_history", True)
+        ):
+            # 不得不新建上下文（切换模型、换账号、待回灌的调用对不上等）：把这段
+            # 对话已有的历史按结构带进新上下文，模型看到的是真实形态的工具调用，
+            # 不必面对一段压成文字的重放。来源是这段对话最近用过的会话，包含切换
+            # 模型之前的；它的最后一轮必须能在这次请求的消息里对上。
+            sources = list(stored)
+            seen = {(item.conversation_key, item.conversation_id) for item in sources}
+            if conversation_family:
+                try:
+                    siblings = native_store.list_family(conversation_family)
+                except Exception:  # noqa: BLE001
+                    siblings = []
+                for item in siblings:
+                    if (item.conversation_key, item.conversation_id) in seen:
+                        continue
+                    if (
+                        str(getattr(item, "protocol", "v3") or "v3") != protocol
+                        or not native_agent.state_is_fresh(item, history_ttl)
+                    ):
+                        continue
+                    seen.add((item.conversation_key, item.conversation_id))
+                    sources.append(item)
+            sources.sort(
+                key=lambda item: int(getattr(item, "updated_at", 0) or 0),
+                reverse=True,
+            )
+            carry = _v5_carry_plan(sources, payload.messages)
+            if carry is not None and not carry[1]:
+                carry = None
         if resume_v5:
             # 新用户轮复用已有 V5 context：只发本轮用户输入，旧历史由
             # history_id_list 指定，避免每轮整段重放。
@@ -3263,7 +3705,27 @@ def create_openai_router(
                 histories=list(session.histories),
                 after_compaction=session.after_compaction,
             )
-            body = native_v5.build_continue_body(v5_turn, results)
+            # 工具结果之后还有新的用户消息：和工具结果放进同一次续接，原上下文
+            # 继续沿用；整段重放时模型容易只回一句说明就停下。
+            input_extra: Optional[dict[str, Any]] = None
+            if followup_tail:
+                followup_prompt = native_agent.render_messages(
+                    followup_tail,
+                    0,
+                    image_refs=history_images,
+                    attached_image_index=native_agent.last_user_image(followup_tail)[0],
+                )
+                if followup_prompt.strip():
+                    input_extra = {
+                        "user_message": {
+                            "messages": [
+                                {"type": "text", "text_content": followup_prompt}
+                            ]
+                        }
+                    }
+            body = native_v5.build_continue_body(
+                v5_turn, results, input_extra=input_extra
+            )
             path = native_v5.GENERATE_PATH
             turn_args = dict(
                 conversation_id=session.conversation_id,
@@ -3278,9 +3740,10 @@ def create_openai_router(
                 after_compaction=session.after_compaction,
             )
             logger.info(
-                "native v5 continue: results=%d history=%d after_compaction=%s",
+                "native v5 continue: results=%d history=%d followup=%d after_compaction=%s",
                 len(results),
                 len(turn_args["history_ids"]),
+                len(followup_tail),
                 bool(session.after_compaction),
             )
         elif continuation:
@@ -3353,7 +3816,10 @@ def create_openai_router(
         else:
             conversation_id = uuid.uuid4().hex[:24]
             session_id = ""
-            replay_messages: Any = payload.messages
+            # 带着历史新建上下文时，只渲染来源最后一轮之后的新内容
+            replay_messages: Any = carry[1] if carry is not None else payload.messages
+            if carry is not None:
+                image_content = native_agent.last_user_image(replay_messages)[1]
             # 只上传最近一条带图片的用户消息：更早的图片已在正文留引用，
             # 重复上传会让模型把它们都当成本轮附件。
             urls = (
@@ -3446,7 +3912,7 @@ def create_openai_router(
             prompt = native_agent.render_messages(
                 replay_messages,
                 0,
-                image_refs=history_images,
+                image_refs=None if carry is not None else history_images,
                 attached_image_index=native_agent.last_user_image(
                     replay_messages
                 )[0],
@@ -3482,7 +3948,15 @@ def create_openai_router(
                 native_choice, payload.parallel_tool_calls, entries
             )
             if use_v5:
-                prompt = native_v5.prompt_with_tool_rules(prompt, entries)
+                if carry is not None:
+                    # 历史已经在上下文里，提示词只是这段对话新来的一条输入
+                    prompt = native_v5.prompt_with_tool_rules(
+                        prompt, entries, native_v5.RESUME_TOOL_RULE
+                    )
+                else:
+                    prompt = native_v5.prompt_with_tool_rules(prompt, entries)
+                    # 被拒绝的直接调用只在重建时提醒：原样重发会得到同样的结果
+                    prompt += retry_note
                 prompt_tokens = ide_chat._estimate_tokens(prompt)
                 v5_prompt_limit = min(
                     native_v5.MAX_PROMPT_TOKENS,
@@ -3497,6 +3971,11 @@ def create_openai_router(
                 )
                 user_message_id = "m_" + uuid.uuid4().hex[:16]
                 agent_run_id = "r_" + uuid.uuid4().hex[:16]
+                # 带着历史新建上下文：历史条目随请求内联发送。只报历史编号不行，
+                # 上游不会报错，但模型看不到之前的对话。adapt_v5 会把内联的条目
+                # 记到这一轮上，上游要求补发历史时可以就地重发。
+                carried = list(carry[0].histories) if carry is not None else []
+                carried_ids = list(carry[0].history_ids) if carry is not None else []
                 v5_turn = native_agent.NativeTurn(
                     conversation_id=conversation_id,
                     session_id=conversation_id,
@@ -3513,6 +3992,8 @@ def create_openai_router(
                     turn=v5_turn,
                     effort=effective_effort,
                     image_ids=image_ids,
+                    history_id_list=carried_ids or None,
+                    histories=carried or None,
                     after_compaction=after_compaction,
                 )
                 logger.info(
@@ -3525,6 +4006,15 @@ def create_openai_router(
                     after_compaction,
                     len(entries),
                 )
+                if carry is not None:
+                    logger.info(
+                        "native v5 carry: source=%s histories=%d history_bytes=%d "
+                        "new_msgs=%d",
+                        carry[0].conversation_id[:8],
+                        len(carried_ids),
+                        len(json.dumps(carried, ensure_ascii=False)),
+                        len(carry[1]),
+                    )
                 path = native_v5.GENERATE_PATH
                 turn_args = dict(
                     conversation_id=conversation_id,
@@ -3575,9 +4065,10 @@ def create_openai_router(
                 elif record.id != session.account_id:
                     replay_reason = "account_changed"
             logger.info(
-                "native turn plan: mode=replay reason=%s msgs=%d pending=%d "
+                "native turn plan: mode=%s reason=%s msgs=%d pending=%d "
                 "prompt_chars=%d truncated=%s limit=%d "
                 "tokens=%d budget=%d ratio=%.2f/%s",
+                "carry" if carry is not None else "replay",
                 replay_reason,
                 len(payload.messages),
                 len(session.pending) if session is not None else 0,
@@ -3612,7 +4103,11 @@ def create_openai_router(
                 )
             # 整段重放时的字符/token 比例可以回填。
             # 按 request_id 记，避免并发分支把各自的字符数/用量配错对。
-            _LAST_RENDER[request_id] = (len(prompt), "replay")
+            # 带历史新建上下文时提示词只是一条新消息，比例不能回填。
+            _LAST_RENDER[request_id] = (
+                len(prompt),
+                "carry" if carry is not None else "replay",
+            )
             if len(_LAST_RENDER) > 512:
                 _LAST_RENDER.clear()
 
@@ -3790,8 +4285,16 @@ def create_openai_router(
                             histories=list(last.histories),
                             auto_results=list(last.auto_results),
                             after_compaction=last.after_compaction,
+                            family=conversation_family,
+                            model=model_key,
                         )
                     )
+                    if carry is not None:
+                        # 旧上下文的历史已经带进新上下文，这段对话之后都从新上下文
+                        # 走；旧上下文缺少之后的对话，不能再被续接。
+                        native_store.clear(
+                            carry[0].conversation_key, carry[0].conversation_id
+                        )
                 else:
                     native_store.clear(conversation_key, last.conversation_id)
 
@@ -4114,8 +4617,19 @@ def create_openai_router(
             or request.headers.get("x-client-name", "").strip()
             or "api"
         )
+        if getattr(config, "auto_update", False):
+            # 自动更新要等到没有请求在处理时才重启：记下最近一次收到请求的时刻
+            try:
+                db.set_setting(
+                    update_service.LAST_REQUEST_KEY, json.dumps(time.time())
+                )
+            except Exception:
+                logger.debug("failed to note request time", exc_info=True)
         first_token_ms = 0
         conversation_key, explicit_key, explicit_session_id = _conversation_key(
+            payload, request, auth.key_id or auth.name
+        )
+        conversation_family = _conversation_family(
             payload, request, auth.key_id or auth.name
         )
         image_key = _image_scope(conversation_key, explicit_key, client_ip)
@@ -4453,6 +4967,7 @@ def create_openai_router(
                                 effective_effort,
                                 request_id,
                                 protocol="v5" if prefer_v5 else "v3",
+                                conversation_family=conversation_family,
                             )
                         except native_agent.NativeUnavailable as v5_exc:
                             if not prefer_v5:
@@ -4593,9 +5108,78 @@ def create_openai_router(
                         max_tokens=_int_limit(
                             payload.max_tokens or payload.max_completion_tokens
                         ),
+                        stream_tool_args=bool(
+                            getattr(config, "native_v5_stream_args", True)
+                        ),
                     )
 
                 translator = build_translator()
+
+                def charge_failed_request() -> None:
+                    """失败或被中断的请求：上游已经生成的部分同样消耗了积分。
+
+                    账单只结算成功的请求，这部分消耗以前没有记到任何账号上，
+                    两次积分校准之间本地余额就会偏高。这里按本地估算把它记进
+                    账号的「已花」，余额闸值才能及时算进去；不请求上游。
+                    要在用量记录写入之后调用。
+                    """
+
+                    try:
+                        usage = (
+                            translator.usage
+                            if isinstance(translator.usage, Mapping)
+                            else {}
+                        )
+                        produced = (
+                            bool(usage)
+                            or bool(translator.emitted_reasoning)
+                            or bool(translator.emitted_content)
+                            or bool(translator.calls)
+                        )
+                        # 还没开始生成就失败的请求（例如额度不足）没有消耗，不记
+                        if not produced:
+                            return
+                        prompt = int(usage.get("prompt_tokens") or 0)
+                        if prompt <= 0:
+                            # 没拿到用量时，按这个账号最近成功请求的平均输入估算
+                            with api_keys.db.read() as conn:
+                                row = conn.execute(
+                                    "SELECT AVG(prompt_tokens) AS avg_prompt FROM ("
+                                    "SELECT prompt_tokens FROM usage_events WHERE account_id = ? "
+                                    "AND status = 200 AND prompt_tokens > 0 ORDER BY id DESC LIMIT 20)",
+                                    (record.id,),
+                                ).fetchone()
+                            prompt = int(row["avg_prompt"] or 0) if row else 0
+                        completion = int(usage.get("completion_tokens") or 0) or (
+                            len(translator.reasoning.text or "")
+                            + len(translator.visible or "")
+                        ) // 4
+                        cached, credits = api_keys.estimate_credits(
+                            record.id,
+                            prompt,
+                            model=payload.model,
+                            completion_tokens=completion,
+                        )
+                        if credits > 0:
+                            api_keys.attach_billing(
+                                request_id,
+                                cached_tokens=cached,
+                                credits=credits,
+                                estimated=True,
+                            )
+                            logger.info(
+                                "estimated credits for an interrupted request: account=%s "
+                                "request=%s credits=%.2f",
+                                record.id,
+                                request_id,
+                                credits,
+                            )
+                    except Exception:
+                        logger.debug(
+                            "failed to estimate credits for an interrupted request",
+                            exc_info=True,
+                        )
+
                 trae_meta = {
                     "endpoint": resolved.get("endpoint"),
                     "channel": resolved.get("channel") or resolved.get("endpoint"),
@@ -4638,19 +5222,25 @@ def create_openai_router(
                         new_stream, new_turn = await _open_native(
                             record,
                             secrets,
-                            device,
-                            resolved,
-                            payload,
-                            conversation_key,
-                            image_key,
-                            effective_effort,
-                            request_id,
-                            protocol=(
-                                "v5"
-                                if getattr(native_turn, "protocol", "v3")
-                                == "v5"
-                                else "v3"
+                        device,
+                        resolved,
+                        payload,
+                        conversation_key,
+                        image_key,
+                        effective_effort,
+                        request_id,
+                        protocol=(
+                            "v5"
+                            if getattr(native_turn, "protocol", "v3")
+                            == "v5"
+                            else "v3"
+                        ),
+                            # 上一轮的工具调用被服务端拒绝时，提醒模型改走两步调用
+                            retry_note=native_v5.retry_rule(
+                                getattr(native_turn, "rejected_tool_names", None)
                             ),
+                            conversation_family=conversation_family,
+                            rebuild=True,
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(
@@ -4730,6 +5320,7 @@ def create_openai_router(
                             started=started,
                             error=str(exc),
                         )
+                        charge_failed_request()
                         raise HTTPException(
                             status_code=exc.status_code, detail=str(exc)
                         ) from exc
@@ -4756,11 +5347,21 @@ def create_openai_router(
                         truncated=translator.dropped_truncated_call,
                     )
                     if native_used and native_turn is not None:
-                        # 原生工具链：每轮按会话基线差记账，后台结算
+                        # 原生工具链：每轮按会话基线差记账，后台结算。
+                        # V5 报给客户端的 prompt_tokens 是单轮上下文大小，记账
+                        # 要用上游实际计费的各轮输入之和。
                         await native_billing_tracker.after(
                             native_turn.usage_id,
                             request_id,
-                            int(
+                            getattr(native_turn, "billed_prompt_tokens", 0)
+                            or int(
+                                (result.get("usage") or {}).get("prompt_tokens")
+                                or 0
+                            ),
+                            reported_prompt=getattr(
+                                native_turn, "reported_prompt_tokens", 0
+                            )
+                            or int(
                                 (result.get("usage") or {}).get("prompt_tokens")
                                 or 0
                             ),
@@ -4961,12 +5562,28 @@ def create_openai_router(
                                 tool_calls=len(translator.calls),
                                 truncated=translator.dropped_truncated_call,
                             )
+                            if status_code != 200:
+                                charge_failed_request()
                             if native_used and native_turn is not None:
                                 if status_code == 200:
                                     await native_billing_tracker.after(
                                         native_turn.usage_id,
                                         request_id,
-                                        int(
+                                        getattr(
+                                            native_turn, "billed_prompt_tokens", 0
+                                        )
+                                        or int(
+                                            (translator.usage or {}).get(
+                                                "prompt_tokens"
+                                            )
+                                            or 0
+                                        ),
+                                        reported_prompt=getattr(
+                                            native_turn,
+                                            "reported_prompt_tokens",
+                                            0,
+                                        )
+                                        or int(
                                             (translator.usage or {}).get(
                                                 "prompt_tokens"
                                             )

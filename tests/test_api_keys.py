@@ -128,15 +128,39 @@ def test_daily_rollup_survives_event_pruning(tmp_path, monkeypatch) -> None:
     assert row["prompt_tokens"] == 60
 
     # 账单回查只补差额，重复回查不会重复计数
-    store.attach_billing("r5", cached_tokens=80, credits=1.5)
-    store.attach_billing("r5", cached_tokens=80, credits=1.5)
+    store.attach_billing("r5", cached_tokens=8, credits=1.5)
+    store.attach_billing("r5", cached_tokens=8, credits=1.5)
     with db.read() as conn:
         row = conn.execute("SELECT * FROM usage_daily").fetchone()
-    assert row["cached_tokens"] == 80
+    assert row["cached_tokens"] == 8
     assert round(float(row["credits"]), 4) == 1.5
     assert row["billed_count"] == 1
     assert row["billed_prompt"] == 10
-    assert row["billed_cached"] == 80
+    assert row["billed_cached"] == 8
+
+
+def test_attach_billing_clamps_cached_to_prompt(tmp_path) -> None:
+    """缓存命中不可能超过这条记录自己的输入，折算偏大时兜住。"""
+    db, store = make_store(tmp_path)
+    store.add_event(
+        request_id="r_clamp",
+        model="m",
+        status=200,
+        prompt_tokens=100,
+        completion_tokens=5,
+        total_tokens=105,
+    )
+    store.attach_billing("r_clamp", cached_tokens=190, credits=1.0)
+    with db.read() as conn:
+        row = conn.execute(
+            "SELECT cached_tokens FROM usage_events WHERE request_id = 'r_clamp'"
+        ).fetchone()
+        daily = conn.execute(
+            "SELECT cached_tokens, billed_cached FROM usage_daily"
+        ).fetchone()
+    assert row["cached_tokens"] == 100
+    assert daily["cached_tokens"] == 100
+    assert daily["billed_cached"] == 100
 
 
 def test_daily_rollup_backfills_existing_events(tmp_path) -> None:

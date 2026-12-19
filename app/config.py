@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import os
 import secrets
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -103,9 +104,25 @@ def _load_master_key(data_dir: Path) -> bytes:
         else:
             key = secrets.token_bytes(32)
             key_file.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="ascii") as fh:
-                fh.write(base64.urlsafe_b64encode(key).decode("ascii"))
+            try:
+                fd = os.open(
+                    str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+            except FileExistsError:
+                # 多 worker 首次启动时另一个进程刚建好文件：等它写完再读
+                raw_file = ""
+                for _ in range(50):
+                    try:
+                        raw_file = key_file.read_text("ascii").strip()
+                    except OSError:
+                        raw_file = ""
+                    if raw_file:
+                        break
+                    time.sleep(0.05)
+                key = _decode_key(raw_file)
+            else:
+                with os.fdopen(fd, "w", encoding="ascii") as fh:
+                    fh.write(base64.urlsafe_b64encode(key).decode("ascii"))
     if len(key) != 32:
         raise ValueError(f"master key must be 32 bytes, got {len(key)}")
     return key
@@ -122,6 +139,8 @@ class Config:
     admin_password: str = ""
     host: str = "127.0.0.1"
     port: int = 18792
+    # 进程数：1 = 单进程（默认，行为不变）；大于 1 时开启多 worker 分担 CPU
+    workers: int = 1
     session_ttl: int = 7 * 86400
     import_code_ttl: int = 600
     refresh_window: int = 86400
@@ -155,6 +174,15 @@ class Config:
     # 开启后工具优先走 V5 增量通道，约 900k token 内支持原生工具与续接，
     # 更高上下文或不可用时回退 V3。
     native_v5: bool = False
+    # V5：把大字符串工具参数（Write 的 content、Bash 的 command 等）边收边
+    # 下发给客户端，其余字段收齐后按 schema 规范化再补齐；关闭后退回一次性下发。
+    native_v5_stream_args: bool = True
+    # V5：工具结果和新的用户消息一起到达时（例如客户端中途插入的进度提醒），
+    # 在原上下文里续接并把消息一并带上，不再放弃上下文整段重放。
+    native_v5_followup_continue: bool = True
+    # V5：不得不新建上下文时（切换模型、换账号等），把已有会话的历史按结构
+    # 带进新上下文，而不是把整段对话压成文字重放。
+    native_v5_carry_history: bool = True
     # 原生 agent 通道单账号的最小发起间隔。默认不等待：真实客户端没有这个
     # 间隔，实测约 2900 次原生请求从未触发上游 4011 突发限流；真撞上了由
     # native_retries 重试兜底，而不是让所有请求提前排队。需要保守时可调大。
@@ -200,6 +228,11 @@ class Config:
     max_request_bytes: int = 64 * 1024 * 1024
     # 容器部署时关闭自更新：替换的是容器层，重启即丢，应改用镜像升级
     disable_self_update: bool = False
+    # 自动更新：开启后，后台每小时检查一次 GitHub Release，发现允许范围内的新版本
+    # 就自动下载安装并重启（等到没有请求在处理时才做）。管理后台可以改并保存。
+    auto_update: bool = False
+    # 自动更新允许的范围：patch 只升补丁版本，minor 升补丁和小版本
+    auto_update_scope: str = "patch"
     # 每日自动签到：开关与当天的发起时刻（HH:MM）
     checkin_auto: bool = False
     checkin_auto_time: str = "09:00"
@@ -272,6 +305,7 @@ class Config:
             admin_password=_env("TRAE_MOUTH_ADMIN_PASSWORD"),
             host=_env("TRAE_MOUTH_HOST", "127.0.0.1"),
             port=_env_int("TRAE_MOUTH_PORT", 18792),
+            workers=max(1, _env_int("TRAE_MOUTH_WORKERS", 1)),
             session_ttl=_env_int("TRAE_MOUTH_SESSION_TTL", 7 * 86400),
             import_code_ttl=_env_int("TRAE_MOUTH_IMPORT_CODE_TTL", 600),
             refresh_window=_env_int("TRAE_MOUTH_REFRESH_WINDOW", 86400),
@@ -294,6 +328,15 @@ class Config:
             models_list_work=_env_bool("TRAE_MOUTH_MODELS_WORK", False),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),
             native_v5=_env_bool("TRAE_MOUTH_NATIVE_V5", False),
+            native_v5_stream_args=_env_bool(
+                "TRAE_MOUTH_NATIVE_V5_STREAM_ARGS", True
+            ),
+            native_v5_followup_continue=_env_bool(
+                "TRAE_MOUTH_NATIVE_V5_FOLLOWUP_CONTINUE", True
+            ),
+            native_v5_carry_history=_env_bool(
+                "TRAE_MOUTH_NATIVE_V5_CARRY_HISTORY", True
+            ),
             native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
             native_retries=_env_int("TRAE_MOUTH_NATIVE_RETRIES", 3),
             native_early_tool_header=_env_bool(
@@ -339,6 +382,8 @@ class Config:
             disable_self_update=_env_bool(
                 "TRAE_MOUTH_DISABLE_SELF_UPDATE", False
             ),
+            auto_update=_env_bool("TRAE_MOUTH_AUTO_UPDATE", False),
+            auto_update_scope=_env("TRAE_MOUTH_AUTO_UPDATE_SCOPE", "patch"),
             max_request_bytes=_env_int(
                 "TRAE_MOUTH_MAX_REQUEST_BYTES", 64 * 1024 * 1024
             ),

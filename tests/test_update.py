@@ -298,7 +298,7 @@ def test_apply_update_starts_in_background(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         update,
         "check_update",
-        lambda current, force=False: {
+        lambda current, force=False, scope="all": {
             "available": True,
             "latest": "v9.9.9",
             "notes": "### 新增\n- 新功能",
@@ -457,7 +457,7 @@ def test_update_endpoints_track_background_job(config, monkeypatch) -> None:
     monkeypatch.setattr(
         update,
         "check_update",
-        lambda current, force=False: {"available": True, "latest": "v9.9.9"},
+        lambda current, force=False, scope="all": {"available": True, "latest": "v9.9.9"},
     )
     monkeypatch.setattr(update, "_run", lambda *args: release.wait(5))
     client = TestClient(create_app(config))
@@ -766,3 +766,232 @@ def test_systemd_detection_needs_systemd_as_parent(monkeypatch) -> None:
     assert update_apply._under_systemd(777) is True
 
     assert update_apply._under_systemd(0) is False
+
+
+def test_update_scope_only_allows_selected_versions() -> None:
+    assert update.in_scope("1.6.1", "1.6.2", "patch")
+    assert not update.in_scope("1.6.1", "1.7.0", "patch")
+    assert update.in_scope("1.6.1", "1.7.0", "minor")
+    assert not update.in_scope("1.6.1", "2.0.0", "minor")
+    assert update.in_scope("1.6.1", "2.0.0", "all")
+    # 无法识别的范围按「补丁和小版本」处理
+    assert update.update_scope("whatever") == "minor"
+    assert not update.in_scope("1.6.1", "2.0.0", "")
+
+
+def _release(tag: str, prerelease: bool = False) -> dict:
+    return {
+        "tag_name": tag,
+        "body": f"notes {tag}",
+        "html_url": f"https://example.com/{tag}",
+        "draft": False,
+        "prerelease": prerelease,
+        "assets": [
+            {"name": "a.zip", "browser_download_url": f"https://example.com/{tag}.zip"},
+            {
+                "name": "a.zip.sha256",
+                "browser_download_url": f"https://example.com/{tag}.zip.sha256",
+            },
+        ],
+    }
+
+
+def _fake_github(monkeypatch, latest: dict, releases: list | None = None) -> list[str]:
+    calls: list[str] = []
+
+    class FakeResponse:
+        def __init__(self, data: Any) -> None:
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> Any:
+            return self._data
+
+    class FakeClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> bool:
+            return False
+
+        def get(self, url: str) -> FakeResponse:
+            calls.append(url)
+            if url.endswith("/releases/latest"):
+                return FakeResponse(latest)
+            return FakeResponse(releases or [])
+
+    monkeypatch.setenv("TRAE_MOUTH_UPDATE_REPO", "owner/repo")
+    monkeypatch.setattr(update.httpx, "Client", FakeClient)
+    monkeypatch.setattr(update, "_cache", {"at": 0.0, "data": None})
+    return calls
+
+
+def test_check_update_picks_newest_release_inside_scope(monkeypatch) -> None:
+    latest = _release("v2.0.0")
+    # 列表故意不按版本号排序，并混进一个预发布版本
+    releases = [
+        _release("v1.6.2"),
+        _release("v2.1.0-rc", prerelease=True),
+        _release("v1.7.0"),
+        _release("v1.7.1"),
+        _release("v1.6.1"),
+        latest,
+    ]
+    calls = _fake_github(monkeypatch, latest, releases)
+
+    minor = update.check_update("1.6.1", force=True, scope="minor")
+    assert minor["latest"] == "v1.7.1"
+    assert minor["available"] is True
+    assert minor["latest_any"] == "v2.0.0"
+    assert minor["scope"] == "minor"
+    assert minor["zip_url"].endswith("v1.7.1.zip")
+    assert minor["notes"] == "notes v1.7.1"
+    # 最新版本不在范围内时才去查发布列表
+    assert len(calls) == 2
+    assert calls[0].endswith("/releases/latest")
+    assert calls[1].endswith("/releases?per_page=30")
+
+    patch = update.check_update("1.6.1", force=True, scope="patch")
+    assert patch["latest"] == "v1.6.2"
+    assert patch["latest_any"] == "v2.0.0"
+
+    everything = update.check_update("1.6.1", force=True, scope="all")
+    assert everything["latest"] == "v2.0.0"
+    assert everything["scope"] == "all"
+    # 不限制范围时和以前一样，只请求最新版本
+    assert calls[-1].endswith("/releases/latest")
+
+
+def test_check_update_reports_when_nothing_is_in_scope(monkeypatch) -> None:
+    calls = _fake_github(
+        monkeypatch, _release("v2.0.0"), [_release("v2.0.0"), _release("v1.6.1")]
+    )
+    result = update.check_update("1.6.1", force=True, scope="minor")
+    assert result["ok"] is True
+    assert result["available"] is False
+    assert result["latest"] == ""
+    assert result["latest_any"] == "v2.0.0"
+
+    # 范围换了就不能沿用上一次的缓存
+    calls.clear()
+    update.check_update("1.6.1", scope="minor")
+    assert calls == []
+    update.check_update("1.6.1", scope="all")
+    assert len(calls) == 1
+    assert update._cache["data"]["latest"] == "v2.0.0"
+
+
+def test_apply_update_respects_scope(tmp_path, monkeypatch) -> None:
+    config = SimpleNamespace(data_dir=tmp_path)
+    seen: dict[str, str] = {}
+
+    def fake_check(current, *, force=False, scope="all"):
+        seen["scope"] = scope
+        return {
+            "available": False,
+            "latest": "",
+            "latest_any": "v2.0.0",
+            "scope": scope,
+        }
+
+    monkeypatch.setattr(update, "check_update", fake_check)
+    # 前面的用例会把「正在更新」的标记留成真，这里从空闲状态开始
+    update._applying = False
+    result = update.apply_update(config, "1.6.1", scope="minor")
+    assert seen["scope"] == "minor"
+    assert result["ok"] is False
+    assert result["error"] == "no_update"
+    assert result["latest_any"] == "v2.0.0"
+
+
+def test_auto_update_settings_are_saved(config) -> None:
+    import httpx
+
+    app = create_app(
+        config,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, text="unexpected request")
+        ),
+    )
+    with TestClient(app) as client:
+        headers = setup_admin(client)
+        patched = client.patch(
+            "/admin/api/settings",
+            json={"values": {"auto_update": True, "auto_update_scope": "minor"}},
+            headers=headers,
+        )
+        assert patched.status_code == 200, patched.text
+        assert config.auto_update is True
+        assert config.auto_update_scope == "minor"
+        assert app.state.db.get_setting("config:auto_update") == "true"
+        assert app.state.db.get_setting("config:auto_update_scope") == '"minor"'
+
+        # 自动更新不升大版本：大版本留给「一键更新」手动确认
+        invalid = client.patch(
+            "/admin/api/settings",
+            json={"values": {"auto_update_scope": "all"}},
+            headers=headers,
+        )
+        assert invalid.status_code == 400
+        assert config.auto_update_scope == "minor"
+
+
+def test_auto_update_waits_until_no_request_is_in_flight(tmp_path, monkeypatch) -> None:
+    from app.db import Database
+
+    db = Database(tmp_path / "auto.db")
+    db.migrate()
+    config = SimpleNamespace(data_dir=tmp_path, auto_update_scope="minor")
+    applied: list[str] = []
+
+    monkeypatch.setattr(
+        update,
+        "check_update",
+        lambda current, **kwargs: {"available": True, "latest": "v1.7.0"},
+    )
+    monkeypatch.setattr(
+        update,
+        "apply_update",
+        lambda config, current, scope="all": applied.append(scope) or {"ok": True},
+    )
+
+    # 有请求正在处理：先不更新
+    now = int(time.time())
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO account_inflight(account_id, owner_pid, created_at, expires_at) "
+            "VALUES ('a1', 1, ?, ?)",
+            (now, now + 60),
+        )
+    assert update.auto_update_once(config, db, "1.6.1")[0] == "postponed"
+    assert applied == []
+
+    # 刚收到过请求：也先不更新
+    with db.tx() as conn:
+        conn.execute("DELETE FROM account_inflight")
+    db.set_setting(update.LAST_REQUEST_KEY, json.dumps(time.time() - 10))
+    assert update.auto_update_once(config, db, "1.6.1")[0] == "postponed"
+
+    # 安静了足够久才安装，并且只装允许范围内的版本
+    db.set_setting(
+        update.LAST_REQUEST_KEY,
+        json.dumps(time.time() - update.AUTO_UPDATE_IDLE_SECONDS - 5),
+    )
+    status, idle, latest = update.auto_update_once(config, db, "1.6.1")
+    assert (status, latest) == ("started", "v1.7.0")
+    assert idle >= update.AUTO_UPDATE_IDLE_SECONDS
+    assert applied == ["minor"]
+
+
+def test_auto_update_runs_only_when_enabled(config) -> None:
+    """关闭时后台只检查不安装；范围无法识别时按「仅补丁」处理。"""
+
+    assert config.auto_update is False
+    assert config.auto_update_scope == "patch"
+    assert update.update_scope("all") == "all"
+    assert "all" not in update.AUTO_UPDATE_SCOPES

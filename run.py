@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 _WORKSPACE_CACHE = Path(__file__).resolve().parent.parent / "cache"
@@ -151,9 +152,50 @@ def main() -> None:
 
     # 必须在回滚检查之后再导入：回滚后加载的才是还原出来的旧代码
     from app.config import Config
-    from app.main import create_app
+    from app import runtime
 
     config = Config.load()
+    # 每次启动生成新的实例标识，供管理台判断重启是否完成
+    os.environ["TRAE_MOUTH_BOOT_ID"] = uuid.uuid4().hex
+    os.environ["TRAE_MOUTH_MASTER_PID"] = str(os.getpid())
+    os.environ.pop("TRAE_MOUTH_MULTI_WORKER", None)
+    workers = max(1, int(getattr(config, "workers", 1) or 1))
+    if workers > 1:
+        # 多 worker：主进程持有单实例锁，worker 由 uvicorn 拉起并共享端口与数据库
+        try:
+            lock_fd = runtime.acquire_instance_lock(
+                config.data_dir / "trae_mouth.lock"
+            )
+        except RuntimeError as exc:
+            print(f"[startup] {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(1) from exc
+        from app.db import Database
+        from app.media_gen import MediaStore
+
+        db = Database(config.db_path)
+        db.migrate()
+        try:
+            MediaStore(db).fail_stale()
+        except Exception:
+            pass
+        os.environ["TRAE_MOUTH_MULTI_WORKER"] = "1"
+        try:
+            uvicorn.run(
+                "app.main:create_app",
+                factory=True,
+                host=config.host,
+                port=config.port,
+                log_level=config.log_level.lower(),
+                access_log=False,
+                workers=workers,
+                timeout_graceful_shutdown=30,
+            )
+        finally:
+            runtime.release_instance_lock(lock_fd)
+        return
+
+    from app.main import create_app
+
     app = create_app(config)
     uvicorn.run(
         app,
@@ -161,6 +203,7 @@ def main() -> None:
         port=config.port,
         log_level=config.log_level.lower(),
         access_log=False,
+        timeout_graceful_shutdown=30,
     )
 
 

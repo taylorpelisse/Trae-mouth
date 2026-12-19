@@ -7,6 +7,7 @@ from typing import Optional
 
 import httpx
 
+from .. import runtime
 from ..security import now_ts
 from . import oauth
 from .models import TokenBundle, generate_keypair, normalize_device
@@ -53,8 +54,11 @@ class TokenRefresher:
         ide_version: str = "3.4.30",
         ide_version_code: str = "20261216",
         use_device_info: bool = True,
+        shared: bool = False,
     ) -> None:
         self.store = store
+        # shared=True 时同一账号的刷新锁同时走 SQLite，避免多个 worker 并发刷新
+        self._shared = bool(shared)
         self.refresh_window = max(60, int(refresh_window))
         self.interval = max(30, int(interval))
         self.transport = transport
@@ -123,6 +127,18 @@ class TokenRefresher:
         acquired = lock.acquire(timeout=45)
         if not acquired:
             return RefreshResult(account_id, False, message="refresh already running")
+        lease = ""
+        if self._shared:
+            name = f"refresh:{account_id}"
+            owner = runtime.owner_id(f"refresh-{account_id}:")
+            if not runtime.acquire_lock_wait(
+                self.store.db, name, owner, ttl=120.0, timeout=45.0
+            ):
+                lock.release()
+                return RefreshResult(
+                    account_id, False, message="refresh already running"
+                )
+            lease = owner
         try:
             # Re-read after acquiring: another worker may have refreshed already.
             record = self.store.get(account_id)
@@ -277,6 +293,8 @@ class TokenRefresher:
                 account_id, True, message="refreshed", endpoint=endpoint
             )
         finally:
+            if lease:
+                runtime.release_lock(self.store.db, f"refresh:{account_id}", lease)
             lock.release()
 
     def due_accounts(self) -> list[AccountRecord]:

@@ -141,11 +141,17 @@ class AdminStore:
 
 
 class LoginLimiter:
-    """Simple in-process failure counter to slow down brute force attempts."""
+    """Failure counter to slow down brute force attempts.
 
-    def __init__(self, limit: int = 5, window: int = 300) -> None:
+    多 worker 模式传入 db 时失败记录落在 login_failures 表，各 worker 共享阈值。
+    """
+
+    def __init__(
+        self, limit: int = 5, window: int = 300, db: Optional[Database] = None
+    ) -> None:
         self.limit = limit
         self.window = window
+        self.db = db
         self._failures: dict[str, deque[float]] = defaultdict(deque)
 
     def _trim(self, key: str, now: float) -> deque[float]:
@@ -156,13 +162,47 @@ class LoginLimiter:
 
     def allow(self, key: str) -> bool:
         now = time.time()
+        if self.db is not None:
+            try:
+                with self.db.read() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM login_failures "
+                        "WHERE key = ? AND at > ?",
+                        (key, now - self.window),
+                    ).fetchone()
+                return int(row["n"] or 0) < self.limit if row else True
+            except Exception:
+                pass
         bucket = self._trim(key, now)
         return len(bucket) < self.limit
 
     def fail(self, key: str) -> None:
         now = time.time()
+        if self.db is not None:
+            try:
+                with self.db.tx() as conn:
+                    conn.execute(
+                        "INSERT INTO login_failures(key, at) VALUES(?,?)",
+                        (key, now),
+                    )
+                    conn.execute(
+                        "DELETE FROM login_failures WHERE at <= ?",
+                        (now - self.window,),
+                    )
+                return
+            except Exception:
+                pass
         bucket = self._trim(key, now)
         bucket.append(now)
 
     def reset(self, key: str) -> None:
+        if self.db is not None:
+            try:
+                with self.db.tx() as conn:
+                    conn.execute(
+                        "DELETE FROM login_failures WHERE key = ?", (key,)
+                    )
+                return
+            except Exception:
+                pass
         self._failures.pop(key, None)

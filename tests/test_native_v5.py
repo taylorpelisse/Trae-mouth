@@ -135,9 +135,168 @@ def test_v5_tool_protocol_rule_is_appended_once() -> None:
     assert native_v5.prompt_with_tool_rules("plain", []) == "plain"
     once = native_v5.prompt_with_tool_rules("plain", entry)
     assert once.startswith("plain")
-    assert "V5 Tool Calling Protocol" in once
-    assert "Never directly emit a client tool call" in once
+    assert "[Tool use in this session]" in once
+    # 规则给出正面步骤和示例；只强调「不要用裸名字」的旧写法会让模型照着
+    # 提示词末尾出现的工具名直接调用。
+    assert "ToolSearch" in once and "DeferExecuteTool" in once
+    assert "Never directly emit a client tool call" not in once
     assert native_v5.prompt_with_tool_rules(once, entry) == once
+
+
+def test_retry_rule_lists_rejected_tools() -> None:
+    assert native_v5.retry_rule([]) == ""
+    assert native_v5.retry_rule(None) == ""
+    rule = native_v5.retry_rule(["Bash", "Read", "Bash"])
+    assert native_v5.REJECTED_CALL_MARK in rule
+    assert "Bash, Read" in rule
+    assert "ToolSearch" in rule and "DeferExecuteTool" in rule
+
+
+def test_adapt_v5_records_rejected_direct_tool_calls(monkeypatch) -> None:
+    """模型直接按工具名调用：服务端不下发调用，只在历史里留下拒绝结果。"""
+    rejected = (
+        '{"raw_messages":[{"role":"tool","content":[{"type":"text","text":"error: '
+        "\\n\\nTool's name %s is not available in given tool list. Can model try "
+        'again with the right toolcall?"}]}],"mode":"Raw"}'
+    )
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        yield {"event": "reasoning_delta", "data": {"delta": "let me read the file"}}
+        yield {
+            "event": "history",
+            "data": {"history": {"history_id": "h1", "source": "llm_default", "messages": "{}"}},
+        }
+        for index, name in enumerate(("Read", "Bash", "Read")):
+            yield {
+                "event": "history",
+                "data": {"history": {
+                    "history_id": "h%d" % (index + 2), "source": name,
+                    "messages": rejected % name,
+                }},
+            }
+        yield {"event": "token_usage", "data": {"prompt_tokens": 20, "completion_tokens": 5}}
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "tool_calls"},
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    turn = native_agent.NativeTurn(conversation_id="c1", protocol="v5", user_message_id="m1")
+    events = _collect(native_v5.adapt_v5(object(), "t", "u", None, turn, {}, {}))
+
+    assert turn.rejected_tool_names == ["Read", "Bash"]
+    assert not any(item["event"].startswith("tool_call") for item in events)
+    assert events[-1] == {"event": "done", "data": {"finish_reason": "tool_calls"}}
+
+
+def test_v5_route_rebuild_reminds_after_rejected_direct_calls(
+    config, monkeypatch
+) -> None:
+    """直接调用被拒绝后，同一请求内重建的那一轮要带上针对性提醒。"""
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.upstream import native_billing
+    from tests.test_openai_api import auth, prepare
+
+    class FakeTracker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def before(self, *args, **kwargs):
+            return None
+
+        async def after(self, *args, **kwargs):
+            return None
+
+        async def drop(self, *args, **kwargs):
+            return None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(native_billing, "NativeBillingTracker", FakeTracker)
+    config.api_key = "test-key"
+    config.native_tools = True
+    config.native_v5 = True
+    app = create_app(
+        config,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, text="unexpected request")
+        ),
+    )
+    prompts: list[str] = []
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        prompts.append(body["input"]["user_message"]["messages"][0]["text_content"])
+        yield {"event": "context_config", "data": {"context_id": "ctx-1"}}
+        if len(prompts) == 1:
+            yield {"event": "reasoning_delta", "data": {"delta": "let me read it"}}
+            yield {
+                "event": "history",
+                "data": {"history": {
+                    "history_id": "h1", "source": "Read",
+                    "messages": "Tool's name Read is not available in given tool list",
+                }},
+            }
+            yield {
+                "event": "request_completion",
+                "data": {"status": "completed", "finish_reason": "tool_calls"},
+            }
+            return
+        yield {
+            "event": "tool_call_delta",
+            "data": {
+                "index": 0,
+                "tool_call_id": "call_weather",
+                "tool_name": "DeferExecuteTool",
+                "arguments_delta": '{"toolName":"mcp_local_get_weather","params":{"city":"Paris"}}',
+                "execution_target": "harness",
+            },
+        }
+        yield {"event": "tool_call_done", "data": {"tool_call_id": "call_weather"}}
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "tool_calls"},
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    with TestClient(app) as client:
+        prepare(app, client)
+        response = client.post(
+            "/v1/chat/completions",
+            headers=auth(config),
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "weather in Paris?"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert len(prompts) == 2
+    assert "[Tool use in this session]" in prompts[0]
+    assert native_v5.REJECTED_CALL_MARK not in prompts[0]
+    assert native_v5.REJECTED_CALL_MARK in prompts[1]
+    assert "rejected, so nothing was executed: Read." in prompts[1]
+    call = response.json()["choices"][0]["message"]["tool_calls"][0]
+    assert call["function"]["name"] == "get_weather"
 
 
 def test_native_v5_disabled_by_default() -> None:
@@ -711,11 +870,11 @@ def test_v5_resume_body_reapplies_tool_protocol_rule() -> None:
     )
     text = body["input"]["user_message"]["messages"][0]["text_content"]
     assert text.startswith("继续")
-    assert "V5 Tool Calling Protocol" in text
+    assert "[Tool use in this session]" in text
     assert "DeferExecuteTool" in text
     # 没有工具时不追加协议约束
     plain = native_v5.build_resume_body(turn, prompt="继续")
-    assert "V5 Tool Calling Protocol" not in plain["input"]["user_message"]["messages"][0]["text_content"]
+    assert "[Tool use in this session]" not in plain["input"]["user_message"]["messages"][0]["text_content"]
     fresh = native_v5.build_new_body(
         {"config_name": "m"}, [], prompt="hi", turn=turn
     )
@@ -1020,6 +1179,381 @@ def test_adapt_v5_cloud_and_client_calls_store_cloud_result(monkeypatch) -> None
     assert events[-1]["event"] == "turn_completion"
 
 
+def test_adapt_v5_usage_reports_context_size_and_keeps_billed_sum(
+    monkeypatch,
+) -> None:
+    """ToolSearch 让同一请求跑两个 generate：上下文不能按两份报给客户端。"""
+    calls = []
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        calls.append(1)
+        yield {
+            "event": "token_usage",
+            "data": {
+                "prompt_tokens": 100 if len(calls) == 1 else 104,
+                "completion_tokens": 10 if len(calls) == 1 else 6,
+                "total_tokens": 110,
+                "cache_read_input_tokens": 60,
+            },
+        }
+        if len(calls) == 1:
+            yield {
+                "event": "tool_call_delta",
+                "data": {
+                    "index": 0,
+                    "tool_call_id": "call_search",
+                    "tool_name": "ToolSearch",
+                    "arguments_delta": '{"queries":["weather"]}',
+                    "execution_target": "cloud",
+                },
+            }
+        else:
+            yield {
+                "event": "tool_call_delta",
+                "data": {
+                    "index": 1,
+                    "tool_call_id": "call_weather",
+                    "tool_name": "DeferExecuteTool",
+                    "arguments_delta": '{"toolName":"mcp_local_get_weather","params":{"city":"Paris"}}',
+                    "execution_target": "harness",
+                },
+            }
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "tool_calls"},
+        }
+
+    async def fake_invoke(config, token, user_id, device, body, **kwargs):
+        return {
+            "code": 0,
+            "tool_result": {
+                "tool_call_id": body["tool_call_id"],
+                "tool_name": body["tool_name"],
+                "status": "success",
+                "content": "Found 1 tool",
+            },
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    monkeypatch.setattr(native_v5, "invoke_v5", fake_invoke)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1", agent_run_id="r1", protocol="v5", user_message_id="m1"
+    )
+    body = {
+        "history_id_list": [],
+        "input": {"user_message": {"messages": [{"type": "text", "text_content": "hi"}]}},
+        "run_context": {},
+    }
+    events = _collect(
+        native_v5.adapt_v5(
+            object(), "t", "u", None, turn, body, {"mcp_local_get_weather": "get_weather"}
+        )
+    )
+
+    assert len(calls) == 2
+    usage = next(item for item in events if item["event"] == "token_usage")
+    assert usage["data"]["usage"] == {
+        "prompt_tokens": 104,
+        "cache_read_input_tokens": 60,
+        "completion_tokens": 16,
+        "total_tokens": 120,
+    }
+    # 记账仍按上游实际计费的两轮输入
+    assert turn.billed_prompt_tokens == 204
+
+
+def test_adapt_v5_single_round_usage_is_unchanged(monkeypatch) -> None:
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        yield {"event": "output_text_delta", "data": {"delta": "ok"}}
+        yield {
+            "event": "token_usage",
+            "data": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105},
+        }
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "stop"},
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    turn = native_agent.NativeTurn(conversation_id="c1", protocol="v5", user_message_id="m1")
+    events = _collect(native_v5.adapt_v5(object(), "t", "u", None, turn, {}, {}))
+
+    assert [item["event"] for item in events] == [
+        "text_delta",
+        "token_usage",
+        "done",
+    ]
+    assert events[1]["data"]["usage"] == {
+        "prompt_tokens": 100,
+        "completion_tokens": 5,
+        "total_tokens": 105,
+    }
+    assert turn.billed_prompt_tokens == 100
+
+
+def test_v5_route_reports_context_usage_and_bills_each_round(
+    config, monkeypatch
+) -> None:
+    """客户端拿到单轮上下文大小，账单分摊拿到各轮输入之和。"""
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.upstream import native_billing
+    from tests.test_openai_api import auth, prepare
+
+    billed: list[int] = []
+
+    class FakeTracker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def before(self, *args, **kwargs):
+            return None
+
+        async def after(self, usage_id, request_id, prompt_tokens, reported_prompt=0):
+            billed.append((int(prompt_tokens), int(reported_prompt)))
+
+        async def drop(self, *args, **kwargs):
+            return None
+
+        async def close(self):
+            return None
+
+    # 路由在建应用时创建记账器，替换类而不是实例
+    monkeypatch.setattr(native_billing, "NativeBillingTracker", FakeTracker)
+    config.api_key = "test-key"
+    config.native_tools = True
+    config.native_v5 = True
+    app = create_app(
+        config,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, text="unexpected request")
+        ),
+    )
+    rounds = []
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        rounds.append(1)
+        yield {"event": "context_config", "data": {"context_id": "ctx-1"}}
+        yield {
+            "event": "token_usage",
+            "data": {
+                "prompt_tokens": 100 if len(rounds) == 1 else 104,
+                "completion_tokens": 10 if len(rounds) == 1 else 6,
+                "total_tokens": 110,
+            },
+        }
+        if len(rounds) == 1:
+            yield {
+                "event": "tool_call_delta",
+                "data": {
+                    "index": 0,
+                    "tool_call_id": "call_search",
+                    "tool_name": "ToolSearch",
+                    "arguments_delta": '{"queries":["weather"]}',
+                    "execution_target": "cloud",
+                },
+            }
+        else:
+            yield {
+                "event": "tool_call_delta",
+                "data": {
+                    "index": 1,
+                    "tool_call_id": "call_weather",
+                    "tool_name": "DeferExecuteTool",
+                    "arguments_delta": '{"toolName":"mcp_local_get_weather","params":{"city":"Paris"}}',
+                    "execution_target": "harness",
+                },
+            }
+        yield {
+            "event": "tool_call_done",
+            "data": {
+                "tool_call_id": "call_search" if len(rounds) == 1 else "call_weather"
+            },
+        }
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "tool_calls"},
+        }
+
+    async def fake_invoke(config, token, user_id, device, body, **kwargs):
+        return {
+            "code": 0,
+            "tool_result": {
+                "tool_call_id": body["tool_call_id"],
+                "tool_name": body["tool_name"],
+                "status": "success",
+                "content": "Found 1 tool",
+            },
+            "dynamic_tool_names": ["mcp_local_get_weather"],
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    monkeypatch.setattr(native_v5, "invoke_v5", fake_invoke)
+    with TestClient(app) as client:
+        prepare(app, client)
+        response = client.post(
+            "/v1/chat/completions",
+            headers=auth(config),
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "weather in Paris?"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.headers.get("X-Trae-Channel") == "v5"
+    assert len(rounds) == 2
+    usage = response.json()["usage"]
+    assert usage["prompt_tokens"] == 104
+    assert usage["completion_tokens"] == 16
+    assert usage["total_tokens"] == 120
+    # 积分分摊用两轮输入之和 204；缓存折算基数是写入用量记录的单轮 104
+    assert billed == [(204, 104)]
+
+
+def test_credits_exhausted_recognizes_business_codes() -> None:
+    """4008 和 1008 都按积分不足处理；其他业务码和恰好含这串数字的文本不算。"""
+    from app.api.openai_routes import _credits_exhausted
+    from app.upstream.ide_chat import UpstreamError
+
+    assert _credits_exhausted(UpstreamError("x", 502, code="4008"))
+    assert _credits_exhausted(UpstreamError("x", 502, code="1008"))
+    assert _credits_exhausted(UpstreamError("upstream error (code 1008)", 502))
+    assert _credits_exhausted(UpstreamError("code=1008; rejected", 502))
+    assert _credits_exhausted(UpstreamError("Your requests have exceeded the quota.", 502))
+    assert not _credits_exhausted(UpstreamError("rate limited", 502, code="4011"))
+    assert not _credits_exhausted(UpstreamError("prompt_chars=1008230", 502))
+    assert not _credits_exhausted(UpstreamError("code 10080", 502))
+
+
+def test_interrupted_request_charges_estimated_credits(config, monkeypatch) -> None:
+    """被中断的请求按本地估算扣积分；还没生成就失败的请求不扣。"""
+    import time
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.upstream import native_billing
+    from tests.test_openai_api import auth, prepare
+
+    class FakeTracker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def before(self, *args, **kwargs):
+            return None
+
+        async def after(self, *args, **kwargs):
+            return None
+
+        async def drop(self, *args, **kwargs):
+            return None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(native_billing, "NativeBillingTracker", FakeTracker)
+    config.api_key = "test-key"
+    config.native_tools = True
+    config.native_v5 = True
+    app = create_app(
+        config,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, text="unexpected request")
+        ),
+    )
+    mode = {"value": "interrupted"}
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        yield {"event": "context_config", "data": {"context_id": "ctx-1"}}
+        if mode["value"] == "interrupted":
+            yield {"event": "reasoning_delta", "data": {"delta": "thinking about the weather"}}
+            yield {
+                "event": "token_usage",
+                "data": {"prompt_tokens": 1000, "completion_tokens": 20},
+            }
+            yield {
+                "event": "error",
+                # 请求侧错误：不算账号故障，账号不会被冷却，下一次请求还能选到它
+                "data": {"code": 4001, "message": "param is invalid"},
+            }
+        else:
+            yield {"event": "error", "data": {"code": 4011, "message": "rate limited"}}
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    store = app.state.accounts
+    with TestClient(app) as client:
+        account_id = prepare(app, client)
+        now = int(time.time())
+        # 账号余额 500；一条真实账单作为单价依据：1000 个输入 token 记 1 积分
+        with store.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO credit_balance(account_id, balance, spent, updated_at) VALUES(?,?,0,?)",
+                (account_id, 500.0, now),
+            )
+            conn.execute(
+                "INSERT INTO usage_events(request_id, account_id, model, status, prompt_tokens, "
+                "completion_tokens, credits, billing_ok, billing_type, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("seed-price", account_id, "ide-test-model", 200, 1000, 10, 1.0, 1, "bill", now),
+            )
+        body = {
+            "model": "ide-test-model",
+            "messages": [{"role": "user", "content": "weather in Paris?"}],
+            "stream": True,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_weather", "parameters": {"type": "object"}},
+                }
+            ],
+        }
+
+        interrupted = client.post("/v1/chat/completions", headers=auth(config), json=body)
+        assert interrupted.status_code == 200, interrupted.text
+        assert '"upstream_error"' in interrupted.text
+
+        mode["value"] = "no-output"
+        early = client.post("/v1/chat/completions", headers=auth(config), json=body)
+        assert early.status_code == 502, early.text
+
+        with store.db.read() as conn:
+            rows = conn.execute(
+                "SELECT status, credits, billing_type FROM usage_events "
+                "WHERE request_id LIKE 'req_%' ORDER BY id"
+            ).fetchall()
+        balance = store.account_credit_balance(account_id)
+
+    assert [(row["status"], float(row["credits"]), row["billing_type"]) for row in rows] == [
+        (502, 1.0, "estimated"),
+        (502, 0.0, "unknown"),
+    ]
+    assert balance == 499.0
+
+
 def test_invoke_v5_full_response_and_rebuild_context(monkeypatch) -> None:
     import httpx
 
@@ -1179,3 +1713,256 @@ def test_compact_v5_collects_updates(monkeypatch) -> None:
         )
     )
     assert updates == [{"history_id": "h1", "summary": "{}", "token_usage": 10}]
+
+
+def _streamed_args(chunks) -> str:
+    parts: list[str] = []
+    for chunk in chunks:
+        if not chunk.startswith("data: ") or "[DONE]" in chunk:
+            continue
+        payload = json.loads(chunk[6:])
+        delta = payload["choices"][0]["delta"]
+        for call in delta.get("tool_calls") or []:
+            parts.append(call.get("function", {}).get("arguments") or "")
+    return "".join(parts)
+
+
+def test_translator_streams_string_params_and_normalizes_rest() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "file_path": {"type": "string"},
+            "content": {"type": "string"},
+            "limit": {"type": "integer"},
+            "flag": {"type": "boolean"},
+        },
+        "required": ["file_path", "content"],
+    }
+    translator = OpenAIStreamTranslator(
+        "test-model", tools_expected=True, tool_schemas={"Write": schema}
+    )
+    chunks = translator.feed(
+        {"event": "tool_call_start", "data": {"tool_call": {"id": "c1", "name": "Write"}}}
+    )
+    chunks += translator.feed(
+        {
+            "event": "tool_call_params",
+            "data": {"id": "c1", "name": "Write", "params": {"file_path": "utils.py"}},
+        }
+    )
+    chunks += translator.feed(
+        {
+            "event": "tool_call_params",
+            "data": {
+                "id": "c1",
+                "name": "Write",
+                "params": {"file_path": "utils.py", "content": "def add(a, b):\n"},
+            },
+        }
+    )
+    chunks += translator.feed(
+        {
+            "event": "tool_call_params",
+            "data": {
+                "id": "c1",
+                "name": "Write",
+                "params": {
+                    "file_path": "utils.py",
+                    "content": "def add(a, b):\n    return a + b\n",
+                    "limit": "",
+                },
+            },
+        }
+    )
+    partial = _streamed_args(chunks)
+    assert partial.startswith('{"file_path":"utils.py","content":"def add(a, b):\\n')
+    assert "return a + b" in partial
+    # 还没收齐：流式字段保持未闭合，客户端能看到内容在增长
+    assert not partial.endswith("}")
+
+    final = {
+        "file_path": "utils.py",
+        "content": "def add(a, b):\n    return a + b\n",
+        "limit": "",
+        "flag": "true",
+    }
+    chunks += translator.feed(
+        {
+            "event": "tool_call_done",
+            "data": {"id": "c1", "name": "Write", "arguments": json.dumps(final)},
+        }
+    )
+    chunks += translator.feed({"event": "done", "data": {"finish_reason": "tool_calls"}})
+    chunks += translator.finalize()
+    streamed = _streamed_args(chunks)
+    assert json.loads(streamed) == {
+        "file_path": "utils.py",
+        "content": "def add(a, b):\n    return a + b\n",
+        "flag": True,
+    }
+    message = translator.result()["choices"][0]["message"]
+    assert message["tool_calls"][0]["function"]["arguments"] == streamed
+
+
+def test_translator_streams_late_string_growth() -> None:
+    """数值字段到达后字符串继续追加（写入器会提前关闭字符串），流式仍能接上。"""
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "description": {"type": "string"},
+            "script": {"type": "string"},
+            "timeout": {"type": "integer"},
+        },
+    }
+    translator = OpenAIStreamTranslator(
+        "test-model", tools_expected=True, tool_schemas={"write_script": schema}
+    )
+    chunks = translator.feed(
+        {
+            "event": "tool_call_start",
+            "data": {"tool_call": {"id": "c1", "name": "write_script"}},
+        }
+    )
+    chunks += translator.feed(
+        {
+            "event": "tool_call_params",
+            "data": {
+                "id": "c1",
+                "name": "write_script",
+                "params": {"description": "save", "script": "print(1)"},
+            },
+        }
+    )
+    chunks += translator.feed(
+        {
+            "event": "tool_call_params",
+            "data": {
+                "id": "c1",
+                "name": "write_script",
+                "params": {"description": "save", "script": "print(1)", "timeout": ""},
+            },
+        }
+    )
+    chunks += translator.feed(
+        {
+            "event": "tool_call_params",
+            "data": {
+                "id": "c1",
+                "name": "write_script",
+                "params": {
+                    "description": "save",
+                    "script": "print(1)\nprint(2)",
+                    "timeout": "30",
+                },
+            },
+        }
+    )
+    assert "print(2)" in _streamed_args(chunks)
+    final = {"description": "save", "script": "print(1)\nprint(2)", "timeout": "30"}
+    chunks += translator.feed(
+        {
+            "event": "tool_call_done",
+            "data": {
+                "id": "c1",
+                "name": "write_script",
+                "arguments": json.dumps(final),
+            },
+        }
+    )
+    chunks += translator.feed({"event": "done", "data": {"finish_reason": "tool_calls"}})
+    chunks += translator.finalize()
+    streamed = _streamed_args(chunks)
+    assert json.loads(streamed) == {
+        "description": "save",
+        "script": "print(1)\nprint(2)",
+        "timeout": 30,
+    }
+
+
+def test_translator_can_disable_param_streaming() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"content": {"type": "string"}},
+    }
+    translator = OpenAIStreamTranslator(
+        "test-model",
+        tools_expected=True,
+        tool_schemas={"Write": schema},
+        stream_tool_args=False,
+    )
+    chunks = translator.feed(
+        {"event": "tool_call_start", "data": {"tool_call": {"id": "c1", "name": "Write"}}}
+    )
+    chunks += translator.feed(
+        {
+            "event": "tool_call_params",
+            "data": {"id": "c1", "name": "Write", "params": {"content": "print(1)"}},
+        }
+    )
+    assert _streamed_args(chunks) == ""
+    chunks += translator.feed(
+        {
+            "event": "tool_call_done",
+            "data": {
+                "id": "c1",
+                "name": "Write",
+                "arguments": '{"content":"print(1)"}',
+            },
+        }
+    )
+    assert _streamed_args(chunks) == '{"content":"print(1)"}'
+
+
+def test_adapt_v5_emits_merged_string_params_snapshots(monkeypatch) -> None:
+    """写入器丢掉乱序追加的片段时，参数快照仍带着合并后的完整字符串。"""
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        yield {"event": "context_config", "data": {"context_id": "ctx"}}
+        for delta in (
+            '{"toolName":"mcp_local_Edit","params":{"file_path":"a.py","old_string":"abc"}}',
+            '{"params":{"new_string":"def f():\\n    return 1\\n"}}',
+            '{"params":{"old_string":"def"}}',
+        ):
+            yield {
+                "event": "tool_call_delta",
+                "data": {
+                    "index": 0,
+                    "tool_call_id": "call_1",
+                    "tool_name": "DeferExecuteTool",
+                    "arguments_delta": delta,
+                    "execution_target": "harness",
+                },
+            }
+        yield {"event": "tool_call_done", "data": {"tool_call_id": "call_1"}}
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "tool_calls"},
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1",
+        agent_run_id="r1",
+        protocol="v5",
+        user_message_id="m1",
+    )
+    body = {
+        "input": {"user_message": {"messages": [{"type": "text", "text_content": "hi"}]}},
+        "run_context": {},
+    }
+    events = _collect(
+        native_v5.adapt_v5(
+            object(), "t", "u", None, turn, body, {"mcp_local_Edit": "Edit"}
+        )
+    )
+    snapshots = [e["data"]["params"] for e in events if e["event"] == "tool_call_params"]
+    assert snapshots[0] == {"file_path": "a.py", "old_string": "abc"}
+    assert snapshots[-1]["old_string"] == "abcdef"
+    assert snapshots[-1]["new_string"] == "def f():\n    return 1\n"
+    done = next(e for e in events if e["event"] == "tool_call_done")
+    args = json.loads(done["data"]["arguments"])
+    assert args["old_string"] == "abcdef"
+    assert args["new_string"].startswith("def f()")

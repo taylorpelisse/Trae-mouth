@@ -212,6 +212,9 @@ TRAE_MOUTH_GLOBAL_IDE=1
 ```dotenv
 TRAE_MOUTH_NATIVE_TOOLS=1            # 原生工具通道，默认开启
 TRAE_MOUTH_NATIVE_V5=0               # V5 增量工具独立开关（默认关闭）；开启后约 900k token 内支持原生工具，更高上下文回退 V3
+TRAE_MOUTH_NATIVE_V5_STREAM_ARGS=1       # V5：大字符串工具参数边收边下发，其余字段收齐后规范化补齐
+TRAE_MOUTH_NATIVE_V5_FOLLOWUP_CONTINUE=1  # V5：工具结果与新消息一起到达时在原上下文续接，不整段重放
+TRAE_MOUTH_NATIVE_V5_CARRY_HISTORY=1      # V5：新建上下文时带上已有会话的历史
 TRAE_MOUTH_NATIVE_INTERVAL=0         # 单账号两次原生请求的最小间隔（秒），默认 0 不等待
 ```
 
@@ -343,6 +346,9 @@ curl http://127.0.0.1:18792/v1/videos/generations \
 | `TRAE_MOUTH_ALLOW_LOCAL_IMPORT` | `1` | 允许读本机 Trae `storage.json`，公网置 0 |
 | `TRAE_MOUTH_NATIVE_TOOLS` | `1` | 原生工具通道 |
 | `TRAE_MOUTH_NATIVE_V5` | `0` | V5 增量工具独立开关，默认关闭；开启后约 900k token 内支持原生工具，更高上下文或不可用时回退 V3 |
+| `TRAE_MOUTH_NATIVE_V5_STREAM_ARGS` | `1` | V5：把大字符串工具参数（`content`、`command` 等）边收边下发给客户端，其余字段收齐后按 schema 规范化再补齐；关闭后退回一次性下发 |
+| `TRAE_MOUTH_NATIVE_V5_FOLLOWUP_CONTINUE` | `1` | V5：工具结果和新的用户消息一起到达时，在原上下文里续接并带上这条消息，不再整段重放 |
+| `TRAE_MOUTH_NATIVE_V5_CARRY_HISTORY` | `1` | V5：不得不新建上下文时（切换模型、换账号等），把已有会话的历史带进新上下文 |
 | `TRAE_MOUTH_FINGERPRINT_CLEAN` | `0` | 请求指纹清洗：转发前把系统提示和工具描述里的客户端名称改成中性说法，默认关闭 |
 | `TRAE_MOUTH_GLOBAL_IDE` | `1` | 关闭 web 通道；开启后只走 IDE / SOLO，Remote / Work 不可用 |
 | `TRAE_MOUTH_FIRST_TOKEN_TIMEOUT` | `60` | 等待上游首字超时（秒） |
@@ -351,6 +357,8 @@ curl http://127.0.0.1:18792/v1/videos/generations \
 | `TRAE_MOUTH_BILLING_SCAN` | `5` | 账单轮询与估算扫描间隔（秒） |
 | `TRAE_MOUTH_UPDATE_REPO` | `taylorpelisse/Trae-mouth` | 在线更新源，显式留空则不联网 |
 | `TRAE_MOUTH_DISABLE_SELF_UPDATE` | `0` | 容器部署置 1 |
+| `TRAE_MOUTH_AUTO_UPDATE` | `0` | 自动更新：开启后每小时检查一次 Release，发现允许范围内的新版本就自动安装并重启（等到没有请求在处理时才重启）；管理后台可以打开 |
+| `TRAE_MOUTH_AUTO_UPDATE_SCOPE` | `patch` | 自动更新允许的范围：`patch` 仅补丁版本，`minor` 补丁和小版本；大版本用「一键更新」手动安装 |
 | `TRAE_MOUTH_LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 
 ---

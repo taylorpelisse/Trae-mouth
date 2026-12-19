@@ -100,6 +100,24 @@ def test_unsettled_rounds_are_apportioned() -> None:
     assert seen == [("r1", 80, 0.08), ("r2", 120, 0.12)]
 
 
+def test_settle_uses_reported_prompt_for_cached_tokens() -> None:
+    """V5 多轮请求：积分按各轮输入之和分摊，缓存按单轮 prompt 折算。"""
+    seen: list[tuple[str, int, float]] = []
+    tracker = make_tracker(
+        [{"input_tokens": 400, "cached_tokens": 360, "credits": 0.4}], seen
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 400, reported_prompt=200)
+        await tracker.before("session", "token", "r2")
+        await tracker.close()
+
+    asyncio.run(run())
+    # 两轮输入之和 400 用于权重，缓存按单轮 200 × 0.9 = 180（不能写成 360）
+    assert seen == [("r1", 180, 0.4)]
+
+
 def test_poll_settles_without_next_request() -> None:
     seen: list[tuple[str, int, float]] = []
     tracker = NativeBillingTracker(

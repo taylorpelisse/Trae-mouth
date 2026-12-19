@@ -624,7 +624,7 @@ class CatalogCache:
         self._refreshing = False
         self._load()
 
-    def _load(self) -> None:
+    def _load(self, *, replace: bool = False) -> None:
         if self.db is None:
             return
         try:
@@ -636,17 +636,44 @@ class CatalogCache:
         except Exception:
             logger.warning("catalog snapshot load failed", exc_info=True)
             return
+        loaded: dict[str, tuple[int, dict[str, Any], str]] = {}
         for row in rows:
             try:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError):
                 continue
             if isinstance(payload, dict):
-                self._data[str(row["scope"])] = (
+                loaded[str(row["scope"])] = (
                     int(row["fetched_at"]),
                     payload,
                     str(row["account_id"]),
                 )
+        with self._lock:
+            if replace:
+                self._data = loaded
+            else:
+                self._data.update(loaded)
+
+    def sync_from_db(self) -> None:
+        """其他 worker 更新或作废快照后，把本进程的缓存对齐到数据库。"""
+
+        if self.db is None:
+            return
+        try:
+            with self.db.read() as conn:
+                rows = conn.execute(
+                    "SELECT scope, fetched_at FROM model_catalog_snapshot"
+                ).fetchall()
+        except Exception:
+            return
+        remote = {str(row["scope"]): int(row["fetched_at"]) for row in rows}
+        with self._lock:
+            local = {
+                scope: int(value[0]) for scope, value in self._data.items()
+            }
+        if remote == local:
+            return
+        self._load(replace=True)
 
     def get(self, scope: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -709,3 +736,10 @@ class CatalogCache:
     def invalidate(self) -> None:
         with self._lock:
             self._data.clear()
+        if self.db is None:
+            return
+        try:
+            with self.db.tx() as conn:
+                conn.execute("DELETE FROM model_catalog_snapshot")
+        except Exception:
+            logger.warning("catalog snapshot clear failed", exc_info=True)

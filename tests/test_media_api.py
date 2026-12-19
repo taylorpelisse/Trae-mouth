@@ -799,3 +799,173 @@ def test_image_generation_follows_redirect(config) -> None:
         assert created.status_code == 200, created.text
         job = _wait_job(client, headers, "image", created.json()["job"]["id"])
         assert job["status"] == "succeeded", job
+
+
+def test_high_res_image_prefers_gateway_and_falls_back_on_504(config) -> None:
+    balances = [100.0, 80.0]
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200, json={"code": 0, "data": {"total_balance": balances.pop(0)}}
+            )
+        if path == "/api/ide/v1/tool_text_to_image":
+            hosts.append(request.url.host)
+            # 主网关超时：应自动换到下一个域名
+            if request.url.host == "trae-api-cn.mchost.guru":
+                return httpx.Response(504, text="gateway timeout")
+            return httpx.Response(
+                200,
+                json={"message": "success", "uri": "tos-cn-test/gen_image/fallback"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            return httpx.Response(
+                200,
+                json={
+                    "url_map": {
+                        "tos-cn-test/gen_image/fallback": "https://cdn.example/fallback.jpg"
+                    }
+                },
+            )
+        if request.url.host == "cdn.example":
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        created = client.post(
+            "/admin/api/features/image-generation",
+            json={"prompt": "a cat", "size": "4096x4096"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job = _wait_job(client, headers, "image", created.json()["job"]["id"])
+        assert job["status"] == "succeeded", job
+
+    # 高清生图先走主网关，504 后回退到独立用量域名
+    assert hosts == ["trae-api-cn.mchost.guru", "api5-normal.mchost.guru"]
+
+
+def test_standard_image_falls_back_to_gateway_on_504(config) -> None:
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ide/v1/text_to_image":
+            hosts.append(request.url.host)
+            if request.url.host == "api5-normal.mchost.guru":
+                return httpx.Response(504, text="gateway timeout")
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        created = client.post(
+            "/admin/api/features/image-generation",
+            json={"prompt": "a cat", "size": "1024x1024"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job = _wait_job(client, headers, "image", created.json()["job"]["id"])
+        assert job["status"] == "succeeded", job
+
+    assert hosts == ["api5-normal.mchost.guru", "trae-api-cn.mchost.guru"]
+
+
+def test_high_res_image_falls_back_on_network_error(config) -> None:
+    balances = [100.0, 95.0]
+    hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200, json={"code": 0, "data": {"total_balance": balances.pop(0)}}
+            )
+        if path == "/api/ide/v1/tool_text_to_image":
+            hosts.append(request.url.host)
+            if request.url.host == "trae-api-cn.mchost.guru":
+                raise httpx.ConnectError("connection reset")
+            return httpx.Response(
+                200,
+                json={"message": "success", "uri": "tos-cn-test/gen_image/net"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            return httpx.Response(
+                200,
+                json={
+                    "url_map": {
+                        "tos-cn-test/gen_image/net": "https://cdn.example/net.jpg"
+                    }
+                },
+            )
+        if request.url.host == "cdn.example":
+            return httpx.Response(
+                200, content=_jpeg(), headers={"content-type": "image/jpeg"}
+            )
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        created = client.post(
+            "/admin/api/features/image-generation",
+            json={"prompt": "a cat", "size": "2048x2048"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job = _wait_job(client, headers, "image", created.json()["job"]["id"])
+        assert job["status"] == "succeeded", job
+
+    assert hosts == ["trae-api-cn.mchost.guru", "api5-normal.mchost.guru"]
+
+
+def test_high_res_image_does_not_regenerate_after_transport_error(config) -> None:
+    balances = [100.0, 95.0]
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/trae/api/v2/pay/ide_user_ent_usage":
+            return httpx.Response(
+                200, json={"code": 0, "data": {"total_balance": balances.pop(0)}}
+            )
+        if path == "/api/ide/v1/tool_text_to_image":
+            calls.append(request.url.host)
+            return httpx.Response(
+                200,
+                json={"message": "success", "uri": "tos-cn-test/gen_image/once"},
+            )
+        if path == "/api/ide/v1/get_resource_url":
+            raise httpx.ReadError("connection dropped")
+        return httpx.Response(500, text="unexpected")
+
+    app = create_app(config, transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+    with client:
+        headers = setup_admin(client)
+        _add_account(app)
+        created = client.post(
+            "/admin/api/features/image-generation",
+            json={"prompt": "a cat", "size": "4096x4096"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        job = _wait_job(client, headers, "image", created.json()["job"]["id"])
+        assert job["status"] == "failed", job
+
+    # 生成成功后的取地址/下载失败不能换域名重新生成，避免重复扣积分
+    assert calls == ["trae-api-cn.mchost.guru"]

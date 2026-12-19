@@ -97,6 +97,39 @@ class CheckinService:
             return 0
         return max(0, until - int(now or time.time()))
 
+    @staticmethod
+    def _day_window(now: Optional[int] = None) -> tuple[int, int]:
+        """now 所在那一天的起止时间戳（本地时区）。"""
+        moment = dt.datetime.fromtimestamp(now) if now else dt.datetime.now()
+        start = dt.datetime.combine(moment.date(), dt.time.min)
+        return int(start.timestamp()), int((start + dt.timedelta(days=1)).timestamp())
+
+    def signed_today(self, account_id: str, now: Optional[int] = None) -> bool:
+        """今天已有签到记录：签到成功或在状态查询里上游已报今日已签。"""
+        if not account_id:
+            return False
+        start, end = self._day_window(now)
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM account_events WHERE account_id = ? "
+                "AND event IN ('checkin_ok', 'checkin_already') "
+                "AND created_at >= ? AND created_at < ? LIMIT 1",
+                (account_id, start, end),
+            ).fetchone()
+        return row is not None
+
+    def signed_today_ids(self, now: Optional[int] = None) -> list[str]:
+        """今天有签到记录的账号 id 列表。"""
+        start, end = self._day_window(now)
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT account_id FROM account_events "
+                "WHERE event IN ('checkin_ok', 'checkin_already') "
+                "AND created_at >= ? AND created_at < ? AND account_id IS NOT NULL",
+                (start, end),
+            ).fetchall()
+        return [str(row["account_id"]) for row in rows if row["account_id"]]
+
     def _block(self, account_id: str) -> int:
         until = int(time.time()) + COOLDOWN_SECONDS
         self.db.set_setting(f"checkin:blocked_until:{account_id}", json.dumps(until))
@@ -152,6 +185,14 @@ class CheckinService:
             "income": 0,
             "generation": self.generation(record.id),
         }
+        # 今天已经有签到记录就不再查询/提交上游，直接按已签返回
+        if self.signed_today(record.id):
+            return {
+                **base,
+                "ok": True,
+                "already": True,
+                "message": "already checked in",
+            }
         remaining = self.cooldown_remaining(record.id)
         if remaining > 0:
             retry_in = max(1, math.ceil(remaining / 60))
@@ -267,6 +308,14 @@ class AutoCheckin:
     def _enabled(self) -> bool:
         return bool(getattr(self.config, "checkin_auto", False))
 
+    def _accounts(self) -> list[Any]:
+        """自动签到覆盖的账号：全部启用账号。"""
+        return [
+            record
+            for record in self.service.accounts.list()
+            if record.status == STATUS_ACTIVE
+        ]
+
     def _state(self) -> dict[str, Any]:
         try:
             data = json.loads(self.service.db.get_setting(STATE_KEY))
@@ -339,9 +388,7 @@ class AutoCheckin:
         pending: list[str] = []
         previous = False
         try:
-            for record in self.service.accounts.list():
-                if record.status != STATUS_ACTIVE:
-                    continue
+            for record in self._accounts():
                 if previous:
                     await asyncio.sleep(ACCOUNT_GAP_SECONDS)
                 previous = True
@@ -425,9 +472,8 @@ class AutoCheckin:
         today = dt.date.today().isoformat()
         cooldown = {
             record.id: self.service.cooldown_remaining(record.id)
-            for record in self.service.accounts.list()
-            if record.status == STATUS_ACTIVE
-            and self.service.cooldown_remaining(record.id) > 0
+            for record in self._accounts()
+            if self.service.cooldown_remaining(record.id) > 0
         }
         pending: list[str] = []
         if state.get("day") == today and not state["done"]:

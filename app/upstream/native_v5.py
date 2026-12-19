@@ -43,27 +43,70 @@ MAX_PROMPT_TOKENS = 925_000
 COMPACTION_NUDGE_TOKENS = 480_000
 
 # V5 重放长历史时，prompt 里会有历史 [assistant tool calls]\nBash(...) 记录；
-# 模型可能模仿这些记录直接输出客户端裸工具名，而 V5 服务端只允许
-# ToolSearch/DeferExecuteTool，会以 unknown_name 拒绝且不下发 tool_call_delta。
-# 在新建上下文末尾追加协议约束，避免模型把历史记录当成当前调用示例。
+# 模型会照着这些记录直接按工具名调用。服务端只接受 ToolSearch 和
+# DeferExecuteTool，对直接调用只生成一条「Tool's name X is not available in
+# given tool list」的结果，不下发 tool_call_delta，并以 finish_reason=tool_calls
+# 结束这一轮，网关看到的就是只出思考、没有调用。
+# 规则写成正面步骤并附示例。早先的写法只强调「不要用 Bash、Read、Write、Edit
+# 这样的裸名字」，把这些名字原样放在提示词末尾，实测反而让模型按这些名字直接
+# 调用：同一份真实对话上旧规则 5 次全部失败，这一版 6 次都正确调用了工具。
+_RULE_HEADING = "\n\n[Tool use in this session]\n"
+_RULE_BODY = (
+    "The tools of this session are loaded on demand: to use any tool you must call "
+    "ToolSearch first and then DeferExecuteTool, in exactly this form:\n"
+    '1. ToolSearch({"tool_names":["mcp_local_<ToolName>"]})\n'
+    '2. DeferExecuteTool({"toolName":"mcp_local_<ToolName>","params":{<arguments of the tool>}})\n'
+    "Example: to use the Read tool, call "
+    'ToolSearch({"tool_names":["mcp_local_Read"]}) and then '
+    'DeferExecuteTool({"toolName":"mcp_local_Read","params":{"file_path":"src/app.py"}}).\n'
+    "Never write a tool call as plain text, and never end your turn with only a "
+    "description of what you intend to do. If the task needs a tool, finish this "
+    "turn with the DeferExecuteTool call."
+)
+# 整段重放：提示词本身就是到目前为止的对话。这个开头句的版本经过真实对话验证。
 TOOL_PROTOCOL_RULE = (
-    "\n\n[V5 Tool Calling Protocol]\n"
-    "The conversation history may contain completed tool calls written as "
-    "\"Name(...)\" or \"[assistant tool calls]\". They are historical records only, "
-    "not examples of how to invoke tools in this session. In this V5 session the "
-    "only directly callable tools are ToolSearch and DeferExecuteTool. To invoke a "
-    "client tool, first call ToolSearch with its mcp_local_<name>, then call "
-    "DeferExecuteTool. Never directly emit a client tool call using bare names such "
-    "as Bash, Read, Write, Edit, or TaskStop."
+    _RULE_HEADING
+    + "The text above is the conversation so far. Continue it as the assistant. "
+    + _RULE_BODY
+)
+# 续接新用户消息：提示词里只有这一条新消息，历史在服务端，不能说「上面是对话」。
+RESUME_TOOL_RULE = (
+    _RULE_HEADING
+    + "This is an ongoing conversation; continue it as the assistant. "
+    + _RULE_BODY
 )
 
+# 上一轮的直接调用被服务端拒绝后，重建时在规则后面追加的提醒。
+REJECTED_CALL_MARK = "[Tool calls rejected]"
 
-def prompt_with_tool_rules(prompt: str, entries: list[dict[str, Any]]) -> str:
-    """给带工具的 V5 新建上下文追加工具调用协议约束（幂等）。"""
 
-    if not entries or TOOL_PROTOCOL_RULE.strip() in prompt:
+def retry_rule(rejected_tools: Any) -> str:
+    """直接调用被服务端拒绝后，重建那一轮追加的提醒；没有拒绝记录时返回空串。"""
+
+    names = sorted({str(name) for name in rejected_tools or [] if name})
+    if not names:
+        return ""
+    return (
+        "\n\n"
+        + REJECTED_CALL_MARK
+        + "\nYour previous turn called these tools directly by name and every call "
+        "was rejected, so nothing was executed: "
+        + ", ".join(names)
+        + ". In this session a tool can only be used through two tool calls: first "
+        'ToolSearch with {"tool_names":["mcp_local_<ToolName>"]}, then '
+        'DeferExecuteTool with {"toolName":"mcp_local_<ToolName>","params":{<arguments>}}. '
+        "Issue those two tool calls now; do not call a tool by its bare name."
+    )
+
+
+def prompt_with_tool_rules(
+    prompt: str, entries: list[dict[str, Any]], rule: str = TOOL_PROTOCOL_RULE
+) -> str:
+    """给带工具的 V5 提示词追加工具调用规则（幂等）；没有工具时原样返回。"""
+
+    if not entries or rule.strip() in prompt:
         return prompt
-    return prompt + TOOL_PROTOCOL_RULE
+    return prompt + rule
 
 # V5 模型工具名；与 V3 不同，V5 的 mcp 工具名是 mcp_<server>_<safe>，
 # 默认 server 为 local。
@@ -75,6 +118,16 @@ _USAGE_KEYS = (
     "cache_read_input_tokens",
     "reasoning_tokens",
 )
+# 一轮 V5 请求里可能有多个 generate：模型先调 ToolSearch，再调
+# DeferExecuteTool，每个 generate 都带着完整上下文。给客户端的用量里输入类
+# 取单轮最大值，累加会把同一份上下文算两遍，客户端显示的上下文用量翻倍；
+# 输出类是各轮新产生的内容，仍然累加。
+_INPUT_USAGE_KEYS = (
+    "prompt_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+_OUTPUT_USAGE_KEYS = ("completion_tokens", "reasoning_tokens")
 
 
 def build_run_context(
@@ -232,7 +285,9 @@ def build_resume_body(
     拒绝。每轮末尾重申一次，和新建上下文保持一致。
     """
 
-    prompt = prompt_with_tool_rules(prompt, list(entries or []))
+    prompt = prompt_with_tool_rules(
+        prompt, list(entries or []), RESUME_TOOL_RULE
+    )
     messages: list[dict[str, Any]] = [
         {"type": "text", "text_content": prompt}
     ]
@@ -722,6 +777,38 @@ def _add_usage(total: dict[str, int], data: Mapping[str, Any]) -> None:
             total[key] = total.get(key, 0) + int(value)
 
 
+def _merge_round_usage(
+    total: dict[str, int], context: dict[str, int], data: Mapping[str, Any]
+) -> None:
+    """把一轮 generate 的 token_usage 并入请求用量。
+
+    ``total`` 是各轮累加值，记账按它分摊；``context`` 是给客户端看的上下文
+    大小，输入类取单轮最大值，输出类累加。
+    """
+
+    _add_usage(total, data)
+    for key in _INPUT_USAGE_KEYS + _OUTPUT_USAGE_KEYS:
+        value = data.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if key in _INPUT_USAGE_KEYS:
+                context[key] = max(context.get(key, 0), int(value))
+            else:
+                context[key] = context.get(key, 0) + int(value)
+
+
+def _reported_usage(
+    total: Mapping[str, int], context: Mapping[str, int]
+) -> dict[str, int]:
+    usage = dict(context)
+    if "prompt_tokens" in usage or "completion_tokens" in usage:
+        usage["total_tokens"] = (
+            usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+        )
+    elif "total_tokens" in total:
+        usage["total_tokens"] = total["total_tokens"]
+    return usage
+
+
 def _escape_fragment(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)[1:-1]
 
@@ -1031,6 +1118,19 @@ def _final_arguments(call: _V5Call) -> str:
     return json.dumps(params, ensure_ascii=False, separators=(",", ":"))
 
 
+def _streamed_string_params(call: _V5Call) -> dict[str, str]:
+    """当前已合并参数里的顶层字符串字段快照，供翻译层增量下发。"""
+
+    params = call.args_obj.get("params")
+    if not isinstance(params, Mapping):
+        return {}
+    return {
+        str(key): value
+        for key, value in params.items()
+        if isinstance(value, str)
+    }
+
+
 def _raise_v5_error(data: Mapping[str, Any]) -> None:
     code = str(data.get("code") or "")
     message = str(data.get("message") or data.get("error") or "").strip()
@@ -1105,6 +1205,8 @@ async def adapt_v5(
     """运行 V5 的一轮（含内部 ToolSearch 往返），产出翻译层事件。"""
 
     usage_total: dict[str, int] = {}
+    # 给客户端的上下文大小：输入类取单轮最大值
+    usage_context: dict[str, int] = {}
     rounds = 0
     compaction_rounds = 0
     history_retries = 0
@@ -1160,6 +1262,21 @@ async def adapt_v5(
             )
         raise native_agent.NativeUnavailable(message)
 
+    def usage_event() -> Optional[dict[str, Any]]:
+        """本轮的用量事件；上游没给用量时返回 None。
+
+        账单分摊用各轮累加值，客户端和用量记录拿到的是单轮的上下文大小。
+        """
+
+        if not usage_total:
+            return None
+        turn.billed_prompt_tokens = usage_total.get("prompt_tokens", 0)
+        turn.reported_prompt_tokens = int(usage_context.get("prompt_tokens", 0) or 0)
+        return {
+            "event": "token_usage",
+            "data": {"usage": _reported_usage(usage_total, usage_context)},
+        }
+
     while True:
         calls: dict[str, _V5Call] = {}
         order: list[str] = []
@@ -1168,6 +1285,8 @@ async def adapt_v5(
         completion_status = ""
         completion_data: dict[str, Any] = {}
         missing_history_ids: list[str] = []
+        # 模型直接按工具名调用、被服务端拒绝的工具名
+        rejected_tools: list[str] = []
         output_failure: Optional[dict[str, Any]] = None
         output_error_data: Optional[dict[str, Any]] = None
         reasoning_seen = False
@@ -1233,6 +1352,17 @@ async def adapt_v5(
                                     break
                             else:
                                 turn.histories.append(entry)
+                        # 直接调用被拒绝时服务端不下发 tool_call_delta，只补一条
+                        # 「Tool's name X is not available in given tool list」的
+                        # 工具结果；记下被拒绝的名字，重建时据此提醒。
+                        source = str(history.get("source") or "")
+                        if (
+                            source
+                            and source not in rejected_tools
+                            and "not available in given tool list"
+                            in str(history.get("messages") or "")
+                        ):
+                            rejected_tools.append(source)
                     continue
                 if name == "reasoning_delta":
                     delta = data.get("delta")
@@ -1294,7 +1424,7 @@ async def adapt_v5(
                     logger.warning("native v5 missing_history: %s", data)
                     continue
                 if name == "token_usage":
-                    _add_usage(usage_total, data)
+                    _merge_round_usage(usage_total, usage_context, data)
                     continue
                 if name in {"request_wait_in_queue", "queue_continue"}:
                     yield emit(event)
@@ -1383,6 +1513,18 @@ async def adapt_v5(
                                                     },
                                                 }
                                             )
+                                current = _streamed_string_params(call)
+                                if current:
+                                    yield emit(
+                                        {
+                                            "event": "tool_call_params",
+                                            "data": {
+                                                "id": call.id,
+                                                "name": mapped,
+                                                "params": current,
+                                            },
+                                        }
+                                    )
                         else:
                             params = (
                                 parsed.get("params")
@@ -1399,6 +1541,19 @@ async def adapt_v5(
                                                 "id": call.id,
                                                 "name": call.mapped_name,
                                                 "arguments_delta": joined,
+                                            },
+                                        }
+                                    )
+                            if parsed is not None and call.declared and call.mapped_name:
+                                current = _streamed_string_params(call)
+                                if current:
+                                    yield emit(
+                                        {
+                                            "event": "tool_call_params",
+                                            "data": {
+                                                "id": call.id,
+                                                "name": call.mapped_name,
+                                                "params": current,
                                             },
                                         }
                                     )
@@ -1719,6 +1874,16 @@ async def adapt_v5(
                 account_fault=False,
             )
 
+        if rejected_tools and not calls:
+            # 这一轮以 finish_reason=tool_calls 结束，服务端却没有下发任何调用：
+            # 模型发出的直接调用全部被拒绝。记下来，重建时追加针对性提醒。
+            turn.rejected_tool_names = list(rejected_tools)
+            logger.warning(
+                "native v5 rejected direct tool calls %s; tools must be called "
+                "through ToolSearch and DeferExecuteTool",
+                sorted(rejected_tools),
+            )
+
         cloud_calls = [
             calls[call_id]
             for call_id in order
@@ -1817,13 +1982,9 @@ async def adapt_v5(
             turn.pending = pending
             turn.completed = True
             out: list[dict[str, Any]] = []
-            if usage_total:
-                out.append(
-                    {
-                        "event": "token_usage",
-                        "data": {"usage": dict(usage_total)},
-                    }
-                )
+            usage = usage_event()
+            if usage:
+                out.append(usage)
             out.append(
                 {
                     "event": "turn_completion",
@@ -1938,10 +2099,9 @@ async def adapt_v5(
 
         turn.pending = []
         turn.completed = True
-        if usage_total:
-            yield emit(
-                {"event": "token_usage", "data": {"usage": dict(usage_total)}}
-            )
+        usage = usage_event()
+        if usage:
+            yield emit(usage)
         yield emit(
             {"event": "done", "data": {"finish_reason": finish_reason or "stop"}}
         )

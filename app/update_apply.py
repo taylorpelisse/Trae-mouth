@@ -111,10 +111,20 @@ def stop_server(pid: int, log_path: Path) -> None:
     if pid <= 0:
         return
     if os.name == "nt":
+        # /T 连同 worker 子进程一起结束，避免多 worker 时残留进程占着端口
         try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError as exc:
-            log(log_path, f"stop pid={pid} failed: {exc}")
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError as exc:
+                log(log_path, f"stop pid={pid} failed: {exc}")
         wait_for_exit(pid)
         return
     try:

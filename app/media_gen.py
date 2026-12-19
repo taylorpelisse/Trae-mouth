@@ -74,6 +74,8 @@ UPLOAD_LIMITS = {
     "image": 15 * 1024 * 1024,
     "video": 100 * 1024 * 1024,
 }
+# 这些状态说明当前域名不可用或网关超时，换下一个域名重试；其余 4xx 直接报错
+_RETRY_HOST_STATUSES = {404, 405, 408, 410, 429, 500, 501, 502, 503, 504}
 
 
 def image_sign(prompt: str, size: str) -> str:
@@ -496,6 +498,7 @@ class MediaService:
         api_keys: ApiKeyStore,
         ensure_device: Callable[..., Any],
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        fail_stale_on_init: bool = True,
     ) -> None:
         self.config = config
         self.accounts = accounts
@@ -510,10 +513,11 @@ class MediaService:
             self._cleanup_uploads()
         except OSError:
             logger.debug("failed to prepare media upload directory", exc_info=True)
-        try:
-            self.store.fail_stale()
-        except Exception:  # noqa: BLE001
-            logger.debug("failed to mark stale media jobs", exc_info=True)
+        if fail_stale_on_init:
+            try:
+                self.store.fail_stale()
+            except Exception:  # noqa: BLE001
+                logger.debug("failed to mark stale media jobs", exc_info=True)
         self._busy: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
         self._job_tasks: dict[str, asyncio.Task] = {}
@@ -842,9 +846,14 @@ class MediaService:
         headers["Accept"] = accept
         return headers, device, secrets.token
 
-    def _hosts(self) -> list[str]:
+    def _hosts(self, *, prefer_gateway: bool = False) -> list[str]:
+        order = (
+            (self.config.model_gateway, self.config.usage_api_host)
+            if prefer_gateway
+            else (self.config.usage_api_host, self.config.model_gateway)
+        )
         values = []
-        for host in (self.config.usage_api_host, self.config.model_gateway):
+        for host in order:
             base = str(host or "").rstrip("/")
             if base and base not in values:
                 values.append(base)
@@ -913,112 +922,128 @@ class MediaService:
                 timeout=httpx.Timeout(120),
                 follow_redirects=True,
             ) as client:
-                for base in self._hosts():
-                    if high_res:
-                        json_headers = dict(headers)
-                        json_headers["Content-Type"] = "application/json"
-                        payload = {
-                            "prompt": prompt,
-                            "watermark": bool(watermark),
-                        }
-                        # auto/空串时不传 image_size，上游才会用默认 1920×1920
-                        if size and size != IMAGE_AUTO_SIZE:
-                            payload["image_size"] = size
-                        if resource_ids:
-                            payload["image_urls"] = resource_ids
-                        resp = await client.post(
-                            f"{base}/api/ide/v1/tool_text_to_image",
-                            json=payload,
-                            headers=json_headers,
-                        )
-                        if resp.status_code in (404, 405, 410, 501):
-                            last_error = f"HTTP {resp.status_code}"
-                            continue
-                        if resp.status_code != 200:
-                            raise RuntimeError(
-                                f"图片生成失败：HTTP {resp.status_code} "
-                                f"{resp.text[:200]}"
+                # 高清生图耗时较长：优先走主网关（trae-api-cn），
+                # 独立用量域名的 CDN 约 30 秒即返回 504，容易截断 2K/4K 生成
+                hosts = (
+                    self._hosts(prefer_gateway=True)
+                    if high_res
+                    else self._hosts()
+                )
+                for base in hosts:
+                    try:
+                        if high_res:
+                            json_headers = dict(headers)
+                            json_headers["Content-Type"] = "application/json"
+                            payload = {
+                                "prompt": prompt,
+                                "watermark": bool(watermark),
+                            }
+                            # auto/空串时不传 image_size，上游才会用默认 1920×1920
+                            if size and size != IMAGE_AUTO_SIZE:
+                                payload["image_size"] = size
+                            if resource_ids:
+                                payload["image_urls"] = resource_ids
+                            resp = await client.post(
+                                f"{base}/api/ide/v1/tool_text_to_image",
+                                json=payload,
+                                headers=json_headers,
                             )
-                        try:
-                            payload = resp.json()
-                        except ValueError as exc:
-                            raise RuntimeError(
-                                f"图片生成失败：{resp.text[:200]}"
-                            ) from exc
-                        code = (
-                            payload.get("code")
-                            if isinstance(payload, dict)
-                            else None
-                        )
-                        if code not in (None, 0):
-                            message = (
-                                payload.get("message")
+                            if resp.status_code in _RETRY_HOST_STATUSES:
+                                last_error = f"{base} HTTP {resp.status_code}"
+                                continue
+                            if resp.status_code != 200:
+                                raise RuntimeError(
+                                    f"图片生成失败：HTTP {resp.status_code} "
+                                    f"{resp.text[:200]}"
+                                )
+                            try:
+                                payload = resp.json()
+                            except ValueError as exc:
+                                raise RuntimeError(
+                                    f"图片生成失败：{resp.text[:200]}"
+                                ) from exc
+                            code = (
+                                payload.get("code")
                                 if isinstance(payload, dict)
+                                else None
+                            )
+                            if code not in (None, 0):
+                                message = (
+                                    payload.get("message")
+                                    if isinstance(payload, dict)
+                                    else ""
+                                )
+                                raise RuntimeError(
+                                    f"图片生成失败：{message or code}"
+                                )
+                            upstream_uri = _find_uri(payload)
+                            if not upstream_uri:
+                                raise RuntimeError("图片生成失败：没有返回图片地址")
+                            resource = await client.post(
+                                f"{base}/api/ide/v1/get_resource_url",
+                                json={"uri_list": [upstream_uri]},
+                                headers=json_headers,
+                            )
+                            if resource.status_code != 200:
+                                raise RuntimeError(
+                                    f"获取图片地址失败：HTTP {resource.status_code} "
+                                    f"{resource.text[:200]}"
+                                )
+                            try:
+                                resource_data = resource.json()
+                            except ValueError as exc:
+                                raise RuntimeError("获取图片地址失败：返回不是 JSON") from exc
+                            url_map = (
+                                resource_data.get("url_map")
+                                if isinstance(resource_data, dict)
+                                else {}
+                            ) or {}
+                            if not url_map and isinstance(resource_data, dict):
+                                nested = resource_data.get("data")
+                                if isinstance(nested, dict):
+                                    url_map = nested.get("url_map") or {}
+                            image_url = (
+                                url_map.get(upstream_uri)
+                                if isinstance(url_map, dict)
                                 else ""
                             )
-                            raise RuntimeError(
-                                f"图片生成失败：{message or code}"
+                            if not image_url:
+                                raise RuntimeError("图片地址为空")
+                            download = await client.get(image_url)
+                            if download.status_code != 200 or not download.content:
+                                raise RuntimeError(
+                                    f"图片下载失败：HTTP {download.status_code}"
+                                )
+                            body = download.content
+                            content_type = download.headers.get("content-type") or ""
+                        else:
+                            get_headers = dict(headers)
+                            get_headers.pop("Content-Type", None)
+                            get_headers["x-ide-sign"] = image_sign(prompt, size)
+                            resp = await client.get(
+                                f"{base}/api/ide/v1/text_to_image",
+                                params={"prompt": prompt, "image_size": size},
+                                headers=get_headers,
                             )
-                        upstream_uri = _find_uri(payload)
-                        if not upstream_uri:
-                            raise RuntimeError("图片生成失败：没有返回图片地址")
-                        resource = await client.post(
-                            f"{base}/api/ide/v1/get_resource_url",
-                            json={"uri_list": [upstream_uri]},
-                            headers=json_headers,
-                        )
-                        if resource.status_code != 200:
-                            raise RuntimeError(
-                                f"获取图片地址失败：HTTP {resource.status_code} "
-                                f"{resource.text[:200]}"
-                            )
-                        try:
-                            resource_data = resource.json()
-                        except ValueError as exc:
-                            raise RuntimeError("获取图片地址失败：返回不是 JSON") from exc
-                        url_map = (
-                            resource_data.get("url_map")
-                            if isinstance(resource_data, dict)
-                            else {}
-                        ) or {}
-                        if not url_map and isinstance(resource_data, dict):
-                            nested = resource_data.get("data")
-                            if isinstance(nested, dict):
-                                url_map = nested.get("url_map") or {}
-                        image_url = (
-                            url_map.get(upstream_uri)
-                            if isinstance(url_map, dict)
-                            else ""
-                        )
-                        if not image_url:
-                            raise RuntimeError("图片地址为空")
-                        download = await client.get(image_url)
-                        if download.status_code != 200 or not download.content:
-                            raise RuntimeError(
-                                f"图片下载失败：HTTP {download.status_code}"
-                            )
-                        body = download.content
-                        content_type = download.headers.get("content-type") or ""
-                    else:
-                        get_headers = dict(headers)
-                        get_headers.pop("Content-Type", None)
-                        get_headers["x-ide-sign"] = image_sign(prompt, size)
-                        resp = await client.get(
-                            f"{base}/api/ide/v1/text_to_image",
-                            params={"prompt": prompt, "image_size": size},
-                            headers=get_headers,
-                        )
-                        if resp.status_code in (404, 405, 410, 501):
-                            last_error = f"HTTP {resp.status_code}"
-                            continue
-                        if resp.status_code != 200:
-                            raise RuntimeError(
-                                f"图片生成失败：HTTP {resp.status_code} "
-                                f"{resp.text[:200]}"
-                            )
-                        body = resp.content
-                        content_type = resp.headers.get("content-type") or ""
-                    break
+                            if resp.status_code in _RETRY_HOST_STATUSES:
+                                last_error = f"{base} HTTP {resp.status_code}"
+                                continue
+                            if resp.status_code != 200:
+                                raise RuntimeError(
+                                    f"图片生成失败：HTTP {resp.status_code} "
+                                    f"{resp.text[:200]}"
+                                )
+                            body = resp.content
+                            content_type = resp.headers.get("content-type") or ""
+                        break
+                    except httpx.HTTPError as exc:
+                        # 生图已成功后再出错（取地址/下载中断）不能换域名重来，
+                        # 否则会重复生成、重复扣积分
+                        if high_res and upstream_uri:
+                            raise
+                        # 超时、连接中断等网络问题同样换下一个域名重试
+                        last_error = f"{base} {type(exc).__name__}: {exc}"
+                        continue
             if not body:
                 raise RuntimeError(f"图片生成失败：{last_error or '空响应'}")
             if body[:4] == b"\x89PNG" or body[:3] == b"\xff\xd8\xff":
@@ -1160,53 +1185,60 @@ class MediaService:
                 follow_redirects=True,
             ) as client:
                 for base in self._hosts():
-                    async with client.stream(
-                        "POST",
-                        f"{base}/api/ide/v1/tool_text_to_video_stream",
-                        json=body,
-                        headers=headers,
-                    ) as resp:
-                        if resp.status_code in (404, 405, 410, 501):
-                            last_error = f"HTTP {resp.status_code}"
-                            continue
-                        if resp.status_code != 200:
-                            raw = await resp.aread()
-                            raise RuntimeError(
-                                f"视频生成失败：HTTP {resp.status_code} "
-                                f"{raw[:300].decode('utf-8', 'replace')}"
-                            )
-                        base_used = base
-                        event = ""
-                        async for line in resp.aiter_lines():
-                            if not line:
+                    try:
+                        async with client.stream(
+                            "POST",
+                            f"{base}/api/ide/v1/tool_text_to_video_stream",
+                            json=body,
+                            headers=headers,
+                        ) as resp:
+                            if resp.status_code in _RETRY_HOST_STATUSES:
+                                last_error = f"{base} HTTP {resp.status_code}"
                                 continue
-                            if line.startswith("event:"):
-                                event = line.split(":", 1)[1].strip()
-                                continue
-                            if not line.startswith("data:"):
-                                continue
-                            raw = line.split(":", 1)[1].strip()
-                            try:
-                                data = json.loads(raw)
-                            except ValueError:
-                                continue
-                            if event == "heartbeat":
-                                self.store.update(
-                                    job_id,
-                                    progress=f"processing {int(time.time() - started)}s",
+                            if resp.status_code != 200:
+                                raw = await resp.aread()
+                                raise RuntimeError(
+                                    f"视频生成失败：HTTP {resp.status_code} "
+                                    f"{raw[:300].decode('utf-8', 'replace')}"
                                 )
-                            elif event == "error":
-                                message = (
-                                    data.get("message")
-                                    or data.get("error")
-                                    or "视频生成失败"
-                                )
-                                raise RuntimeError(str(message))
-                            elif event == "result":
-                                result = data
-                            elif event == "done":
-                                break
-                        break
+                            base_used = base
+                            event = ""
+                            async for line in resp.aiter_lines():
+                                if not line:
+                                    continue
+                                if line.startswith("event:"):
+                                    event = line.split(":", 1)[1].strip()
+                                    continue
+                                if not line.startswith("data:"):
+                                    continue
+                                raw = line.split(":", 1)[1].strip()
+                                try:
+                                    data = json.loads(raw)
+                                except ValueError:
+                                    continue
+                                if event == "heartbeat":
+                                    self.store.update(
+                                        job_id,
+                                        progress=f"processing {int(time.time() - started)}s",
+                                    )
+                                elif event == "error":
+                                    message = (
+                                        data.get("message")
+                                        or data.get("error")
+                                        or "视频生成失败"
+                                    )
+                                    raise RuntimeError(str(message))
+                                elif event == "result":
+                                    result = data
+                                elif event == "done":
+                                    break
+                            break
+                    except httpx.HTTPError as exc:
+                        # 已经收到结果后中途断开不再重试，避免重复生成
+                        if result is not None:
+                            raise
+                        last_error = f"{base} {type(exc).__name__}: {exc}"
+                        continue
             if result is None or not result.get("uri"):
                 raise RuntimeError(f"视频生成失败：{last_error or '没有结果'}")
 

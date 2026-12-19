@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import os
 import threading
+import time
 from typing import Iterable, Optional
+
+# 共享模式下的在途租约：worker 定时续租，进程异常退出后最多这么久自动失效
+INFLIGHT_TTL = 300
 
 from ..security import now_ts
 from .store import (
@@ -27,8 +32,13 @@ class AccountRouter:
         min_credits: float = 100.0,
         prefer_expiring: bool = True,
         expiring_window: int = 14 * 86400,
+        shared: bool = False,
     ) -> None:
         self.store = store
+        # shared=True 时在途计数写 SQLite（多 worker 共享容量），否则只放内存
+        self._shared = bool(shared)
+        self._rows: dict[str, list[int]] = {}
+        self._rows_lock = threading.Lock()
         self.affinity_ttl = max(0, int(affinity_ttl))
         self.cooldown = max(30, int(cooldown))
         self.rotation_idle_seconds = max(0, int(rotation_idle_seconds))
@@ -86,10 +96,47 @@ class AccountRouter:
         return result
 
     def acquire(self, account_id: str) -> None:
+        if self._shared:
+            now = int(time.time())
+            with self.store.db.tx() as conn:
+                cursor = conn.execute(
+                    "INSERT INTO account_inflight(account_id, owner_pid, created_at, "
+                    "expires_at) VALUES(?,?,?,?)",
+                    (account_id, os.getpid(), now, now + INFLIGHT_TTL),
+                )
+                row_id = int(cursor.lastrowid or 0)
+            with self._rows_lock:
+                self._rows.setdefault(account_id, []).append(row_id)
+            return
         with self._lock:
             self._inflight[account_id] = self._inflight.get(account_id, 0) + 1
 
     def release(self, account_id: str) -> None:
+        if self._shared:
+            row_id: Optional[int] = None
+            with self._rows_lock:
+                rows = self._rows.get(account_id) or []
+                if rows:
+                    row_id = rows.pop()
+                    if not rows:
+                        self._rows.pop(account_id, None)
+            try:
+                with self.store.db.tx() as conn:
+                    if row_id:
+                        conn.execute(
+                            "DELETE FROM account_inflight WHERE id = ?", (row_id,)
+                        )
+                    else:
+                        # 本地没有记录（例如进程重启后兜底）：删掉自己名下最近的一条
+                        conn.execute(
+                            "DELETE FROM account_inflight WHERE id IN ("
+                            "SELECT id FROM account_inflight WHERE account_id = ? "
+                            "AND owner_pid = ? ORDER BY id DESC LIMIT 1)",
+                            (account_id, os.getpid()),
+                        )
+            except Exception:
+                pass
+            return
         with self._lock:
             current = self._inflight.get(account_id, 0)
             if current <= 1:
@@ -98,8 +145,45 @@ class AccountRouter:
                 self._inflight[account_id] = current - 1
 
     def inflight(self, account_id: str) -> int:
+        if self._shared:
+            try:
+                return self._inflight_counts().get(account_id, 0)
+            except Exception:
+                return 0
         with self._lock:
             return self._inflight.get(account_id, 0)
+
+    def _inflight_counts(self) -> dict[str, int]:
+        """各账号当前有效的在途请求数（已扣除过期租约）。"""
+
+        now = int(time.time())
+        with self.store.db.read() as conn:
+            rows = conn.execute(
+                "SELECT account_id, COUNT(*) AS n FROM account_inflight "
+                "WHERE expires_at > ? GROUP BY account_id",
+                (now,),
+            ).fetchall()
+        return {str(row["account_id"]): int(row["n"] or 0) for row in rows}
+
+    def touch_leases(self) -> None:
+        """给自己的在途请求续租，避免长流式请求被当成过期记录清掉。"""
+
+        if not self._shared:
+            return
+        with self._rows_lock:
+            ids = [row_id for rows in self._rows.values() for row_id in rows]
+        if not ids:
+            return
+        expires = int(time.time()) + INFLIGHT_TTL
+        placeholders = ",".join("?" for _ in ids)
+        try:
+            with self.store.db.tx() as conn:
+                conn.execute(
+                    f"UPDATE account_inflight SET expires_at = ? WHERE id IN ({placeholders})",
+                    (expires, *ids),
+                )
+        except Exception:
+            pass
 
     def choose(
         self,
@@ -120,8 +204,15 @@ class AccountRouter:
             # momentarily busy; tool state is more important than balance.
             return by_id[preferred]
 
+        if self._shared:
+            try:
+                inflight = self._inflight_counts()
+            except Exception:
+                inflight = {}
+        else:
+            with self._lock:
+                inflight = dict(self._inflight)
         with self._lock:
-            inflight = dict(self._inflight)
             scope = ",".join(sorted(record.id for record in records))
             cursor = self._cursors.get(scope, 0)
         capacities = {

@@ -728,11 +728,15 @@ class ApiKeyStore:
             ).fetchone()
             if not row:
                 return
+            prompt = int(row["prompt_tokens"] or 0)
             new_cached = int(cached_tokens or 0)
+            # 缓存命中不可能超过这条记录自己的输入；多轮请求的账单折算
+            # 传进来偏大时在这里兜住，避免写入 cached > prompt 的脏行。
+            if prompt > 0:
+                new_cached = min(new_cached, prompt)
             new_credits = float(credits or 0.0)
             delta_cached = new_cached - int(row["cached_tokens"] or 0)
             delta_credits = new_credits - float(row["credits"] or 0.0)
-            prompt = int(row["prompt_tokens"] or 0)
             was_billed = bool(int(row["billing_ok"] or 0))
             conn.execute(
                 "UPDATE usage_events SET cached_tokens = ?, credits = ?, "

@@ -156,6 +156,9 @@ export type InstanceInfo = {
   uptime_seconds: number;
   mode: string;
   pid: number;
+  workers?: number;
+  leader?: boolean;
+  boot_id?: string;
   accounts: number;
   active_accounts: number;
   database: string;

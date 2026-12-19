@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, RotateCcw, Save, Trash2 } from "lucide-react";
+import { Plus, RotateCcw, Save, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "../lib/api";
 import type {
@@ -18,12 +18,19 @@ import { formatTime } from "../lib/format";
 import { Badge, Progress } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { SectionCard } from "../components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "../components/ui/dialog";
 import { PageHeader } from "../components/ui/feedback";
 import { FormField } from "../components/ui/form-field";
 import { IconAction } from "../components/ui/icon-action";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
-import { SegmentedControl } from "../components/ui/segmented";
+import { SegmentedControl, type SegmentOption } from "../components/ui/segmented";
 import { Skeleton } from "../components/ui/skeleton";
 import { Switch } from "../components/ui/switch";
 import {
@@ -76,7 +83,15 @@ const BOOLEAN_KEYS = [
   "native_v5",
   "prefer_expiring_credits",
   "refresh_device_info",
+  "auto_update",
 ] as const;
+
+// 自动更新允许的范围：补丁（1.6.1 → 1.6.2）、小版本（→ 1.7.0）；大版本留给「一键更新」手动确认
+type AutoUpdateScope = "patch" | "minor";
+const AUTO_UPDATE_SCOPES: readonly SegmentOption<AutoUpdateScope>[] = [
+  { value: "patch", label: "仅补丁" },
+  { value: "minor", label: "补丁和小版本" },
+];
 
 // 重启期间服务不可达属于正常现象，超过这个时长才判定失败
 const UPDATE_OFFLINE_LIMIT = 10 * 60_000;
@@ -96,7 +111,7 @@ function updateButtonLabel(job: UpdateJob | null, pending: boolean) {
   if (job?.status === "downloading") return "下载中…";
   if (job?.status === "installing") return "安装中…";
   if (job?.status === "restarting") return "重启中…";
-  return pending ? "准备中…" : "一键更新";
+    return pending ? "准备中…" : "一键更新";
 }
 
 function UpdateNotes({ notes }: { notes: string }) {
@@ -416,6 +431,12 @@ export function SettingsPage() {
     saveMutation.mutate({ key: "credit_refresh_times", value });
   }
 
+  // 自动更新允许的范围：改完立即保存
+  function changeAutoUpdateScope(value: AutoUpdateScope) {
+    setValues((current) => ({ ...current, auto_update_scope: value }));
+    saveMutation.mutate({ key: "auto_update_scope", value });
+  }
+
   async function changePassword(event: React.FormEvent) {
     event.preventDefault();
     if (newPassword.length < 8) {
@@ -446,6 +467,18 @@ export function SettingsPage() {
   );
   const updateInfo = updateQuery.data;
   const hasUpdate = Boolean(updateInfo?.available);
+  const autoUpdateScope: AutoUpdateScope =
+    values.auto_update_scope === "minor" ? "minor" : "patch";
+  const autoUpdateDisabled =
+    Boolean(updateInfo?.disabled) || Boolean(updateInfo?.self_update_disabled);
+  const autoUpdateOptions = useMemo(
+    () =>
+      AUTO_UPDATE_SCOPES.map((option) => ({
+        ...option,
+        disabled: autoUpdateDisabled,
+      })),
+    [autoUpdateDisabled],
+  );
   // 后端按阶段给出 1-100 的单调曲线，页面只展示这一条进度
   const progressPercent = !job
     ? 0
@@ -814,6 +847,27 @@ export function SettingsPage() {
                   ? "未配置更新源，当前版本不提供在线更新"
                   : "从 GitHub Release 检查并安装更新"
             }
+            actions={
+              // 自动更新开关与范围固定在标题右侧：切换时只改状态，不改变卡片布局
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-2 text-13 text-ink">
+                  <Switch
+                    checked={Boolean(values.auto_update)}
+                    onCheckedChange={(checked) => setField("auto_update", checked)}
+                    disabled={autoUpdateDisabled}
+                    aria-label="自动更新"
+                  />
+                  自动更新
+                </label>
+                <SegmentedControl
+                  value={autoUpdateScope}
+                  onChange={changeAutoUpdateScope}
+                  options={autoUpdateOptions}
+                  ariaLabel="自动更新的范围"
+                  size="sm"
+                />
+              </div>
+            }
           >
             {updateQuery.isLoading ? (
               <p className="text-13 text-muted">正在检查更新…</p>
@@ -842,6 +896,9 @@ export function SettingsPage() {
                         : hasUpdate
                           ? "发现新版本"
                           : "已是最新版本"}
+                  </p>
+                  <p className="mt-1 text-xs text-muted">
+                    开启自动更新后每小时检查一次，发现允许范围内的新版本会自动安装并重启（等到没有请求在处理时）；大版本请用「一键更新」
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1063,6 +1120,7 @@ function FingerprintRulesSection({ enabled }: { enabled: boolean }) {
   const queryClient = useQueryClient();
   const [rows, setRows] = useState<FingerprintRule[]>([]);
   const [dirty, setDirty] = useState(false);
+  const [open, setOpen] = useState(false);
 
   const rulesQuery = useQuery({
     queryKey: ["admin", "feature", "fingerprint-rules"],
@@ -1112,132 +1170,161 @@ function FingerprintRulesSection({ enabled }: { enabled: boolean }) {
   const activeCount = rows.filter((row) => !row.disabled && row.source.trim()).length;
 
   return (
-    <SectionCard
-      title="请求指纹清洗规则"
-      description="把系统提示和工具描述里的客户端名称逐字替换成中性说法；不改用户消息、历史对话和工具结果"
-    >
-      {!enabled ? (
-        <p className="mb-3 text-13 text-warning">请求指纹清洗已关闭，以下规则暂不生效。</p>
-      ) : null}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <p className="text-13 text-muted">
-          共 {rows.length} 条，生效 {activeCount} 条。内置规则始终生效，可以覆盖改写结果、停用或追加新规则；保存后对下一条请求生效，无需重启。
-        </p>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            onClick={() => {
-              setRows((current) => [
-                ...current,
-                { source: "", target: "", disabled: false, builtin: false },
-              ]);
-              setDirty(true);
-            }}
-          >
-            <Plus className="h-4 w-4" />
-            新增规则
-          </Button>
-          <Button onClick={() => save.mutate()} disabled={!dirty || save.isPending}>
-            <Save className="h-4 w-4" />
-            {save.isPending ? "保存中…" : "保存"}
+    <>
+      <SectionCard
+        title="请求指纹清洗规则"
+        description="把系统提示和工具描述里的客户端名称逐字替换成中性说法；不改用户消息、历史对话和工具结果"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-13 text-ink">
+              共 {rows.length} 条规则，生效 {activeCount} 条
+            </p>
+            <p className="mt-1 text-xs text-muted">
+              {enabled
+                ? "点击管理规则，查看或编辑内置与自定义规则"
+                : "请求指纹清洗已关闭，规则暂不生效"}
+            </p>
+          </div>
+          <Button variant="outline" onClick={() => setOpen(true)}>
+            <Settings2 className="h-4 w-4" />
+            管理规则
           </Button>
         </div>
-      </div>
-      {rulesQuery.isLoading ? (
-        <p className="text-13 text-muted">正在加载规则…</p>
-      ) : rulesQuery.isError ? (
-        <p className="text-13 text-danger">
-          {rulesQuery.error instanceof Error ? rulesQuery.error.message : "规则加载失败"}
-        </p>
-      ) : (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              {["原文", "改写为", "来源", "启用", "操作"].map((label) => (
-                <TableHead key={label}>{label}</TableHead>
-              ))}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((row, index) => {
-              // 内置规则被改过（改写结果不同或已停用）时可以一键恢复
-              const changed =
-                row.builtin &&
-                (row.target.trim() !== (defaults.get(row.source) ?? "") || row.disabled);
-              return (
-                <TableRow
-                  key={row.builtin ? row.source : `custom-${index}`}
-                  className={row.disabled ? "opacity-60" : undefined}
-                >
-                  <TableCell className="w-[30%]">
-                    {row.builtin ? (
-                      <span className="text-13 text-ink">{row.source}</span>
-                    ) : (
-                      <Input
-                        value={row.source}
-                        placeholder="要替换的原文，例如 Claude Code"
-                        onChange={(event) => update(index, { source: event.target.value })}
-                      />
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <Input
-                      value={row.target}
-                      placeholder="留空表示直接删除该名称"
-                      onChange={(event) => update(index, { target: event.target.value })}
-                    />
-                  </TableCell>
-                  <TableCell>
-                    {row.builtin ? (
-                      <Badge variant="muted">内置</Badge>
-                    ) : (
-                      <Badge variant="accent">自定义</Badge>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <Switch
-                      checked={!row.disabled}
-                      onCheckedChange={(checked) => update(index, { disabled: !checked })}
-                      aria-label={`启用规则 ${row.source || index + 1}`}
-                    />
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex items-center gap-1">
-                      {changed ? (
-                        <IconAction
-                          label="恢复内置默认"
-                          onClick={() =>
-                            update(index, {
-                              target: defaults.get(row.source) ?? "",
-                              disabled: false,
-                            })
-                          }
-                        >
-                          <RotateCcw className="h-4 w-4" />
-                        </IconAction>
-                      ) : null}
-                      {!row.builtin ? (
-                        <IconAction
-                          label="删除该规则"
-                          onClick={() => {
-                            setRows((current) =>
-                              current.filter((_, position) => position !== index),
-                            );
-                            setDirty(true);
-                          }}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </IconAction>
-                      ) : null}
-                    </div>
-                  </TableCell>
+      </SectionCard>
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>请求指纹清洗规则</DialogTitle>
+            <DialogDescription>
+              内置规则始终生效，可以覆盖改写结果、停用或追加新规则；保存后对下一条请求生效，无需重启。
+            </DialogDescription>
+          </DialogHeader>
+          {!enabled ? (
+            <p className="text-13 text-warning">请求指纹清洗已关闭，以下规则暂不生效。</p>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-13 text-muted">
+              共 {rows.length} 条，生效 {activeCount} 条
+            </p>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setRows((current) => [
+                    ...current,
+                    { source: "", target: "", disabled: false, builtin: false },
+                  ]);
+                  setDirty(true);
+                }}
+              >
+                <Plus className="h-4 w-4" />
+                新增规则
+              </Button>
+              <Button onClick={() => save.mutate()} disabled={!dirty || save.isPending}>
+                <Save className="h-4 w-4" />
+                {save.isPending ? "保存中…" : "保存"}
+              </Button>
+            </div>
+          </div>
+          {rulesQuery.isLoading ? (
+            <p className="text-13 text-muted">正在加载规则…</p>
+          ) : rulesQuery.isError ? (
+            <p className="text-13 text-danger">
+              {rulesQuery.error instanceof Error ? rulesQuery.error.message : "规则加载失败"}
+            </p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  {["原文", "改写为", "来源", "启用", "操作"].map((label) => (
+                    <TableHead key={label}>{label}</TableHead>
+                  ))}
                 </TableRow>
-              );
-            })}
-          </TableBody>
-        </Table>
-      )}
-    </SectionCard>
+              </TableHeader>
+              <TableBody>
+                {rows.map((row, index) => {
+                  // 内置规则被改过（改写结果不同或已停用）时可以一键恢复
+                  const changed =
+                    row.builtin &&
+                    (row.target.trim() !== (defaults.get(row.source) ?? "") || row.disabled);
+                  return (
+                    <TableRow
+                      key={row.builtin ? row.source : `custom-${index}`}
+                      className={row.disabled ? "opacity-60" : undefined}
+                    >
+                      <TableCell className="w-[30%]">
+                        {row.builtin ? (
+                          <span className="text-13 text-ink">{row.source}</span>
+                        ) : (
+                          <Input
+                            value={row.source}
+                            placeholder="要替换的原文，例如 Claude Code"
+                            onChange={(event) => update(index, { source: event.target.value })}
+                          />
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <Input
+                          value={row.target}
+                          placeholder="留空表示直接删除该名称"
+                          onChange={(event) => update(index, { target: event.target.value })}
+                        />
+                      </TableCell>
+                      <TableCell>
+                        {row.builtin ? (
+                          <Badge variant="muted">内置</Badge>
+                        ) : (
+                          <Badge variant="accent">自定义</Badge>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <Switch
+                          checked={!row.disabled}
+                          onCheckedChange={(checked) => update(index, { disabled: !checked })}
+                          aria-label={`启用规则 ${row.source || index + 1}`}
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1">
+                          {changed ? (
+                            <IconAction
+                              label="恢复内置默认"
+                              onClick={() =>
+                                update(index, {
+                                  target: defaults.get(row.source) ?? "",
+                                  disabled: false,
+                                })
+                              }
+                            >
+                              <RotateCcw className="h-4 w-4" />
+                            </IconAction>
+                          ) : null}
+                          {!row.builtin ? (
+                            <IconAction
+                              label="删除该规则"
+                              onClick={() => {
+                                setRows((current) =>
+                                  current.filter((_, position) => position !== index),
+                                );
+                                setDirty(true);
+                              }}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </IconAction>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 

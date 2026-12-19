@@ -18,6 +18,7 @@ from .accounts.store import AccountStore, STATUS_ACTIVE
 from .admin import AdminStore
 from .api_keys import ApiKeyStore
 from . import checkin as checkin_service
+from . import update as update_service
 from . import maintenance as maintenance_service
 from .config import Config
 from .db import Database
@@ -136,6 +137,8 @@ def create_admin_console_router(
     pools: Any,
     transport: Any = None,
     ensure_device: Any = None,
+    coordinator: Any = None,
+    boot_id: str = "",
 ) -> APIRouter:
     router = APIRouter(prefix="/admin/api")
 
@@ -164,6 +167,8 @@ def create_admin_console_router(
             "allow_unknown_models": False,
             "native_tools": config.native_tools,
             "native_v5": config.native_v5,
+            "auto_update": config.auto_update,
+            "auto_update_scope": config.auto_update_scope,
             "send_max_tokens": False,
             "send_reasoning_effort": True,
             "sse_heartbeat": 0,
@@ -769,6 +774,9 @@ def create_admin_console_router(
             "uptime_seconds": max(0, int(time.time()) - started_at),
             "mode": "async",
             "pid": os.getpid(),
+            "workers": max(1, int(getattr(config, "workers", 1) or 1)),
+            "leader": bool(getattr(coordinator, "is_leader", False)),
+            "boot_id": boot_id,
             "accounts": len(records),
             "active_accounts": sum(
                 1 for row in records if row.status == STATUS_ACTIVE
@@ -987,6 +995,15 @@ def create_admin_console_router(
     def checkin_auto(_: str = Depends(current_admin)) -> dict[str, Any]:
         return checkin_service.AutoCheckin(checkin).status()
 
+    @router.get("/checkin/today")
+    def checkin_today(_: str = Depends(current_admin)) -> dict[str, Any]:
+        """今天已有签到记录的账号，账号页据此显示已签并跳过重复签到。"""
+        return {
+            "ok": True,
+            "day": dt.date.today().isoformat(),
+            "signed": checkin.signed_today_ids(),
+        }
+
     @router.post("/accounts/refresh-all")
     async def refresh_all(
         pool_id: str = "", _: str = Depends(current_admin)
@@ -1037,6 +1054,8 @@ def create_admin_console_router(
             "models_list_work",
             "native_tools",
             "native_v5",
+            "auto_update",
+            "auto_update_scope",
             "prewarm_catalogs",
             "fingerprint_clean",
             "max_request_bytes",
@@ -1262,6 +1281,19 @@ def create_admin_console_router(
             elif key == "checkin_auto_time":
                 config.checkin_auto_time = str(value)
                 values[key] = config.checkin_auto_time
+            elif key == "auto_update":
+                config.auto_update = bool(value)
+                values[key] = config.auto_update
+            elif key == "auto_update_scope":
+                # 自动更新只认「仅补丁」和「补丁和小版本」，大版本留给手动的一键更新
+                text = str(value or "").strip().lower()
+                if text not in update_service.AUTO_UPDATE_SCOPES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="自动更新的范围只能是 patch 或 minor",
+                    )
+                config.auto_update_scope = text
+                values[key] = text
             elif key in {"account_stagger_seconds", "account_jitter_seconds"}:
                 upper = 600 if key == "account_stagger_seconds" else 3600
                 setattr(config, key, max(0, min(upper, int(value))))
@@ -1350,6 +1382,8 @@ def create_admin_console_router(
             "work_version_code",
             "native_tools",
             "native_v5",
+            "auto_update",
+            "auto_update_scope",
             "default_concurrency",
             "account_cooldown",
             "account_failover_limit",
@@ -1391,6 +1425,8 @@ def create_admin_console_router(
             if target in persist_keys:
                 db.set_setting("config:" + target, json.dumps(values[key]))
         if changed:
+            # 多 worker：配置版本号变化后，其他 worker 的同步循环会重新应用设置
+            db.set_setting("config:__revision", uuid.uuid4().hex)
             admin.audit(user_id, "settings_update", ",".join(changed))
         return {
             "ok": True,

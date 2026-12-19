@@ -36,6 +36,33 @@ def _releases_url() -> str:
     return f"https://api.github.com/repos/{repo}/releases/latest"
 
 
+def _releases_list_url() -> str:
+    repo = _repo()
+    if not repo:
+        return ""
+    return f"https://api.github.com/repos/{repo}/releases?per_page=30"
+
+
+# 一键更新允许的范围：patch 只升补丁版本（1.6.1 → 1.6.2），minor 升到同一大版本
+# 内的小版本（→ 1.7.0），all 不限制。大版本默认不自动升：接口或配置可能有不
+# 兼容的变化，要由管理员手动确认。
+UPDATE_SCOPES = ("patch", "minor", "all")
+# 自动更新只升补丁或小版本；大版本要由管理员用「一键更新」手动确认
+AUTO_UPDATE_SCOPES = ("patch", "minor")
+# 自动更新要等到没有请求在处理时才进行：重启会打断正在处理的请求
+AUTO_UPDATE_IDLE_SECONDS = 60
+# 最近一次收到请求的时刻，存在设置表里，多个 worker 共用
+LAST_REQUEST_KEY = "runtime:last_request_at"
+_EMPTY_RELEASE = {
+    "latest": "",
+    "notes": "",
+    "release_url": "",
+    "published_at": "",
+    "zip_url": "",
+    "sha_url": "",
+}
+
+
 # 后台每小时检查一次；页面打开或刷新时额外按需检查
 CACHE_TTL = 3600
 # 页面触发的检查最短间隔：防止连点刷新把 GitHub 未登录额度（60 次/小时）打满
@@ -87,14 +114,99 @@ def _headers() -> dict[str, str]:
     return {"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT}
 
 
+def update_scope(value: Any) -> str:
+    """允许的更新范围；无法识别的值按「补丁和小版本」处理。"""
+
+    text = str(value or "").strip().lower()
+    return text if text in UPDATE_SCOPES else "minor"
+
+
+def in_scope(current: str, target: str, scope: Any) -> bool:
+    """target 是否落在 current 允许更新的范围内。"""
+
+    level = update_scope(scope)
+    if level == "all":
+        return True
+    base, version = _version(current), _version(target)
+    if not base or not version:
+        return False
+    # 补丁：大版本和小版本号都不变；小版本：只有大版本号不变
+    kept = 1 if level == "minor" else 2
+    return version[:kept] == base[:kept]
+
+
+def _release_fields(data: Any) -> dict[str, Any]:
+    """从一条 Release 记录里取出更新要用的字段。"""
+
+    if not isinstance(data, dict):
+        return dict(_EMPTY_RELEASE)
+    assets = data.get("assets") if isinstance(data.get("assets"), list) else []
+    zip_asset = next(
+        (item for item in assets if str(item.get("name", "")).endswith(".zip")),
+        None,
+    )
+    sha_asset = next(
+        (
+            item
+            for item in assets
+            if str(item.get("name", "")).endswith(".zip.sha256")
+        ),
+        None,
+    )
+    return {
+        "latest": str(data.get("tag_name") or "").strip(),
+        "notes": str(data.get("body") or "")[:20000],
+        "release_url": str(data.get("html_url") or ""),
+        "published_at": str(data.get("published_at") or ""),
+        "zip_url": str((zip_asset or {}).get("browser_download_url") or ""),
+        "sha_url": str((sha_asset or {}).get("browser_download_url") or ""),
+    }
+
+
+def _newest_in_scope(
+    client: httpx.Client, current: str, scope: str
+) -> dict[str, Any]:
+    """发布列表里比 current 新、并且在允许范围内的最新版本。
+
+    列表接口按发布时间排序，不保证版本号从新到旧，所以逐个比较版本号。
+    """
+
+    url = _releases_list_url()
+    if not url:
+        return dict(_EMPTY_RELEASE)
+    try:
+        response = client.get(url)
+        response.raise_for_status()
+        items = response.json()
+    except Exception:
+        return dict(_EMPTY_RELEASE)
+    base = _version(current)
+    chosen: dict[str, Any] = dict(_EMPTY_RELEASE)
+    chosen_version = base
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+            continue
+        tag = str(item.get("tag_name") or "").strip()
+        version = _version(tag)
+        if version > chosen_version and in_scope(current, tag, scope):
+            chosen, chosen_version = _release_fields(item), version
+    return chosen
+
+
 def check_update(
     current: str,
     *,
     force: bool = False,
     max_age: float | None = None,
+    scope: str = "all",
 ) -> dict[str, Any]:
-    """查询最新 Release；max_age 可临时缩短缓存时间（页面刷新用）。"""
+    """查询可更新到的 Release；max_age 可临时缩短缓存时间（页面刷新用）。
 
+    scope 是允许更新的范围：最新版本不在范围内时，改到发布列表里找范围内最新的
+    一个。返回的 latest 是范围内可更新到的版本，latest_any 是不分范围的最新版本。
+    """
+
+    level = update_scope(scope)
     now = time.monotonic()
     ttl = (
         CACHE_TTL
@@ -103,15 +215,22 @@ def check_update(
     )
     with _cache_lock:
         cached = _cache.get("data")
-        if not force and cached is not None and now - float(_cache["at"]) < ttl:
+        if (
+            not force
+            and cached is not None
+            and cached.get("scope", "all") == level
+            and now - float(_cache["at"]) < ttl
+        ):
             return dict(cached)
 
     result: dict[str, Any] = {
         "ok": False,
         "current": current,
         "latest": "",
+        "latest_any": "",
         "available": False,
         "error": "",
+        "scope": level,
     }
     url = _releases_url()
     if not url:
@@ -122,44 +241,23 @@ def check_update(
             _cache["data"] = dict(result)
             _cache["at"] = now
         return result
+    current_version = _version(current)
     try:
         with httpx.Client(
             timeout=10, follow_redirects=True, headers=_headers()
         ) as client:
             response = client.get(url)
             response.raise_for_status()
-            data = response.json()
-        latest = str(data.get("tag_name") or "").strip()
-        assets = data.get("assets") if isinstance(data.get("assets"), list) else []
-        zip_asset = next(
-            (item for item in assets if str(item.get("name", "")).endswith(".zip")),
-            None,
-        )
-        sha_asset = next(
-            (
-                item
-                for item in assets
-                if str(item.get("name", "")).endswith(".zip.sha256")
-            ),
-            None,
-        )
-        latest_version = _version(latest)
-        result.update(
-            {
-                "ok": True,
-                "latest": latest,
-                "available": bool(
-                    latest_version and latest_version > _version(current)
-                ),
-                "notes": str(data.get("body") or "")[:20000],
-                "release_url": str(data.get("html_url") or ""),
-                "published_at": str(data.get("published_at") or ""),
-                "zip_url": str((zip_asset or {}).get("browser_download_url") or ""),
-                "sha_url": str((sha_asset or {}).get("browser_download_url") or ""),
-            }
-        )
-        if result["available"] and (not result["zip_url"] or not result["sha_url"]):
-            result["available"] = False
+            fields = _release_fields(response.json())
+            newer = bool(_version(fields["latest"]) > current_version)
+            result["latest_any"] = fields["latest"] if newer else ""
+            if newer and not in_scope(current, fields["latest"], level):
+                fields = _newest_in_scope(client, current, level)
+        result.update(fields)
+        newer = bool(_version(fields["latest"]) > current_version)
+        result["ok"] = True
+        result["available"] = bool(newer and fields["zip_url"] and fields["sha_url"])
+        if newer and not result["available"]:
             result["error"] = "release assets missing"
     except Exception as exc:
         result["error"] = str(exc)[:300]
@@ -168,6 +266,52 @@ def check_update(
         _cache["at"] = time.monotonic()
         _cache["data"] = result
     return dict(result)
+
+
+def idle_seconds(db: Any, now: float | None = None) -> float:
+    """距离最近一次请求活动过了多少秒；有请求正在处理时返回 0。"""
+
+    moment = time.time() if now is None else float(now)
+    try:
+        with db.read() as conn:
+            row = conn.execute(
+                "SELECT MAX(created_at) FROM account_inflight WHERE expires_at > ?",
+                (int(moment),),
+            ).fetchone()
+        if row and row[0]:
+            return 0.0
+        raw = db.get_setting(LAST_REQUEST_KEY)
+    except Exception:
+        return 0.0
+    try:
+        latest = float(json.loads(raw))
+    except (TypeError, ValueError):
+        latest = 0.0
+    return max(0.0, moment - latest)
+
+
+def auto_update_once(config: Any, db: Any, current: str) -> tuple[str, float, str]:
+    """自动更新的一次检查，返回（结果，距最近一次请求活动的秒数，可更新到的版本）。
+
+    结果有四种：none 没有允许范围内的新版本；postponed 有新版本但最近还有请求，
+    稍后再试；started 已经开始下载安装；failed 发起失败。
+    """
+
+    scope = str(getattr(config, "auto_update_scope", "") or "").strip().lower()
+    if scope not in AUTO_UPDATE_SCOPES:
+        scope = "patch"
+    info = check_update(current, max_age=300, scope=scope)
+    if not info.get("available"):
+        return "none", 0.0, str(info.get("latest") or "")
+    idle = idle_seconds(db)
+    if idle < AUTO_UPDATE_IDLE_SECONDS:
+        return "postponed", idle, str(info.get("latest") or "")
+    result = apply_update(config, current, scope=scope)
+    return (
+        "started" if result.get("ok") else "failed",
+        idle,
+        str(info.get("latest") or ""),
+    )
 
 
 # -- progress state ---------------------------------------------------------
@@ -432,6 +576,19 @@ def _prepare(
     return archive_path, staging
 
 
+def _server_pid() -> int:
+    """需要停止并重启的进程号。
+
+    多 worker 模式下请求由 worker 处理，但服务主进程是启动 run.py 的父进程；
+    run.py 会把主进程号写进 TRAE_MOUTH_MASTER_PID。单进程时就是当前进程。
+    """
+
+    try:
+        return int(os.environ.get("TRAE_MOUTH_MASTER_PID", "") or os.getpid())
+    except ValueError:
+        return os.getpid()
+
+
 def _launch(
     config: Any,
     archive_path: Path,
@@ -456,7 +613,7 @@ def _launch(
         "--archive",
         str(archive_path),
         "--pid",
-        str(os.getpid()),
+        str(_server_pid()),
         "--python",
         sys.executable,
         "--log",
@@ -641,14 +798,18 @@ def import_update(config: Any, current: str, upload: Path) -> dict[str, Any]:
     }
 
 
-def apply_update(config: Any, current: str) -> dict[str, Any]:
+def apply_update(config: Any, current: str, scope: Any = "all") -> dict[str, Any]:
     global _applying
     with _apply_lock:
         if _applying:
             return {"ok": False, "error": "update already running"}
         _applying = True
 
-    info = check_update(current, force=True)
+    try:
+        info = check_update(current, force=True, scope=scope)
+    except Exception:
+        _applying = False
+        raise
     if not info.get("available"):
         _applying = False
         return {
@@ -656,6 +817,8 @@ def apply_update(config: Any, current: str) -> dict[str, Any]:
             "error": info.get("error") or "no_update",
             "current": current,
             "latest": info.get("latest", ""),
+            "latest_any": info.get("latest_any", ""),
+            "scope": info.get("scope", ""),
         }
 
     job: dict[str, Any] = {

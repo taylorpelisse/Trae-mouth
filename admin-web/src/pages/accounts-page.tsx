@@ -1205,6 +1205,7 @@ export function AccountsPage() {
         open={checkinOpen}
         onOpenChange={setCheckinOpen}
         accounts={accounts}
+        pools={pools}
       />
     </>
   );
@@ -2451,28 +2452,52 @@ function checkinStatusClass(status: string): string {
   return "text-muted";
 }
 
+// 今天已有签到记录的账号：账号页据此显示已签，不再向上游查询
+type CheckinToday = { ok: boolean; signed: string[] };
+
 function CheckinDialog({
   open,
   onOpenChange,
   accounts,
+  pools,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   accounts: Account[];
+  pools: AccountPool[];
 }) {
   const [state, setState] = useState<Record<string, CheckinResult>>({});
   const [running, setRunning] = useState(false);
   const [summary, setSummary] = useState("");
   const [autoOpen, setAutoOpen] = useState(false);
   const [autoLabel, setAutoLabel] = useState("");
+  const [signedToday, setSignedToday] = useState<string[]>([]);
+  // 手动签到的范围：只列出并签到所选账号池里的账号，默认全部账号。
+  // 它只影响这里的列表和「开始签到」，自动签到始终是全部账号
+  const [scope, setScope] = useState(POOL_ALL);
 
-  // 弹窗打开时读一次自动签到的当前设置，用来显示按钮文字
+  // 弹窗打开时读一次自动签到的当前设置，用来显示按钮文字；
+  // 再读今天已签的账号，直接显示已签
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    setState({});
+    setSummary("");
     apiGet<{ settings?: AutoCheckinSettings }>("/settings", { silent: true })
       .then((data) => {
-        if (!cancelled) setAutoLabel(describeAutoCheckin(data.settings));
+        if (cancelled) return;
+        setAutoLabel(describeAutoCheckin(data.settings));
+      })
+      .catch(() => undefined);
+    apiGet<CheckinToday>("/checkin/today", { silent: true })
+      .then((data) => {
+        if (cancelled) return;
+        setSignedToday(data.signed);
+        setState(
+          Object.fromEntries(
+            data.signed.map((id) => [id, { status: "今日已签" }]),
+          ),
+        );
       })
       .catch(() => undefined);
     return () => {
@@ -2480,12 +2505,27 @@ function CheckinDialog({
     };
   }, [open]);
 
+  const scopedAccounts =
+    scope === POOL_ALL
+      ? accounts
+      : scope === POOL_NONE
+        ? accounts.filter((account) => !account.pool_id)
+        : accounts.filter((account) => account.pool_id === scope);
+  const signedSet = new Set(signedToday);
+  const signedHere = scopedAccounts.filter((account) => signedSet.has(account.id));
+  const allSigned =
+    scopedAccounts.length > 0 && signedHere.length === scopedAccounts.length;
+
   async function start() {
+    // 今天已有记录的账号不再询问上游，直接计入已签
+    const pending = scopedAccounts.filter((account) => !signedSet.has(account.id));
+    if (pending.length === 0) return;
     setRunning(true);
-    setState({});
     setSummary("");
-    const next: Record<string, CheckinResult> = {};
-    for (const account of accounts) {
+    const next: Record<string, CheckinResult> = Object.fromEntries(
+      signedHere.map((account) => [account.id, { status: "今日已签" }]),
+    );
+    for (const account of pending) {
       setState((current) => ({
         ...current,
         [account.id]: { status: "签到中…" },
@@ -2509,24 +2549,43 @@ function CheckinDialog({
       }));
     }
     setRunning(false);
+    setSignedToday((current) =>
+      Array.from(
+        new Set([
+          ...current,
+          ...pending
+            .filter((account) => next[account.id].status === "签到成功")
+            .map((account) => account.id),
+        ]),
+      ),
+    );
     const success = Object.values(next).filter(
       (item) => item.status === "签到成功" || item.status === "今日已签",
     ).length;
-    setSummary(`签到成功 ${success} / ${accounts.length} 个账号`);
+    setSummary(`签到成功 ${success} / ${scopedAccounts.length} 个账号`);
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-xl">
         <DialogHeader>
-          <DialogTitle>每日签到</DialogTitle>
+          {/* （已签数/总数）已签：已签数标绿，其余沿用标题的黑色 */}
+          <DialogTitle>
+            每日签到
+            <span className="ml-2 text-13 font-normal text-ink">
+              （<span className="text-accent">{signedHere.length}</span>/{scopedAccounts.length}）{signedHere.length > 0 ? "已签" : "未签"}
+            </span>
+          </DialogTitle>
           <DialogDescription>
-            按账号逐个查询状态并补签，失败原因会显示在对应账号下。
+            按账号逐个查询状态并补签，失败原因会显示在对应账号下；今天已有签到记录的账号直接显示已签。
           </DialogDescription>
         </DialogHeader>
         <div className="max-h-[240px] overflow-y-auto overscroll-contain rounded-tile border border-border bg-canvas/40">
+          {scopedAccounts.length === 0 ? (
+            <p className="px-3 py-6 text-center text-13 text-muted">这个账号池里没有账号</p>
+          ) : null}
           <div className="divide-y divide-border/70">
-            {accounts.map((account) => {
+            {scopedAccounts.map((account) => {
               const result = state[account.id];
               return (
                 <div
@@ -2562,14 +2621,32 @@ function CheckinDialog({
           {summary ? (
             <p className="mr-auto self-center text-13 text-muted">{summary}</p>
           ) : null}
+          {/* 手动签到的范围；自动签到不受它影响 */}
+          <Select value={scope} onValueChange={setScope}>
+            <SelectTrigger className="w-36 shrink-0" aria-label="签到账号池">
+              <SelectValue placeholder="账号池" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={POOL_ALL}>全部账号</SelectItem>
+              <SelectItem value={POOL_NONE}>未分组</SelectItem>
+              {pools.map((pool) => (
+                <SelectItem key={pool.id} value={pool.id}>
+                  {pool.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Button variant="outline" onClick={() => setAutoOpen(true)}>
             {autoLabel || "自动签到"}
           </Button>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             关闭
           </Button>
-          <Button onClick={start} disabled={running || accounts.length === 0}>
-            {running ? "签到中…" : "开始签到"}
+          <Button
+            onClick={start}
+            disabled={running || scopedAccounts.length === 0 || allSigned}
+          >
+            {running ? "签到中…" : allSigned ? "今日已签" : "开始签到"}
           </Button>
         </DialogFooter>
         {/* 嵌套弹窗要渲染在父弹窗内容里面，否则父弹窗会把焦点移动当成点到外面而关闭 */}

@@ -62,6 +62,8 @@ from .admin_tokens import AdminTokenStore, TOKEN_PREFIX
 from .config import Config
 from .db import Database
 from . import import_handoff
+from . import runtime
+from . import restart as restart_module
 from . import features
 from . import fingerprint
 from .events import EventBus
@@ -78,7 +80,8 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.6.1"
+VERSION = "1.6.2"
+BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
 CSRF_COOKIE = "tm_csrf"
@@ -590,6 +593,8 @@ PERSISTED_SETTING_KEYS = (
     "models_list_work",
     "native_tools",
     "native_v5",
+    "auto_update",
+    "auto_update_scope",
     "default_concurrency",
     "account_cooldown",
     "account_failover_limit",
@@ -728,12 +733,29 @@ async def _scheduled_update_check(config: Optional[Config] = None) -> None:
         return
     # 启动后先等一分钟再查，避免重启瞬间打 GitHub；之后每小时检查一次
     await asyncio.sleep(60)
+    db = Database(config.db_path) if config is not None else None
     while True:
+        delay = 3600
         try:
-            await asyncio.to_thread(update_service.check_update, VERSION, force=True)
+            if db is not None and getattr(config, "auto_update", False):
+                # 自动更新：有允许范围内的新版本、但最近还有请求在处理时，几分钟后再看
+                status, idle, latest = await asyncio.to_thread(
+                    update_service.auto_update_once, config, db, VERSION
+                )
+                if status == "postponed":
+                    delay = 300
+                if status != "none":
+                    logger.info(
+                        "auto update %s: target=%s idle_seconds=%.0f",
+                        status,
+                        latest,
+                        idle,
+                    )
+            else:
+                await asyncio.to_thread(update_service.check_update, VERSION, force=True)
         except Exception:
             logger.exception("scheduled update check failed")
-        await asyncio.sleep(3600)
+        await asyncio.sleep(delay)
 
 
 async def _auto_checkin_loop(service: Any) -> None:
@@ -777,6 +799,13 @@ async def _media_cleanup_loop(media: Any, config: Config) -> None:
         await asyncio.sleep(6 * 3600)
 
 
+def _multi_worker(config: Config) -> bool:
+    flag = str(os.environ.get("TRAE_MOUTH_MULTI_WORKER", "")).lower()
+    if flag in {"1", "true", "yes", "on"}:
+        return True
+    return int(getattr(config, "workers", 1) or 1) > 1
+
+
 def create_app(
     config: Optional[Config] = None,
     *,
@@ -787,6 +816,7 @@ def create_app(
         level=getattr(logging, config.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    multi_worker = _multi_worker(config)
 
     db = Database(config.db_path)
     db.migrate()
@@ -820,12 +850,13 @@ def create_app(
         api_keys=api_keys,
         ensure_device=_ensure_local_device,
         transport=transport,
+        fail_stale_on_init=not multi_worker,
     )
     admin = AdminStore(db)
     health_store = ModelHealthStore(db)
     pools = PoolStore(db)
-    limiter = LoginLimiter()
-    events = EventBus()
+    limiter = LoginLimiter(db=db if multi_worker else None)
+    events = EventBus(db if multi_worker else None)
     checkin = checkin_service.CheckinService(
         config=config, db=db, accounts=accounts, transport=transport
     )
@@ -842,6 +873,7 @@ def create_app(
         ide_version=config.ide_version,
         ide_version_code=config.ide_version_code,
         use_device_info=config.refresh_device_info,
+        shared=multi_worker,
     )
     maintenance = maintenance_service.AccountMaintenance(
         config=config,
@@ -849,7 +881,9 @@ def create_app(
         accounts=accounts,
         refresher=refresher,
         transport=transport,
+        shared=multi_worker,
     )
+    coordinator = runtime.Coordinator(db, enabled=multi_worker)
 
     # 签到结束立刻做一次积分校准：签到奖励和当天的消耗直接反映到余额，
     # 不用等下一个刷新时刻。签到成功的账号优先，没有就全体。
@@ -874,61 +908,188 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        lock_fd = _acquire_instance_lock(config.data_dir / "trae_mouth.lock")
         events.bind_loop(asyncio.get_running_loop())
-        update_service.reconcile(config, VERSION)
-        if config.admin_password and not admin.has_admin():
-            try:
-                admin.create_admin(config.admin_username, config.admin_password)
-                logger.info("created initial admin from environment")
-            except Exception:
-                logger.exception("failed to bootstrap admin")
         import_handoff.clear_expired(config)
-        refresher.start()
-        update_task = asyncio.create_task(_scheduled_update_check(config))
-        auto_checkin_task = asyncio.create_task(_auto_checkin_loop(checkin))
-        maintenance_task = asyncio.create_task(_maintenance_loop(maintenance))
-        billing_task = asyncio.create_task(_billing_poll_loop(maintenance, config))
-        media_cleanup_task = asyncio.create_task(
-            _media_cleanup_loop(media, config)
-        )
-        # 启动流程走到这里说明新版本可以正常工作：确认这次更新并清理旧备份
-        try:
-            update_service.commit_pending(config)
-        except Exception:
-            logger.debug("failed to commit pending update", exc_info=True)
+        if not multi_worker:
+            lock_fd = _acquire_instance_lock(config.data_dir / "trae_mouth.lock")
+            update_service.reconcile(config, VERSION)
+            if config.admin_password and not admin.has_admin():
+                try:
+                    admin.create_admin(config.admin_username, config.admin_password)
+                    logger.info("created initial admin from environment")
+                except Exception:
+                    logger.exception("failed to bootstrap admin")
+            refresher.start()
+            update_task = asyncio.create_task(_scheduled_update_check(config))
+            auto_checkin_task = asyncio.create_task(_auto_checkin_loop(checkin))
+            maintenance_task = asyncio.create_task(_maintenance_loop(maintenance))
+            billing_task = asyncio.create_task(_billing_poll_loop(maintenance, config))
+            media_cleanup_task = asyncio.create_task(
+                _media_cleanup_loop(media, config)
+            )
+            # 启动流程走到这里说明新版本可以正常工作：确认这次更新并清理旧备份
+            try:
+                update_service.commit_pending(config)
+            except Exception:
+                logger.debug("failed to commit pending update", exc_info=True)
+            try:
+                yield
+            finally:
+                for task in (
+                    update_task,
+                    auto_checkin_task,
+                    maintenance_task,
+                    billing_task,
+                    media_cleanup_task,
+                ):
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                refresher.stop()
+                if http_client is not None:
+                    await http_client.aclose()
+                _release_instance_lock(lock_fd)
+            return
+
+        # 多 worker：后台任务只在主 worker（leader）上运行，其余 worker 只处理请求
+        last_revision = [db.get_setting("config:__revision")]
+
+        def _sync_runtime() -> None:
+            current = db.get_setting("config:__revision")
+            if current != last_revision[0]:
+                last_revision[0] = current
+                _apply_persisted_settings(config, db)
+                accounts.default_concurrency = max(
+                    1, int(config.default_concurrency or 1)
+                )
+                refresher.refresh_window = config.refresh_window
+                refresher.interval = config.refresh_interval
+                refresher.use_device_info = config.refresh_device_info
+                catalog_cache.ttl = config.model_catalog_ttl
+                account_router.cooldown = config.account_cooldown
+                account_router.min_credits = config.min_account_credits
+                account_router.prefer_expiring = config.prefer_expiring_credits
+                account_router.rotation_credit_share = (
+                    config.account_rotation_credit_share
+                )
+            catalog_cache.sync_from_db()
+            features.refresh()
+            fingerprint.refresh()
+            account_router.touch_leases()
+
+        async def _runtime_sync_loop() -> None:
+            while True:
+                try:
+                    await asyncio.to_thread(_sync_runtime)
+                except Exception:
+                    logger.debug("runtime sync failed", exc_info=True)
+                await asyncio.sleep(1.0)
+
+        leader_state: dict[str, Any] = {
+            "started": False,
+            "tasks": [],
+            "prewarm": None,
+        }
+
+        def _start_leader_jobs() -> None:
+            if leader_state["started"]:
+                return
+            leader_state["started"] = True
+            logger.info("worker %s became leader", os.getpid())
+            if config.admin_password and not admin.has_admin():
+                try:
+                    admin.create_admin(config.admin_username, config.admin_password)
+                    logger.info("created initial admin from environment")
+                except Exception:
+                    logger.exception("failed to bootstrap admin")
+            try:
+                update_service.reconcile(config, VERSION)
+            except Exception:
+                logger.debug("failed to reconcile update job", exc_info=True)
+            refresher.start()
+            leader_state["tasks"] = [
+                asyncio.create_task(_scheduled_update_check(config)),
+                asyncio.create_task(_auto_checkin_loop(checkin)),
+                asyncio.create_task(_maintenance_loop(maintenance)),
+                asyncio.create_task(_billing_poll_loop(maintenance, config)),
+                asyncio.create_task(_media_cleanup_loop(media, config)),
+            ]
+            if config.prewarm_catalogs:
+                def _prewarm() -> None:
+                    # 快照已落库且版本码匹配：直接复用；版本码变更后自动重拉一次
+                    if (
+                        catalog_cache.get(model_catalog.IDE_SCOPE) is not None
+                        and _catalog_version_matches(model_catalog.IDE_SCOPE)
+                    ):
+                        return
+                    try:
+                        refresh_catalog()
+                    except Exception:
+                        logger.warning("catalog prewarm failed", exc_info=True)
+
+                thread = threading.Thread(
+                    target=_prewarm, name="catalog-prewarm", daemon=True
+                )
+                leader_state["prewarm"] = thread
+                thread.start()
+            # 启动流程走到这里说明新版本可以正常工作：确认这次更新并清理旧备份
+            try:
+                update_service.commit_pending(config)
+            except Exception:
+                logger.debug("failed to commit pending update", exc_info=True)
+
+        async def _stop_leader_jobs() -> None:
+            if not leader_state["started"]:
+                return
+            leader_state["started"] = False
+            tasks = list(leader_state["tasks"])
+            leader_state["tasks"] = []
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            refresher.stop()
+
+        async def _leader_loop() -> None:
+            while True:
+                try:
+                    is_leader = await asyncio.to_thread(coordinator.ensure_leader)
+                    if is_leader and not leader_state["started"]:
+                        _start_leader_jobs()
+                    elif not is_leader and leader_state["started"]:
+                        await _stop_leader_jobs()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("leader loop failed")
+                await asyncio.sleep(2.0)
+
+        sync_task = asyncio.create_task(_runtime_sync_loop())
+        leader_task = asyncio.create_task(_leader_loop())
         try:
             yield
         finally:
-            update_task.cancel()
+            leader_task.cancel()
             try:
-                await update_task
+                await leader_task
             except asyncio.CancelledError:
                 pass
-            auto_checkin_task.cancel()
+            await _stop_leader_jobs()
+            sync_task.cancel()
             try:
-                await auto_checkin_task
+                await sync_task
             except asyncio.CancelledError:
                 pass
-            maintenance_task.cancel()
-            try:
-                await maintenance_task
-            except asyncio.CancelledError:
-                pass
-            billing_task.cancel()
-            try:
-                await billing_task
-            except asyncio.CancelledError:
-                pass
-            media_cleanup_task.cancel()
-            try:
-                await media_cleanup_task
-            except asyncio.CancelledError:
-                pass
-            refresher.stop()
+            coordinator.release()
             if http_client is not None:
                 await http_client.aclose()
-            _release_instance_lock(lock_fd)
 
     app = FastAPI(
         title="Trae Mouth",
@@ -954,6 +1115,8 @@ def create_app(
     app.state.http_client = http_client
     app.state.checkin = checkin
     app.state.maintenance = maintenance
+    app.state.coordinator = coordinator
+    app.state.boot_id = BOOT_ID
     app.state.started_at = now_ts()
     account_router = AccountRouter(
         accounts,
@@ -963,6 +1126,7 @@ def create_app(
         rotation_credit_share=config.account_rotation_credit_share,
         min_credits=config.min_account_credits,
         prefer_expiring=config.prefer_expiring_credits,
+        shared=multi_worker,
     )
     app.state.account_router = account_router
 
@@ -980,6 +1144,7 @@ def create_app(
                 "/admin/api/access-tokens",
                 "/admin/api/keys",
                 "/admin/api/update",
+                "/admin/api/restart",
                 "/admin/api/accounts/import",
                 "/admin/api/accounts/manual",
                 "/admin/api/accounts/register-devices",
@@ -1586,6 +1751,36 @@ def create_app(
     async def account_event_stream(
         request: Request, _: str = Depends(current_admin)
     ) -> StreamingResponse:
+        if events.db is not None:
+            last_id = await asyncio.to_thread(events.latest_id)
+
+            async def db_generator():
+                nonlocal last_id
+                yield "retry: 3000\n\n"
+                idle = 0.0
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    items = await asyncio.to_thread(events.events_after, last_id)
+                    if items:
+                        idle = 0.0
+                        for event_id, payload in items:
+                            last_id = max(last_id, event_id)
+                            yield "data: " + json.dumps(
+                                payload, ensure_ascii=False
+                            ) + "\n\n"
+                    else:
+                        idle += 0.8
+                        if idle >= 15.0:
+                            idle = 0.0
+                            yield ": ping\n\n"
+                    await asyncio.sleep(0.8)
+
+            return StreamingResponse(
+                db_generator(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
         queue = events.subscribe()
 
         async def generator():
@@ -2035,6 +2230,8 @@ def create_app(
             "global_ide": config.global_ide,
             "native_tools": config.native_tools,
             "native_v5": config.native_v5,
+            "auto_update": config.auto_update,
+            "auto_update_scope": config.auto_update_scope,
             "prewarm_catalogs": config.prewarm_catalogs,
             "fingerprint_clean": config.fingerprint_clean,
             "max_request_bytes": config.max_request_bytes,
@@ -2062,6 +2259,45 @@ def create_app(
             "keepalive_time": config.keepalive_time,
             "credit_refresh_times": config.credit_refresh_times,
             "catalog_refresh_time": config.catalog_refresh_time,
+            # 以下只读项来自 .env / 代码默认值，管理台仅展示，修改需重启服务
+            "host": config.host,
+            "port": config.port,
+            "workers": config.workers,
+            "session_ttl": config.session_ttl,
+            "import_code_ttl": config.import_code_ttl,
+            "stream_heartbeat": config.stream_heartbeat,
+            "conversation_affinity_ttl": config.conversation_affinity_ttl,
+            "account_rotation_idle_seconds": config.account_rotation_idle_seconds,
+            "account_rotation_credit_share": config.account_rotation_credit_share,
+            "native_history_chars": config.native_history_chars,
+            "native_history_ttl": config.native_history_ttl,
+            "model_health_time": config.model_health_time,
+            "image_history_ttl": config.image_history_ttl,
+            "media_retention_days": config.media_retention_days,
+            "trae_web_origin": config.trae_web_origin,
+            "usage_api_host": config.usage_api_host,
+            "login_app_version": config.login_app_version,
+            "native_app_version": config.native_app_version,
+            "public_base_url": config.public_base_url,
+            "cookie_secure": config.cookie_secure,
+            "trust_proxy": config.trust_proxy,
+            "disable_self_update": config.disable_self_update,
+            "log_level": config.log_level,
+            "admin_username": config.admin_username,
+            "admin_password": "***" if config.admin_password else "",
+            "api_key": "***" if config.api_key else "",
+            "master_key": "***",
+            "native_master_key": (
+                "***"
+                if os.environ.get("TRAE_MOUTH_NATIVE_MASTER_KEY", "").strip()
+                else ""
+            ),
+            "update_repo": update_service._repo(),
+            "max_tool_schema_chars": int(
+                os.environ.get("TRAE_MOUTH_MAX_TOOL_SCHEMA_CHARS", "48000") or 48000
+            ),
+            "data_dir": str(config.data_dir),
+            "db_path": str(config.db_path),
             "version": VERSION,
         }
         return {
@@ -2103,6 +2339,29 @@ def create_app(
         # 容器部署由镜像升级，页面据此禁用自更新按钮
         result["self_update_disabled"] = False
         return result
+
+    @app.post("/admin/api/restart")
+    def restart_instance(user_id: str = Depends(current_admin)) -> dict[str, Any]:
+        if restart_module.in_container():
+            raise HTTPException(
+                status_code=403, detail="容器内不支持自重启，请重启容器"
+            )
+        try:
+            started = restart_module.request_restart(config, db)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=f"重启失败：{str(exc)[:200]}"
+            ) from exc
+        if not started:
+            raise HTTPException(status_code=409, detail="服务正在重启中")
+        admin.audit(user_id, "service_restart", "")
+        logger.info("service restart requested by %s pid=%s", user_id, os.getpid())
+        return {
+            "ok": True,
+            "restarting": True,
+            "boot_id": BOOT_ID,
+            "started_at": app.state.started_at,
+        }
 
     @app.post("/admin/api/update/apply")
     def update_apply(_: str = Depends(current_admin)) -> dict[str, Any]:
@@ -2649,6 +2908,8 @@ exit /b %RC%
             media=media,
             pools=pools,
             ensure_device=_ensure_local_device,
+            coordinator=coordinator,
+            boot_id=BOOT_ID,
         )
     )
 
@@ -2687,7 +2948,7 @@ exit /b %RC%
                 raise HTTPException(status_code=404, detail="not found")
             return _admin_index()
 
-    if config.prewarm_catalogs:
+    if config.prewarm_catalogs and not multi_worker:
         def _prewarm_catalogs() -> None:
             # 快照已落库且版本码匹配：直接复用；版本码变更后自动重拉一次
             if (

@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 
 import httpx
 
+from . import runtime
 from .accounts.store import STATUS_ACTIVE
 from .checkin import normalize_time
 from .upstream import activity
@@ -373,12 +374,15 @@ class AccountMaintenance:
         accounts: Any,
         refresher: Any,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        shared: bool = False,
     ) -> None:
         self.config = config
         self.db = db
         self.accounts = accounts
         self.refresher = refresher
         self.transport = transport
+        # shared=True 时同一维护任务用 SQLite 锁保证多 worker 只跑一份
+        self._shared = bool(shared)
         self._running: set[str] = set()
         self._manual: set[str] = set()
         # 正在进行的任务已处理的账号数，给页面显示进度
@@ -691,6 +695,41 @@ class AccountMaintenance:
             logger.exception("manual %s failed", job)
 
     async def run(
+        self,
+        job: str,
+        trigger: str = "auto",
+        *,
+        only: Optional[set[str]] = None,
+    ) -> dict[str, Any]:
+        """跑一个维护任务；多 worker 时同一任务用跨进程锁保证只跑一份。"""
+
+        if not self._shared:
+            return await self._run_unlocked(job, trigger, only=only)
+        name = f"maintenance:{job}"
+        owner = runtime.owner_id(f"maint-{job}:")
+        if not runtime.acquire_lock_wait(
+            self.db, name, owner, ttl=1800.0, timeout=0.0
+        ):
+            now = int(time.time())
+            return {
+                "job": job,
+                "trigger": trigger,
+                "label": JOB_LABELS.get(job, job),
+                "at": now,
+                "finished": now,
+                "total": 0,
+                "ok": 0,
+                "failed": 0,
+                "skipped": 1,
+                "items": [],
+                "busy": True,
+            }
+        try:
+            return await self._run_unlocked(job, trigger, only=only)
+        finally:
+            runtime.release_lock(self.db, name, owner)
+
+    async def _run_unlocked(
         self,
         job: str,
         trigger: str = "auto",

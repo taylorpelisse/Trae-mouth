@@ -301,3 +301,50 @@ def test_settings_manage_auto_checkin(config, env) -> None:
         )
         assert invalid.status_code == 400
         assert config.checkin_auto_time == "08:30"
+
+
+def test_checkin_skips_upstream_when_already_signed_today(config, env, monkeypatch) -> None:
+    account_id = env.add("user-1")
+    with env.client:
+        headers = setup_admin(env.client)
+        path = "/admin/api/activity/checkin/account"
+        first = env.client.post(path, json={"account_id": account_id}, headers=headers)
+        assert first.json()["claimed"] is True
+
+        # 今天已有签到记录：不再查询/提交上游，直接按已签返回
+        def unexpected(*args, **kwargs):
+            raise AssertionError("an account signed today must not reach upstream")
+
+        monkeypatch.setattr(activity, "checkin_status", unexpected)
+        monkeypatch.setattr(activity, "checkin_claim", unexpected)
+        again = env.client.post(path, json={"account_id": account_id}, headers=headers)
+        assert again.status_code == 200, again.text
+        assert again.json()["already"] is True
+        assert again.json()["claimed"] is False
+        assert len(env.upstream.claims) == 1
+
+        today = env.client.get("/admin/api/checkin/today", headers=headers)
+        assert today.status_code == 200, today.text
+        data = today.json()
+        assert data["day"] == dt.date.today().isoformat()
+        assert data["signed"] == [account_id]
+
+    # 昨天的记录不算今天已签
+    assert env.app.state.checkin.signed_today(account_id, now=int(time.time()) - 86400) is False
+
+
+def test_auto_checkin_covers_all_pools(config, env) -> None:
+    # 自动签到固定签全部启用账号，账号分在哪个池都一样
+    first = env.add("user-1")
+    second = env.add("user-2")
+    pool = env.app.state.pools.create(name="池 A")
+    env.app.state.accounts.set_pool(second, pool.id)
+    auto = checkin_module.AutoCheckin(env.app.state.checkin)
+    config.checkin_auto = True
+    config.checkin_auto_time = "09:00"
+
+    assert {record.id for record in auto._accounts()} == {first, second}
+    assert run(auto.tick(MORNING)) is True
+    assert [item["user_id"] for item in env.upstream.claims] == ["user-1", "user-2"]
+    last = auto.status()["last"]
+    assert (last["total"], last["signed"]) == (2, 2)

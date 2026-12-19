@@ -296,6 +296,10 @@ CREATE TABLE IF NOT EXISTS native_sessions (
     histories TEXT NOT NULL DEFAULT '[]',
     auto_results TEXT NOT NULL DEFAULT '[]',
     after_compaction INTEGER NOT NULL DEFAULT 0,
+    -- 会话族：同一段对话换个模型后会话键会变，族号不变，用来找到旧模型的会话
+    family TEXT NOT NULL DEFAULT '',
+    -- 这条会话属于哪个模型；模型不同的旧上下文不能续接
+    model TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (conversation_key, conversation_id)
 );
 
@@ -365,6 +369,39 @@ CREATE INDEX IF NOT EXISTS idx_admin_tokens_prefix
 CREATE TABLE IF NOT EXISTS api_key_panel_ids (
     panel_id INTEGER PRIMARY KEY AUTOINCREMENT,
     key_id TEXT NOT NULL UNIQUE
+);
+
+-- 多 worker 共享状态：每个在途请求一行，带过期时间；worker 退出后按过期清理
+CREATE TABLE IF NOT EXISTS account_inflight (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    owner_pid INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_inflight_account
+    ON account_inflight(account_id, expires_at);
+
+-- 跨进程锁与主 worker 租约：名字唯一，持有者带过期时间
+CREATE TABLE IF NOT EXISTS runtime_locks (
+    name TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
+
+-- 登录失败限流：多 worker 共享，按 key 统计时间窗口内的失败次数
+CREATE TABLE IF NOT EXISTS login_failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_failures_key ON login_failures(key, at);
+
+-- 管理台实时事件：多 worker 下用表轮询代替进程内队列
+CREATE TABLE IF NOT EXISTS bus_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL
 );
 """
 
@@ -465,9 +502,10 @@ class Database:
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
+        # 先设 busy_timeout 再动 journal_mode：多进程同时连接时，等锁而不是立刻报错
         conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
     @contextmanager
@@ -530,6 +568,17 @@ class Database:
             conn.execute(f"DROP TABLE {table}_single")
 
     def migrate(self) -> None:
+        # 多 worker 同时启动时串行迁移，避免并发 ALTER 撞列
+        lock_fd: int | None = None
+        if self.path != ":memory:":
+            try:
+                from . import runtime
+
+                lock_fd = runtime.acquire_file_lock_wait(
+                    self.path + ".migrate.lock", timeout=60.0
+                )
+            except Exception:
+                lock_fd = None
         conn = self.connect()
         try:
             conn.executescript(SCHEMA)
@@ -561,6 +610,8 @@ class Database:
                         "histories": "TEXT NOT NULL DEFAULT '[]'",
                         "auto_results": "TEXT NOT NULL DEFAULT '[]'",
                         "after_compaction": "INTEGER NOT NULL DEFAULT 0",
+                        "family": "TEXT NOT NULL DEFAULT ''",
+                        "model": "TEXT NOT NULL DEFAULT ''",
                     },
                 ),
             ):
@@ -582,6 +633,10 @@ class Database:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_accounts_pool ON accounts(pool_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_family "
+                "ON native_sessions(family, updated_at DESC)"
             )
             # 旧日志没有扣费类型：已经回查到账单的标 bill，其余标 unknown。
             # 新写入的聊天事件默认 unknown，attach_billing 成功后再改成 bill。
@@ -624,6 +679,11 @@ class Database:
             conn.commit()
         finally:
             conn.close()
+            if lock_fd is not None:
+                try:
+                    runtime.release_instance_lock(lock_fd)
+                except Exception:
+                    pass
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self.read() as conn:

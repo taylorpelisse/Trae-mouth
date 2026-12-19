@@ -24,6 +24,9 @@ _ALIAS_RE = re.compile(r"^[^\s/]{1,%d}$" % MAX_ALIAS)
 
 _lock = threading.Lock()
 _entries: list[dict[str, str]] = []
+# 多 worker 同步用：记住读取来源与上次原文，内容变化时重新载入
+_db: Any = None
+_last_raw: str | None = None
 
 
 class AliasError(ValueError):
@@ -68,11 +71,13 @@ def normalize(items: Any) -> list[dict[str, str]]:
 
 def load(db: Any) -> None:
     """启动时载入别名；存量数据不合法时按空配置处理，不影响服务启动。"""
-    global _entries
+    global _entries, _db, _last_raw
+    _db = db
     try:
         raw = db.get_setting(SETTING_KEY)
     except Exception:
         raw = ""
+    _last_raw = raw
     items: list[dict[str, str]] = []
     if raw:
         try:
@@ -83,6 +88,19 @@ def load(db: Any) -> None:
         _entries = items
 
 
+def refresh() -> None:
+    """多 worker 时由后台同步循环调用：设置表里的别名变了就重新载入。"""
+
+    if _db is None:
+        return
+    try:
+        raw = _db.get_setting(SETTING_KEY)
+    except Exception:
+        return
+    if raw != _last_raw:
+        load(_db)
+
+
 def list_entries() -> list[dict[str, str]]:
     with _lock:
         return [dict(item) for item in _entries]
@@ -90,8 +108,11 @@ def list_entries() -> list[dict[str, str]]:
 
 def save(db: Any, items: Any) -> list[dict[str, str]]:
     normalized = normalize(items)
-    db.set_setting(SETTING_KEY, json.dumps(normalized, ensure_ascii=False))
-    global _entries
+    raw = json.dumps(normalized, ensure_ascii=False)
+    db.set_setting(SETTING_KEY, raw)
+    global _entries, _db, _last_raw
+    _db = db
+    _last_raw = raw
     with _lock:
         _entries = [dict(item) for item in normalized]
     return [dict(item) for item in normalized]
