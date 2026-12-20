@@ -80,6 +80,58 @@ def test_device_info_shape() -> None:
     assert info["DevicePublicKey"] == device.public_key
 
 
+def test_import_from_callback_auth_code_pkce() -> None:
+    from app.accounts import oauth
+    from tests.conftest import make_jwt
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/trae/api/v3/oauth/ExchangeToken"
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "Result": {
+                    "Token": make_jwt(
+                        {"data": {"id": "pkce-1"}, "exp": 4102444800}
+                    ),
+                    "RefreshToken": "pkce-refresh",
+                    "TokenExpireAt": "2099-01-01T00:00:00.000Z",
+                    "RefreshExpireAt": "2099-06-01T00:00:00.000Z",
+                    "ClientID": "en1oxy7wnw8j9n",
+                    "UserID": "pkce-1",
+                    "UserInfo": {
+                        "UserID": "pkce-1",
+                        "ScreenName": "PKCE User",
+                    },
+                }
+            },
+        )
+
+    account = oauth.import_from_callback(
+        {
+            "authCodeInfo": json.dumps({"AuthCode": "code-1"}),
+            "codeVerifier": "verifier-1",
+            "userInfo": json.dumps({"UserID": "pkce-1"}),
+            "login_trace_id": "trace-1",
+        },
+        default_client_id="en1oxy7wnw8j9n",
+        transport=httpx.MockTransport(handler),
+    )
+    assert len(seen) == 1
+    payload = seen[0]
+    assert payload["ClientID"] == "en1oxy7wnw8j9n"
+    assert payload["AuthCode"] == "code-1"
+    assert payload["CodeVerifier"] == "verifier-1"
+    assert payload["IDEVersion"] == "3.4.38"
+    assert payload["DeviceInfo"]["DeviceID"]
+    assert account.profile.user_id == "pkce-1"
+    assert account.profile.username == "PKCE User"
+    assert account.profile.client_id == "en1oxy7wnw8j9n"
+    assert account.tokens.refresh_token == "pkce-refresh"
+
+
 def test_device_proof_verifies() -> None:
     device = build_device()
     path = "/trae/api/v3/oauth/ExchangeToken"

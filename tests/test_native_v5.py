@@ -589,6 +589,62 @@ def test_adapt_v5_output_length_continuation(monkeypatch) -> None:
     assert events[-1]["event"] == "done"
 
 
+def test_adapt_v5_output_length_uses_trae_request_id(monkeypatch) -> None:
+    calls = []
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        calls.append(json.loads(json.dumps(body)))
+        native_agent.CURRENT_TRAE_REQUEST_ID.set(f"req_src_{len(calls)}")
+        if len(calls) <= 2:
+            yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
+            yield {
+                "event": "error",
+                "data": {
+                    "code": 987,
+                    "message": "exceeded output window",
+                    "output_length": {
+                        "partial_history_id": f"part_{len(calls)}"
+                    },
+                },
+            }
+        else:
+            yield {"event": "output_text_delta", "data": {"delta": "done"}}
+            yield {
+                "event": "request_completion",
+                "data": {"status": "completed", "finish_reason": "stop"},
+            }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1",
+        agent_run_id="r1",
+        protocol="v5",
+        user_message_id="m1",
+    )
+    body = {
+        "history_id_list": [],
+        "input": {"user_message": {"messages": [{"type": "text", "text_content": "hi"}]}},
+        "run_context": {},
+    }
+    token = native_agent.CURRENT_TRAE_REQUEST_ID.set("")
+    try:
+        events = _collect(native_v5.adapt_v5(object(), "t", "u", None, turn, body, {}))
+    finally:
+        native_agent.CURRENT_TRAE_REQUEST_ID.reset(token)
+    assert len(calls) == 3
+    assert calls[1]["input"]["output_length_continuation"] == {
+        "source_request_id": "req_src_1",
+        "partial_history_id": "part_1",
+    }
+    assert calls[2]["input"]["output_length_continuation"] == {
+        "source_request_id": "req_src_2",
+        "partial_history_id": "part_2",
+    }
+    assert events[-1]["event"] == "done"
+
+
 def test_adapt_v5_thinking_phase_and_done_fallback(monkeypatch) -> None:
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None

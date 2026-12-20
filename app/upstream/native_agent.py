@@ -16,6 +16,7 @@ import os
 import re
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Iterable, Mapping, Optional
 
@@ -55,6 +56,12 @@ MCP_SERVER = "local"
 VIEW_IMAGE_NAME = "view_image"
 READ_TOOL_RESULT_NAME = "read_tool_result"
 MCP_TOOL_PREFIX = "mcp_local_"
+
+# V5 输出超限续写时，上游要求 source_request_id 等于原请求的
+# x-trae-request-id；stream_native 每次发请求时写入，adapt_v5 在 987 错误里取用。
+CURRENT_TRAE_REQUEST_ID: ContextVar[str] = ContextVar(
+    "trae_request_id", default=""
+)
 
 EXTRA_HEADERS = {
     "x-harness": "1",
@@ -737,7 +744,7 @@ def build_create_body(
     session_id: str = "",
 ) -> dict[str, Any]:
     # 与请求头一致：版本跟随全局设置，不读账号设备档案。
-    ide_version = getattr(config, "ide_version", "") or "3.4.30"
+    ide_version = getattr(config, "ide_version", "") or "3.4.38"
     # 官方客户端：conversation_id 整个会话不变，session_id 每个任务新建，
     # user_input.id 等于 session_id。
     session_id = session_id or conversation_id
@@ -998,7 +1005,7 @@ def _headers(
     # 统一压成小写键再覆盖，保证每种头只出现一次。
     merged: dict[str, str] = {key.lower(): value for key, value in headers.items()}
     merged.update({key.lower(): value for key, value in EXTRA_HEADERS.items()})
-    merged["x-app-version"] = str(getattr(config, "ide_version", "") or "3.4.30")
+    merged["x-app-version"] = str(getattr(config, "ide_version", "") or "3.4.38")
     version_code = channel_version_code(config, channel="solo_agent")
     if version_code:
         merged["x-app-version-code"] = version_code
@@ -1141,8 +1148,10 @@ async def stream_native(
             encrypted = encrypt_body(plain, pin=pin_bytes, at=at)
             headers = _headers(config, token, user_id, device, pin, at, at_ms=at_ms)
             if path.startswith("/api/agent/v5/"):
-                headers["x-trae-request-id"] = "req_" + uuid.uuid4().hex
+                trae_request_id = "req_" + uuid.uuid4().hex
+                headers["x-trae-request-id"] = trae_request_id
                 headers["Accept"] = "text/event-stream"
+                CURRENT_TRAE_REQUEST_ID.set(trae_request_id)
             response = None
             failure = ""
             # 主地址声明不支持这个接口：属于路由不兼容，重试同样是 404

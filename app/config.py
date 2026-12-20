@@ -263,9 +263,9 @@ class Config:
     web_api_base: str = "https://trae-api-cn.mchost.guru/api/remote/v1"
     # 用量账单接口独立域名：流式事件不报缓存命中，只能从这里回查
     usage_api_host: str = "https://api5-normal.mchost.guru"
-    login_app_version: str = "0.1.7"
-    native_app_version: str = "2.3.113839"
-    ide_version: str = "3.4.30"
+    login_app_version: str = "3.4.38"
+    native_app_version: str = "3.4.38"
+    ide_version: str = "3.4.38"
     # 版本码按通道分开：上游把 VersionCode 当模型配置的分区键，
     # chat_v3 与 solo_agent 各一套，填成别的通道的值就是
     # 4001 config item is empty。web 通道没有版本码，填 0 表示不发。
@@ -405,9 +405,9 @@ class Config:
             usage_api_host=_env(
                 "TRAE_USAGE_API_HOST", "https://api5-normal.mchost.guru"
             ),
-            login_app_version=_env("TRAE_LOGIN_APP_VERSION", "0.1.7"),
-            native_app_version=_env("TRAE_NATIVE_APP_VERSION", "2.3.113839"),
-            ide_version=_env("TRAE_IDE_VERSION", "3.4.30"),
+            login_app_version=_env("TRAE_LOGIN_APP_VERSION", "3.4.38"),
+            native_app_version=_env("TRAE_NATIVE_APP_VERSION", "3.4.38"),
+            ide_version=_env("TRAE_IDE_VERSION", "3.4.38"),
             ide_version_code=_env("TRAE_IDE_VERSION_CODE", "20261216"),
             solo_version_code=_env("TRAE_SOLO_VERSION_CODE", "20261216"),
             remote_version_code=_env("TRAE_REMOTE_VERSION_CODE", "0"),

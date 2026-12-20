@@ -55,6 +55,41 @@ def test_build_auth_url() -> None:
     assert "auth_callback_url=http%3A%2F%2F127.0.0.1%3A8765%2Fauthorize" in url
     assert f"machine_id={device['machine_id']}" in url
     assert "x_device_type=windows" in url
+    assert "auth_from=trae" in url
+    assert "doubao_passport=1" in url
+    assert "loginScope=toc" in url
+    assert "hide_saas_login" not in url
+    assert "code_challenge=" in url
+    assert "code_challenge_method=S256" in url
+
+
+def test_make_pkce_and_solo_auth_url() -> None:
+    import hashlib
+
+    verifier, challenge = helper.make_pkce()
+    assert 40 <= len(verifier) <= 64
+    expected = helper.base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("ascii")).digest()
+    ).rstrip(b"=").decode("ascii")
+    assert challenge == expected
+    device = helper.build_device()
+    assert device["ide_version"] == "3.4.38"
+    assert device["app_version"] == "3.4.38"
+    url = helper.build_auth_url(
+        auth_url="https://www.trae.cn/authorization",
+        client_id="en1oxy7wnw8j9n",
+        callback_url="http://127.0.0.1:8765/authorize",
+        device=device,
+        trace_id="trace-1",
+        plugin_version="2.3.119685",
+        app_version="3.4.38",
+        auth_from="solo",
+        code_challenge=challenge,
+    )
+    assert "auth_from=solo" in url
+    assert "hide_saas_login=true" in url
+    assert "doubao_passport" not in url
+    assert f"code_challenge={challenge}" in url
 
 
 def test_login_state_flow() -> None:

@@ -1357,7 +1357,7 @@ def create_admin_console_router(
                 if key == "ide_version":
                     if text and not (text.replace(".", "").isdigit() and "." in text):
                         raise HTTPException(
-                            status_code=400, detail="版本号需写成 3.4.30 这种格式"
+                            status_code=400, detail="版本号需写成 3.4.38 这种格式"
                         )
                 elif text and not text.isdigit():
                     raise HTTPException(

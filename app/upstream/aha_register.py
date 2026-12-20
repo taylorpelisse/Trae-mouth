@@ -110,7 +110,7 @@ def build_register_payload(
     *,
     now: Optional[float] = None,
 ) -> tuple[dict[str, str], dict[str, str], bytes]:
-    app_version = str(device.app_version or "3.4.36")
+    app_version = str(device.app_version or "3.4.38")
     os_version = str(device.os_release or "10.0.26300")
     device_model = str(device.device_model or device.brand or "83DG")
     language = str(device.language or "zh-CN")

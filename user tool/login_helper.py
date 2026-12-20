@@ -12,6 +12,8 @@ Only the Python standard library is required.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import random
@@ -33,7 +35,10 @@ from typing import Any, Optional
 VERSION = "0.1.0"
 DEFAULT_RELAY = "http://127.0.0.1:18792"
 DEFAULT_AUTH_URL = "https://www.trae.cn/authorization"
-DEFAULT_CLIENT_ID = "ono9krqynydwx5"
+TRAE_CLIENT_ID = "ono9krqynydwx5"
+SOLO_CLIENT_ID = "en1oxy7wnw8j9n"
+DEFAULT_CLIENT_ID = TRAE_CLIENT_ID
+DEFAULT_AUTH_FROM = "trae"
 STORAGE_KEY = "iCubeAuthInfo://icube.cloudide"
 SERVER_DATA_KEY = "iCubeServerData://icube.cloudide"
 
@@ -175,8 +180,8 @@ def build_device() -> dict[str, Any]:
         "cpu": spec["cpu_manufacturer"],
         "device_type": "windows",
         "os_version": spec["os_version"],
-        "app_version": "0.1.7",
-        "ide_version": "3.4.30",
+        "app_version": "3.4.38",
+        "ide_version": "3.4.38",
         "ide_version_code": "20261216",
         "web_id": str(10**17 + secrets.randbelow(9 * 10**17)),
         "device_name": f"{prefix}-"
@@ -215,6 +220,20 @@ def load_device(path: str | None) -> dict[str, Any]:
     return device
 
 
+def make_pkce() -> tuple[str, str]:
+    verifier = (
+        base64.urlsafe_b64encode(secrets.token_bytes(48))
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return verifier, challenge
+
+
 def build_auth_url(
     *,
     auth_url: str,
@@ -224,10 +243,14 @@ def build_auth_url(
     trace_id: str,
     plugin_version: str,
     app_version: str,
+    auth_from: str = DEFAULT_AUTH_FROM,
+    code_challenge: str = "",
 ) -> str:
+    if not code_challenge:
+        _verifier, code_challenge = make_pkce()
     params = {
         "login_version": "1",
-        "auth_from": "solo",
+        "auth_from": auth_from,
         "login_channel": "native_ide",
         "plugin_version": plugin_version,
         "auth_type": "local",
@@ -245,8 +268,14 @@ def build_auth_url(
         "x_env": "",
         "x_app_version": app_version,
         "x_app_type": "stable",
-        "hide_saas_login": "true",
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
     }
+    if auth_from == "solo":
+        params["hide_saas_login"] = "true"
+    else:
+        params["doubao_passport"] = "1"
+        params["loginScope"] = "toc"
     separator = "&" if "?" in auth_url else "?"
     return auth_url + separator + urllib.parse.urlencode(params)
 
@@ -390,6 +419,24 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -> dict[
     if not isinstance(result, dict):
         raise RuntimeError("中转站响应格式不正确")
     return result
+
+
+def register_device_with_relay(relay: str, code: str, device: dict[str, Any]) -> dict[str, Any]:
+    """在发起授权前让中转站把设备号注册到上游，返回更新后的设备。"""
+    try:
+        result = post_json(
+            f"{relay}/public/helper/register-device",
+            {"import_code": code, "device": device},
+            timeout=20,
+        )
+    except Exception as exc:
+        print(f"[!] 设备预注册失败，沿用本地设备号：{exc}")
+        return device
+    device_id = str(result.get("device_id") or "").strip()
+    if result.get("ok") and device_id:
+        device["device_id"] = device_id
+        print(f"[i] 设备已向上游注册：{device_id}")
+    return device
 
 
 def validate_code(relay: str, code: str) -> bool:
@@ -556,12 +603,30 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_callback(self, query: str) -> None:
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
         callback = {key: values[-1] for key, values in params.items()}
+        if os.environ.get("TRAE_MOUTH_LOGIN_DEBUG") == "1":
+            debug = {
+                key: (f"<{len(str(value))} chars>" if key.lower() in {"userjwt", "refreshtoken", "token", "userinfo", "authcodeinfo"} else value)
+                for key, value in callback.items()
+            }
+            print("[debug] callback:", debug, flush=True)
         trace = callback.get("login_trace_id") or callback.get("loginTraceId") or ""
         if trace and self.trace_id and trace != self.trace_id:
             self._html(400, self._result_page(False, "回调 login_trace_id 不匹配，已拒绝"))
             return
-        if not callback.get("userJwt") and not callback.get("refreshToken"):
-            self._html(400, self._result_page(False, "回调里没有 userJwt 或 refreshToken"))
+        if not any(
+            callback.get(key)
+            for key in (
+                "userJwt",
+                "userjwt",
+                "refreshToken",
+                "refresh_token",
+                "authCodeInfo",
+                "authcodeinfo",
+                "authCode",
+                "code",
+            )
+        ):
+            self._html(400, self._result_page(False, "回调里没有授权信息"))
             return
         STATE.set_callback(callback)
         self._html(200, self._result_page(True, "授权信息已接收，正在写入中转站…", poll=True))
@@ -690,19 +755,27 @@ def run_oauth(args: argparse.Namespace) -> int:
         return 2
 
     device = load_device(args.device_json)
+    device = register_device_with_relay(relay, code, device)
     trace_id = str(uuid.uuid4())
+    auth_from = args.auth_from or DEFAULT_AUTH_FROM
+    client_id = args.client_id or (
+        SOLO_CLIENT_ID if auth_from == "solo" else TRAE_CLIENT_ID
+    )
+    code_verifier, code_challenge = make_pkce()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     port = server.server_address[1]
     callback_url = f"http://127.0.0.1:{port}/authorize"
     auth_url = build_auth_url(
         auth_url=args.auth_url,
-        client_id=args.client_id,
+        client_id=client_id,
         callback_url=callback_url,
         device=device,
         trace_id=trace_id,
         plugin_version=args.plugin_version,
         app_version=args.app_version,
+        auth_from=auth_from,
+        code_challenge=code_challenge,
     )
 
     Handler.relay = relay
@@ -743,13 +816,14 @@ def run_oauth(args: argparse.Namespace) -> int:
         server.shutdown()
         return 1
 
-    callback = STATE.callback or {}
+    callback = dict(STATE.callback or {})
+    callback["codeVerifier"] = code_verifier
     payload = {
         "import_code": code,
         "source": "web_oauth",
         "callback": callback,
         "device": device,
-        "client_id": args.client_id,
+        "client_id": client_id,
         "auth_url": args.auth_url,
         "login_trace_id": trace_id,
         "helper_version": VERSION,
@@ -867,9 +941,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="0 表示随机端口")
     parser.add_argument("--auth-url", default=DEFAULT_AUTH_URL)
-    parser.add_argument("--client-id", default=DEFAULT_CLIENT_ID)
-    parser.add_argument("--plugin-version", default="2.3.24254")
-    parser.add_argument("--app-version", default="0.1.7")
+    parser.add_argument(
+        "--auth-from",
+        choices=["trae", "solo"],
+        default=DEFAULT_AUTH_FROM,
+        help="授权来源通道，默认 solo",
+    )
+    parser.add_argument(
+        "--client-id",
+        default="",
+        help="OAuth ClientID；留空按 --auth-from 选择（solo=en1oxy7wnw8j9n，trae=ono9krqynydwx5）",
+    )
+    parser.add_argument("--plugin-version", default="2.3.119685")
+    parser.add_argument("--app-version", default="3.4.38")
     parser.add_argument("--browser", choices=["auto", "chrome"], default="auto")
     parser.add_argument("--profile-dir", default="")
     parser.add_argument("--keep-profile", action="store_true")

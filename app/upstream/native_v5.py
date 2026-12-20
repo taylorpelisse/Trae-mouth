@@ -1642,7 +1642,7 @@ async def adapt_v5(
                     if (
                         isinstance(failure, Mapping)
                         and failure.get("partial_history_id")
-                        and output_retries < 1
+                        and output_retries < 3
                     ):
                         output_failure = dict(failure)
                         output_error_data = dict(data)
@@ -1669,6 +1669,7 @@ async def adapt_v5(
             source_id = ""
             extra = (output_error_data or {}).get("extra")
             candidates: list[Any] = [
+                native_agent.CURRENT_TRAE_REQUEST_ID.get(),
                 (output_error_data or {}).get("source_request_id"),
                 (output_error_data or {}).get("request_id"),
                 (output_error_data or {}).get("v5_output_length_source_request_id"),

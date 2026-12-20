@@ -331,8 +331,8 @@ def _spec_for(model: str) -> DeviceSpec:
 
 def build_device(
     *,
-    app_version: str = "0.1.7",
-    ide_version: str = "3.4.30",
+    app_version: str = "3.4.38",
+    ide_version: str = "3.4.38",
     ide_version_code: str = "20261216",
     web_id: str = "",
     brand: str = "",
@@ -378,8 +378,8 @@ def build_device(
 def normalize_device(
     data: dict[str, Any] | None,
     *,
-    app_version: str = "0.1.7",
-    ide_version: str = "3.4.30",
+    app_version: str = "3.4.38",
+    ide_version: str = "3.4.38",
     ide_version_code: str = "20261216",
 ) -> DeviceProfile:
     device = DeviceProfile.from_dict(data)

@@ -38,6 +38,7 @@ from .accounts.models import (
     ImportedAccount,
     build_device,
     generate_keypair,
+    normalize_device,
 )
 from .accounts.refresher import TokenRefresher
 from .upstream.aha_register import register_device as register_aha_device
@@ -81,7 +82,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
@@ -232,6 +233,11 @@ class PublicOAuthBody(BaseModel):
     auth_url: str = ""
     login_trace_id: str = ""
     helper_version: str = ""
+
+
+class PublicRegisterDeviceBody(BaseModel):
+    import_code: str
+    device: dict[str, Any] = Field(default_factory=dict)
 
 
 class PublicStorageBody(BaseModel):
@@ -1923,14 +1929,28 @@ def create_app(
         )
 
     def _store_imported(
-        imported: ImportedAccount, label: str = "", pool_id: str = "", actor: str = "admin"
+        imported: ImportedAccount,
+        label: str = "",
+        pool_id: str = "",
+        actor: str = "admin",
+        keep_device: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         record, created = accounts.add_imported(imported, label=label, actor=actor)
-        # 导入后立刻生成并注册模拟设备，避免首次测试仍带未注册设备号。
-        try:
-            _ensure_device(accounts, record.id, config)
-        except Exception:
-            logger.debug("ensure device after import failed", exc_info=True)
+        if (
+            keep_device
+            and imported.device is not None
+            and imported.device.public_key
+            and imported.device.private_key_pem
+        ):
+            # PKCE 授权码换来的令牌绑定在登录时的设备上，换设备会失去原生刷新。
+            _set_device_marker(accounts, record.id, "simulate")
+            _set_device_registered(accounts, record.id, "1")
+        else:
+            # 导入后立刻生成并注册模拟设备，避免首次测试仍带未注册设备号。
+            try:
+                _ensure_device(accounts, record.id, config)
+            except Exception:
+                logger.debug("ensure device after import failed", exc_info=True)
         if pool_id and pools.get(pool_id) is not None:
             # 池在签发导入码时校验过；校验后又被删掉的极端情况留作未分组
             accounts.set_pool(record.id, pool_id)
@@ -2758,6 +2778,21 @@ def create_app(
             )
         return {"ok": True, "expires_at": expires_at}
 
+    @app.post("/public/helper/register-device")
+    def public_register_device(body: PublicRegisterDeviceBody) -> dict[str, Any]:
+        if not accounts.validate_import_code(body.import_code):
+            raise HTTPException(status_code=403, detail="导入码无效或已过期")
+        device = normalize_device(
+            body.device or None,
+            app_version=config.login_app_version,
+            ide_version=config.ide_version,
+            ide_version_code=config.ide_version_code,
+        )
+        ok, error = _register_simulated_device(device)
+        if not ok:
+            return {"ok": False, "error": error}
+        return {"ok": True, "device_id": device.device_id}
+
     @app.post("/public/accounts/import/oauth")
     def public_import_oauth(body: PublicOAuthBody) -> dict[str, Any]:
         callback = dict(body.callback or {})
@@ -2786,7 +2821,18 @@ def create_app(
             )
         except importer.ImportError_ as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        public, created = _store_imported(account, pool_id=pool_id, actor="web_oauth")
+        used_auth_code = bool(
+            callback.get("authCodeInfo")
+            or callback.get("authcodeinfo")
+            or callback.get("authCode")
+            or callback.get("code")
+        )
+        public, created = _store_imported(
+            account,
+            pool_id=pool_id,
+            actor="web_oauth",
+            keep_device=used_auth_code,
+        )
         return {"ok": True, "created": created, "account": public}
 
     @app.post("/public/accounts/import/storage")

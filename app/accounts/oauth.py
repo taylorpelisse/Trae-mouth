@@ -219,6 +219,63 @@ def exchange_refresh_token(
     raise ImportError_("; ".join(errors) or "ExchangeToken failed")
 
 
+def exchange_auth_code(
+    auth_code: str,
+    code_verifier: str,
+    *,
+    client_id: str = "",
+    user_id: str = "",
+    host: str = "https://api.trae.cn",
+    transport: Optional[httpx.BaseTransport] = None,
+    timeout: float = 30.0,
+    device: Optional[DeviceProfile] = None,
+    ide_version: str = "",
+) -> dict[str, Any]:
+    """用登录授权码（PKCE）换 Cloud-IDE-JWT。
+
+    官方 3.4.32 起登录回调只带 authCodeInfo，客户端用登录 URL 里的
+    code_verifier 走设备绑定的 ExchangeToken 换 token。
+    """
+    if not auth_code:
+        raise ImportError_("auth code is empty")
+    if not code_verifier:
+        raise ImportError_("code verifier is empty")
+    base = (host or "https://api.trae.cn").rstrip("/")
+    path = "/trae/api/v3/oauth/ExchangeToken"
+    version = ide_version or (device.app_version if device else "")
+    payload = {
+        "ClientID": client_id,
+        "AuthCode": auth_code,
+        "CodeVerifier": code_verifier,
+        "DeviceInfo": build_device_info(device) if device else {},
+        "IDEVersion": version,
+    }
+    headers = {"Content-Type": "application/json", "x-cloudide-token": ""}
+    with httpx.Client(timeout=timeout, transport=transport) as client:
+        response = client.post(base + path, json=payload, headers=headers)
+    body: Any = None
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if response.status_code < 400 and body is not None:
+        parsed, error = _normalize_exchange(
+            body,
+            client_id=client_id,
+            refresh_token="",
+            user_id=user_id,
+            endpoint="native_auth_code",
+        )
+        if parsed:
+            return parsed
+        detail = error
+    else:
+        detail = response.text[:300] if body is None else str(body)[:300]
+    raise ImportError_(
+        f"auth code exchange failed: HTTP {response.status_code}: {detail}".rstrip()
+    )
+
+
 def _callback_token(callback: Mapping[str, Any]) -> tuple[str, str, Optional[int], Optional[int], str]:
     user_jwt = _json_obj(callback.get("userJwt") or callback.get("userJwt".lower()))
     token = str(_pick(user_jwt, "Token", "token") or "")
@@ -252,8 +309,8 @@ def import_from_callback(
     device_data: Mapping[str, Any] | None = None,
     default_client_id: str = "",
     default_host: str = "https://api.trae.cn",
-    app_version: str = "0.1.7",
-    ide_version: str = "3.4.30",
+    app_version: str = "3.4.38",
+    ide_version: str = "3.4.38",
     ide_version_code: str = "20261216",
     transport: Optional[httpx.BaseTransport] = None,
 ) -> ImportedAccount:
@@ -268,12 +325,49 @@ def import_from_callback(
         or jwt_user_id(token)
         or ""
     )
-    if not token and refresh_token:
+    host = str(callback.get("host") or default_host).rstrip("/")
+    if "mchost.guru" in host or not host:
+        host = default_host
+    device: DeviceProfile = normalize_device(
+        device_data,
+        app_version=app_version,
+        ide_version=ide_version,
+        ide_version_code=ide_version_code,
+    )
+    auth_code = ""
+    auth_code_info = callback.get("authCodeInfo") or callback.get("authcodeinfo")
+    if auth_code_info:
+        info = _json_obj(auth_code_info)
+        auth_code = str(_pick(info, "AuthCode", "authCode", "code") or "")
+    if not auth_code:
+        auth_code = str(callback.get("authCode") or callback.get("code") or "")
+    code_verifier = str(
+        callback.get("codeVerifier") or callback.get("code_verifier") or ""
+    )
+    if not token and auth_code:
+        exchanged = exchange_auth_code(
+            auth_code,
+            code_verifier,
+            client_id=client_id or default_client_id,
+            user_id=user_id,
+            host=host,
+            transport=transport,
+            device=device,
+            ide_version=ide_version or app_version,
+        )
+        token = exchanged["token"]
+        refresh_token = exchanged["refresh_token"]
+        token_expiry = exchanged["token_expires_at"] or token_expiry
+        refresh_expiry = exchanged["refresh_expires_at"] or refresh_expiry
+        client_id = exchanged["client_id"] or client_id
+        user_id = exchanged["user_id"] or user_id
+        user_info = exchanged["user_info"] or user_info
+    elif not token and refresh_token:
         exchanged = exchange_refresh_token(
             refresh_token,
             client_id=client_id or default_client_id,
             user_id=user_id,
-            host=str(callback.get("host") or default_host),
+            host=host,
             transport=transport,
         )
         token = exchanged["token"]
@@ -284,7 +378,9 @@ def import_from_callback(
         user_id = exchanged["user_id"] or user_id
         user_info = exchanged["user_info"] or user_info
     if not token:
-        raise ImportError_("OAuth callback did not contain a token or refresh token")
+        raise ImportError_(
+            "OAuth callback did not contain a token, auth code or refresh token"
+        )
     if not user_id:
         user_id = jwt_user_id(token)
     if not user_id:
@@ -301,16 +397,6 @@ def import_from_callback(
         _pick(user_info, "WebId", "webId") or new_web_id()
     )
     region = _pick(user_info, "Region", "region")
-    host = str(callback.get("host") or default_host).rstrip("/")
-    if "mchost.guru" in host or not host:
-        host = default_host
-
-    device: DeviceProfile = normalize_device(
-        device_data,
-        app_version=app_version,
-        ide_version=ide_version,
-        ide_version_code=ide_version_code,
-    )
     if not device.web_id:
         device.web_id = web_id
 
