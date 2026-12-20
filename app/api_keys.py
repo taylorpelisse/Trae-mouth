@@ -3,15 +3,20 @@ from __future__ import annotations
 import datetime as dt
 import ipaddress
 import json
+import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
 from .db import Database
-from .security import hash_token, new_token, now_ts
+from .security import SecretBox, hash_token, new_token, now_ts
 
 # 调用日志只保留最近这么多条
 USAGE_EVENT_LIMIT = 10000
+
+# 自定义密钥长度限制：必须大于 8 位，最多 128 位
+CUSTOM_KEY_MIN_LENGTH = 9
+CUSTOM_KEY_MAX_LENGTH = 128
 
 # 估算公式：积分 = 倍率 × (未缓存输入×a + 缓存输入×b + 输出×c) × 1e-6
 # 初值来自实测：deepseek-v4-flash 未缓存约 570 积分/百万 token/每倍倍率；
@@ -40,6 +45,8 @@ class ApiKeyRecord:
     disabled: bool
     # 服务账号池；空表示不限定（或按 allowed_accounts）
     pool_id: str = ""
+    # 完整密钥明文（从加密列解密）；旧版本创建的 Key 无法恢复，为空
+    secret: str = ""
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -69,10 +76,19 @@ class ApiKeyRecord:
             "last_used_at": self.last_used_at,
             "expires_at": self.expires_at,
             "disabled": self.disabled,
+            "secret": self.secret,
         }
 
 
-def _record_from_row(row: Any) -> ApiKeyRecord:
+def _record_from_row(
+    row: Any, secrets: Optional[SecretBox] = None
+) -> ApiKeyRecord:
+    secret = ""
+    if secrets is not None and "key_secret" in row.keys() and row["key_secret"]:
+        try:
+            secret = secrets.decrypt(str(row["key_secret"]))
+        except Exception:
+            secret = ""
     return ApiKeyRecord(
         id=str(row["id"]),
         name=str(row["name"]),
@@ -95,6 +111,7 @@ def _record_from_row(row: Any) -> ApiKeyRecord:
         expires_at=int(row["expires_at"]) if row["expires_at"] is not None else None,
         disabled=bool(row["disabled"]),
         pool_id=str(row["pool_id"]) if "pool_id" in row.keys() else "",
+        secret=secret,
     )
 
 
@@ -147,6 +164,21 @@ def _normalize_accounts(value: Any) -> str:
         if account_id and account_id not in seen:
             seen.append(account_id)
     return ",".join(seen)
+
+
+def _normalize_custom_token(value: str) -> str:
+    """自定义密钥：留空表示随机生成；否则必须大于 8 位且不含空白/控制字符。"""
+
+    token = str(value or "").strip()
+    if not token:
+        return ""
+    if len(token) < CUSTOM_KEY_MIN_LENGTH:
+        raise ValueError(f"自定义密钥需大于 8 位（至少 {CUSTOM_KEY_MIN_LENGTH} 位）")
+    if len(token) > CUSTOM_KEY_MAX_LENGTH:
+        raise ValueError(f"自定义密钥最多 {CUSTOM_KEY_MAX_LENGTH} 位")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in token):
+        raise ValueError("自定义密钥不能包含空白或控制字符")
+    return token
 
 
 def _model_costs(db: Any, ttl: float = 600.0) -> dict[str, float]:
@@ -416,8 +448,9 @@ def estimate_stale_credits(db: Any, *, older_than: int = 60, limit: int = 500) -
 
 
 class ApiKeyStore:
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, secrets: Optional[SecretBox] = None) -> None:
         self.db = db
+        self.secrets = secrets
 
     def create(
         self,
@@ -431,51 +464,57 @@ class ApiKeyStore:
         quota_tokens: int = 0,
         quota_requests: int = 0,
         expires_at: Optional[int] = None,
+        token: str = "",
     ) -> tuple[ApiKeyRecord, str]:
         key_id = "key_" + new_token(12)
-        token = "tm_" + new_token(32)
+        plaintext = _normalize_custom_token(token) or ("tm_" + new_token(32))
+        secret = self.secrets.encrypt(plaintext) if self.secrets is not None else ""
         now = now_ts()
-        with self.db.tx() as conn:
-            conn.execute(
-                "INSERT INTO api_keys(id, name, note, key_hash, prefix, scopes, allowed_ips, "
-                "allowed_accounts, pool_id, quota_tokens, quota_requests, used_tokens, "
-                "used_requests, created_at, updated_at, expires_at, disabled) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,0)",
-                (
-                    key_id,
-                    name.strip(),
-                    note.strip(),
-                    hash_token(token),
-                    token[:12],
-                    _normalize_scopes(scopes),
-                    allowed_ips,
-                    _normalize_accounts(allowed_accounts),
-                    str(pool_id or "")[:64],
-                    max(0, int(quota_tokens)),
-                    max(0, int(quota_requests)),
-                    now,
-                    now,
-                    expires_at,
-                ),
-            )
+        try:
+            with self.db.tx() as conn:
+                conn.execute(
+                    "INSERT INTO api_keys(id, name, note, key_hash, prefix, scopes, allowed_ips, "
+                    "allowed_accounts, pool_id, quota_tokens, quota_requests, used_tokens, "
+                    "used_requests, created_at, updated_at, expires_at, disabled, key_secret) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,0,?)",
+                    (
+                        key_id,
+                        name.strip(),
+                        note.strip(),
+                        hash_token(plaintext),
+                        plaintext[:12],
+                        _normalize_scopes(scopes),
+                        allowed_ips,
+                        _normalize_accounts(allowed_accounts),
+                        str(pool_id or "")[:64],
+                        max(0, int(quota_tokens)),
+                        max(0, int(quota_requests)),
+                        now,
+                        now,
+                        expires_at,
+                        secret,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("密钥已存在") from exc
         record = self.get(key_id)
         if record is None:
             raise RuntimeError("api key insert failed")
-        return record, token
+        return record, plaintext
 
     def list(self) -> list[ApiKeyRecord]:
         with self.db.read() as conn:
             rows = conn.execute(
                 "SELECT * FROM api_keys ORDER BY created_at DESC"
             ).fetchall()
-        return [_record_from_row(row) for row in rows]
+        return [_record_from_row(row, self.secrets) for row in rows]
 
     def get(self, key_id: str) -> Optional[ApiKeyRecord]:
         with self.db.read() as conn:
             row = conn.execute(
                 "SELECT * FROM api_keys WHERE id = ?", (key_id,)
             ).fetchone()
-        return _record_from_row(row) if row else None
+        return _record_from_row(row, self.secrets) if row else None
 
     def find_by_token(self, token: str) -> Optional[ApiKeyRecord]:
         if not token:

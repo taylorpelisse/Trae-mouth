@@ -17,6 +17,7 @@ from .models import (
     ImportedAccount,
     TokenBundle,
     build_device,
+    normalize_device,
 )
 
 STORAGE_KEY = "iCubeAuthInfo://icube.cloudide"
@@ -316,6 +317,123 @@ def import_from_path(
     **kwargs: Any,
 ) -> ImportedAccount:
     return import_from_storage(read_storage_file(path), edition=edition, **kwargs)
+
+
+FLAT_IMPORT_SOURCE = "json_import"
+
+
+def flat_import_accounts(data: Any) -> list[Any]:
+    """从扁平导出 JSON 里取出账号数组：支持 {"accounts":[...]} 或直接数组。"""
+
+    if isinstance(data, dict):
+        items = data.get("accounts")
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise ImportError_("JSON 格式不正确：需要 accounts 数组")
+    if not isinstance(items, list):
+        raise ImportError_("JSON 格式不正确：accounts 必须是数组")
+    if not items:
+        raise ImportError_("JSON 中没有账号")
+    return items
+
+
+def parse_flat_account(
+    item: Any,
+    *,
+    app_version: str = "3.4.38",
+    ide_version: str = "3.4.38",
+    ide_version_code: str = "20261216",
+) -> tuple[ImportedAccount, bool]:
+    """解析扁平导出 JSON 的单条账号，返回（账号, 是否携带真实设备密钥）。"""
+
+    if not isinstance(item, dict):
+        raise ImportError_("账号条目不是对象")
+    token = str(
+        item.get("access") or item.get("token") or item.get("access_token") or ""
+    ).strip()
+    if not token:
+        raise ImportError_("缺少 access token")
+    refresh_token = str(
+        item.get("refresh") or item.get("refresh_token") or ""
+    ).strip()
+    user_id = str(
+        item.get("uid") or item.get("user_id") or item.get("userId") or ""
+    ).strip()
+    if not user_id:
+        user_id = jwt_user_id(token)
+    if not user_id:
+        raise ImportError_("缺少用户 ID")
+    username = str(item.get("accountId") or item.get("username") or "").strip()
+    host = str(
+        item.get("host") or item.get("authHost") or DEFAULT_AUTH_HOST
+    ).strip().rstrip("/")
+    if "mchost.guru" in host or not host:
+        host = DEFAULT_AUTH_HOST
+    client_id = str(item.get("clientId") or item.get("client_id") or "").strip()
+    token_expires_at = normalize_timestamp(
+        item.get("expires") or item.get("expiresAt") or item.get("expiredAt")
+    )
+    refresh_expires_at = normalize_timestamp(
+        item.get("refreshExpires") or item.get("refreshExpiredAt")
+    )
+
+    os_info = str(item.get("osInfo") or "").strip()
+    os_version = str(item.get("osVersion") or "").strip()
+    os_version_name = str(item.get("osVersionName") or "").strip()
+    brand = str(item.get("deviceBrand") or "").strip()
+    public_key = str(item.get("devicePublicKey") or "").strip()
+    private_key = str(item.get("devicePrivateKey") or "").strip()
+    real_device = bool(
+        item.get("machineId")
+        and item.get("deviceId")
+        and public_key
+        and private_key
+    )
+    device = normalize_device(
+        {
+            "machine_id": str(item.get("machineId") or "").strip(),
+            "device_id": str(item.get("deviceId") or "").strip(),
+            "brand": brand,
+            "device_model": brand,
+            "device_manufacturer": brand.split()[0] if brand else "",
+            "cpu": str(item.get("deviceCPU") or "").strip(),
+            "cpu_manufacturer": str(item.get("deviceCPU") or "").strip(),
+            "device_type": (
+                "windows" if "win" in os_info.lower() else (os_info.lower() or "windows")
+            ),
+            "os_name": os_info.lower() or "windows",
+            "os_version": os_version_name or os_version,
+            "os_release": os_version,
+            "os_kernel": os_version,
+            "web_id": user_id,
+            "public_key": public_key,
+            "private_key_pem": private_key,
+        },
+        app_version=app_version,
+        ide_version=ide_version,
+        ide_version_code=ide_version_code,
+    )
+    return (
+        ImportedAccount(
+            profile=AccountProfile(
+                user_id=user_id,
+                username=username,
+                edition="cn",
+                host=host,
+                client_id=client_id,
+                source=FLAT_IMPORT_SOURCE,
+            ),
+            tokens=TokenBundle(
+                token=token,
+                refresh_token=refresh_token,
+                token_expires_at=token_expires_at,
+                refresh_expires_at=refresh_expires_at,
+            ),
+            device=device,
+        ),
+        real_device,
+    )
 
 
 def import_from_encrypted_value(

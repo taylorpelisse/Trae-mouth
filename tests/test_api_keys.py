@@ -3,12 +3,14 @@ from __future__ import annotations
 import time
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app import api_keys as api_keys_module
 from app.api_keys import ApiKeyStore
 from app.db import Database
 from app.main import create_app
+from app.security import SecretBox
 from tests.test_api import make_client as make_admin_client, setup_admin
 from tests.test_openai_api import make_client as make_chat_client, prepare, sse
 
@@ -16,7 +18,7 @@ from tests.test_openai_api import make_client as make_chat_client, prepare, sse
 def make_store(tmp_path) -> tuple[Database, ApiKeyStore]:
     db = Database(tmp_path / "keys.db")
     db.migrate()
-    return db, ApiKeyStore(db)
+    return db, ApiKeyStore(db, SecretBox(b"\x01" * 32))
 
 
 def test_api_key_store_lifecycle(tmp_path) -> None:
@@ -40,6 +42,28 @@ def test_api_key_store_lifecycle(tmp_path) -> None:
 
     store.update(record.id, {"disabled": False})
     assert store.reset_usage(record.id) is not None
+
+
+def test_api_key_custom_token_and_repeatable_secret(tmp_path) -> None:
+    db, store = make_store(tmp_path)
+    record, token = store.create(name="custom", token="my-custom-key-123")
+    assert token == "my-custom-key-123"
+    assert record.prefix == token[:12]
+    assert record.secret == token
+    assert store.find_by_token(token).id == record.id  # type: ignore[union-attr]
+    assert store.list()[0].secret == token
+
+    for bad in ("12345678", "has space123", "line\nbreak"):
+        with pytest.raises(ValueError):
+            store.create(name="bad", token=bad)
+    with pytest.raises(ValueError):
+        store.create(name="duplicate", token=token)
+
+    # 旧版本创建的 Key 没有密文，读出来为空而不是报错
+    with db.tx() as conn:
+        conn.execute("UPDATE api_keys SET key_secret = '' WHERE id = ?", (record.id,))
+    legacy = store.get(record.id)
+    assert legacy is not None and legacy.secret == ""
 
 
 def test_api_key_quotas_and_expiry(tmp_path) -> None:
@@ -389,6 +413,7 @@ def test_admin_key_crud(config) -> None:
         key_id = created.json()["key"]["id"]
         token = created.json()["token"]
         assert token.startswith("tm_")
+        assert created.json()["key"]["secret"] == token
 
         listed = client.get("/admin/api/keys").json()["keys"]
         assert [item["id"] for item in listed] == [key_id]
@@ -415,3 +440,50 @@ def test_admin_key_crud(config) -> None:
         assert client.delete(
             f"/admin/api/keys/{key_id}", headers=headers
         ).status_code == 404
+
+
+def test_admin_key_custom_and_repeat_copy(config) -> None:
+    client = make_admin_client(config)
+    with client:
+        headers = setup_admin(client)
+        too_short = client.post(
+            "/admin/api/keys", json={"name": "short", "key": "12345678"}, headers=headers
+        )
+        assert too_short.status_code == 400
+        whitespace = client.post(
+            "/admin/api/keys",
+            json={"name": "space", "key": "abc defghij"},
+            headers=headers,
+        )
+        assert whitespace.status_code == 400
+
+        custom = "my-own-secret-key"
+        created = client.post(
+            "/admin/api/keys", json={"name": "custom", "key": custom}, headers=headers
+        )
+        assert created.status_code == 200, created.text
+        body = created.json()
+        assert body["token"] == custom
+        assert body["key"]["secret"] == custom
+
+        duplicated = client.post(
+            "/admin/api/keys", json={"name": "dup", "key": custom}, headers=headers
+        )
+        assert duplicated.status_code == 400
+        assert "已存在" in duplicated.text
+
+        random_created = client.post(
+            "/admin/api/keys", json={"name": "random"}, headers=headers
+        ).json()
+        assert random_created["token"].startswith("tm_")
+
+        # 完整密钥在列表里可反复读取、复制
+        listed = {
+            item["id"]: item
+            for item in client.get("/admin/api/keys", headers=headers).json()["keys"]
+        }
+        assert listed[body["key"]["id"]]["secret"] == custom
+        assert (
+            listed[random_created["key"]["id"]]["secret"]
+            == random_created["token"]
+        )

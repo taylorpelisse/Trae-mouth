@@ -2022,3 +2022,263 @@ def test_adapt_v5_emits_merged_string_params_snapshots(monkeypatch) -> None:
     args = json.loads(done["data"]["arguments"])
     assert args["old_string"] == "abcdef"
     assert args["new_string"].startswith("def f()")
+
+
+def test_v5_error_kind_classification() -> None:
+    assert native_v5.error_kind(
+        native_agent.NativeUnavailable(
+            'native HTTP 409: {"code":5200000,"message":"context is busy",'
+            '"recovery_action":"retry_request"}'
+        )
+    ) == "busy"
+    assert native_v5.error_kind(
+        native_agent.NativeUnavailable(
+            'native HTTP 409: {"code":5100010,"message":"context is unavailable",'
+            '"recovery_action":"rebuild_context"}'
+        )
+    ) == "rebuild"
+    assert native_v5.error_kind(
+        native_agent.NativeUnavailable(
+            "native v5 rebuild_context: context storage operation was not confirmed (code 5900002)"
+        )
+    ) == "rebuild"
+    assert native_v5.error_kind(
+        native_agent.NativeUnavailable(
+            'native HTTP 500: {"code":5900002,"message":"write tcp i/o timeout",'
+            '"recovery_action":"retry_request"}'
+        )
+    ) == "transient"
+    assert native_v5.error_kind(
+        native_agent.NativeUnavailable("native HTTP 400: bad request")
+    ) == ""
+
+
+def _run_v5_route_with_failures(config, monkeypatch, failures: list[str]) -> int:
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app.api import openai_routes
+    from app.main import create_app
+    from app.upstream import native_billing
+    from tests.test_openai_api import auth, prepare
+
+    class FakeTracker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def before(self, *args, **kwargs):
+            return None
+
+        async def after(self, *args, **kwargs):
+            return None
+
+        async def drop(self, *args, **kwargs):
+            return None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(native_billing, "NativeBillingTracker", FakeTracker)
+    monkeypatch.setattr(openai_routes, "V5_BUSY_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(openai_routes, "V5_TRANSIENT_RETRY_DELAYS", (0.0, 0.0))
+    config.api_key = "test-key"
+    config.native_tools = True
+    config.native_v5 = True
+    app = create_app(
+        config,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, text="unexpected request")
+        ),
+    )
+    state = {"generate_calls": 0, "v3_calls": 0}
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        if path == native_agent.CREATE_PATH:
+            state["v3_calls"] += 1
+            raise AssertionError("unexpected v3 fallback")
+        assert path == native_v5.GENERATE_PATH
+        state["generate_calls"] += 1
+        if state["generate_calls"] <= len(failures):
+            raise native_agent.NativeUnavailable(
+                failures[state["generate_calls"] - 1]
+            )
+        yield {"event": "context_config", "data": {"context_id": "ctx-1"}}
+        yield {"event": "output_text_delta", "data": {"delta": "hello"}}
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "stop"},
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    with TestClient(app) as client:
+        prepare(app, client)
+        response = client.post(
+            "/v1/chat/completions",
+            headers=auth(config),
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["message"]["content"] == "hello"
+    assert state["v3_calls"] == 0
+    return state["generate_calls"]
+
+
+def test_v5_route_retries_context_busy_without_v3(config, monkeypatch) -> None:
+    calls = _run_v5_route_with_failures(
+        config,
+        monkeypatch,
+        [
+            'native HTTP 409: {"code":5200000,"message":"context is busy",'
+            '"recovery_action":"retry_request"}'
+        ],
+    )
+    assert calls == 2
+
+
+def test_v5_route_retries_context_storage_error_without_v3(
+    config, monkeypatch
+) -> None:
+    calls = _run_v5_route_with_failures(
+        config,
+        monkeypatch,
+        [
+            'native HTTP 500: {"message":"Internal Server Error"}'
+            '{"code":5900002,"message":"write tcp i/o timeout",'
+            '"recovery_action":"retry_request"}'
+        ],
+    )
+    assert calls == 2
+
+
+def test_v5_route_rebuilds_context_without_v3(config, monkeypatch) -> None:
+    calls = _run_v5_route_with_failures(
+        config,
+        monkeypatch,
+        [
+            'native HTTP 409: {"code":5100010,"message":"context is unavailable",'
+            '"recovery_action":"rebuild_context"}'
+        ],
+    )
+    assert calls == 2
+
+
+def test_v5_retry_request_quota_becomes_account_fault() -> None:
+    from app.upstream.ide_chat import UpstreamError
+
+    with pytest.raises(UpstreamError) as caught:
+        native_v5._raise_v5_error(
+            {
+                "code": "1008",
+                "message": "insufficient credits",
+                "recovery_action": "retry_request",
+            }
+        )
+    assert caught.value.code == "1008"
+    assert caught.value.account_fault is True
+
+    with pytest.raises(UpstreamError) as caught_retry:
+        native_v5._raise_v5_error(
+            {
+                "code": "5900002",
+                "message": "try again",
+                "recovery_action": "retry_request",
+            }
+        )
+    assert caught_retry.value.account_fault is False
+
+
+def test_v5_quota_exhausted_marks_credits_and_one_day_cooldown(
+    config, monkeypatch
+) -> None:
+    import time
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.upstream import native_billing
+    from tests.test_openai_api import auth, prepare
+
+    class FakeTracker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def before(self, *args, **kwargs):
+            return None
+
+        async def after(self, *args, **kwargs):
+            return None
+
+        async def drop(self, *args, **kwargs):
+            return None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(native_billing, "NativeBillingTracker", FakeTracker)
+    config.api_key = "test-key"
+    config.native_tools = True
+    config.native_v5 = True
+    app = create_app(
+        config,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, text="unexpected request")
+        ),
+    )
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        yield {
+            "event": "error",
+            "data": {
+                "code": "1008",
+                "message": "积分不足",
+                "recovery_action": "retry_request",
+            },
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    with TestClient(app) as client:
+        prepare(app, client)
+        account = app.state.accounts.list()[0]
+        response = client.post(
+            "/v1/chat/completions",
+            headers=auth(config),
+            json={
+                "model": "ide-test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+            },
+        )
+        assert response.status_code >= 400
+        record = app.state.accounts.get(account.id)
+        assert record is not None
+        assert record.status == "cooldown"
+        assert record.cooldown_until is not None
+        assert record.cooldown_until - time.time() > 86000
+        assert app.state.accounts.account_credit_balance(account.id) == 0
+        events = app.state.accounts.events(account.id)
+        assert any(item["event"] == "credit_exhausted" for item in events)

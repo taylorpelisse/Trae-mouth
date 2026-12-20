@@ -7,6 +7,8 @@ from typing import Iterable, Optional
 
 # 共享模式下的在途租约：worker 定时续租，进程异常退出后最多这么久自动失效
 INFLIGHT_TTL = 300
+# 积分耗尽（1008/4008）的冷却时长：一天
+CREDITS_COOLDOWN = 86400
 
 from ..security import now_ts
 from .store import (
@@ -345,3 +347,14 @@ class AccountRouter:
                 cooldown_until=now_ts() + self.cooldown,
                 actor="account-router",
             )
+
+    def mark_credits_exhausted(self, account: AccountRecord, reason: str) -> None:
+        """积分耗尽（1008/4008）：冷却一天，选号会跳过它。"""
+
+        self.store.set_status(
+            account.id,
+            STATUS_COOLDOWN,
+            str(reason or "积分不足")[:500],
+            cooldown_until=now_ts() + CREDITS_COOLDOWN,
+            actor="account-router",
+        )

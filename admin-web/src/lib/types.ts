@@ -58,6 +58,8 @@ export type ApiKey = {
   name: string;
   note?: string;
   prefix: string;
+  /** 完整密钥明文，可反复复制；旧版本创建的 Key 为空字符串 */
+  secret?: string;
   scopes: string[];
   allowed_ips: string;
   /** Key 级账号绑定：空数组表示全部账号，非空时只在这些账号里挑号 */

@@ -1160,10 +1160,19 @@ def _raise_v5_error(data: Mapping[str, Any]) -> None:
             f"native v5 rebuild_context: {message}"
         )
     if action == "retry_request":
+        # 积分不足（1008/4008）即使带 retry_request 也要按账号故障处理，
+        # 否则不会归零余额、不会换号。
+        exhausted = (
+            code in {"4008", "1008"}
+            or "exceeded the quota" in lowered
+            or "积分不足" in lowered
+            or "额度不足" in lowered
+        )
         raise UpstreamError(
             f"native v5 retry_request: {message}",
             status_code=503,
-            account_fault=False,
+            account_fault=exhausted,
+            code=code,
         )
     if code in {"5100010", "5100013", "4026"} or "context" in lowered and (
         "unavailable" in lowered or "does not match" in lowered
@@ -1183,6 +1192,35 @@ def _raise_v5_error(data: Mapping[str, Any]) -> None:
         account_fault=native_agent.error_is_account_fault(code, message),
         code=code,
     )
+
+
+def error_kind(exc: BaseException) -> str:
+    """把 v5 失败归为可恢复类型：busy / rebuild / transient / 空串。
+
+    - busy：上下文被上一轮占用（5200000），等待后重试同一请求即可；
+    - rebuild：上下文过期/不可用（5100010 或 rebuild_context），需要重建 v5 上下文；
+    - transient：上下文存储临时故障（5900002 / not confirmed / i/o timeout），短退避重试。
+    """
+
+    message = str(exc or "").strip()
+    lowered = message.lower()
+    if not message:
+        return ""
+    if "5200000" in message or "context is busy" in lowered:
+        return "busy"
+    if (
+        "5100010" in message
+        or "context is unavailable" in lowered
+        or "rebuild_context" in lowered
+    ):
+        return "rebuild"
+    if (
+        "5900002" in message
+        or "not confirmed" in lowered
+        or "i/o timeout" in lowered
+    ):
+        return "transient"
+    return ""
 
 
 async def adapt_v5(

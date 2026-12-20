@@ -221,11 +221,18 @@ export function KeysPage() {
                       <button
                         type="button"
                         className="inline-flex items-center gap-1 font-mono text-xs text-muted hover:text-ink"
-                        onClick={() =>
-                          copyText(key.prefix).then(() =>
-                            toast.success("已复制密钥前缀"),
-                          )
-                        }
+                        title={key.secret ? "复制完整密钥" : "旧版本创建的密钥无法查看完整值，点击复制前缀"}
+                        onClick={() => {
+                          if (key.secret) {
+                            void copyText(key.secret).then(() =>
+                              toast.success("已复制完整密钥"),
+                            );
+                          } else {
+                            void copyText(key.prefix).then(() =>
+                              toast.success("已复制密钥前缀"),
+                            );
+                          }
+                        }}
                       >
                         {key.prefix}…
                         <ClipboardCopy className="h-3 w-3" />
@@ -307,8 +314,8 @@ export function KeysPage() {
       <Dialog open={Boolean(createdToken)} onOpenChange={(open) => !open && setCreatedToken(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>完整密钥（仅此一次）</DialogTitle>
-            <DialogDescription>创建后完整密钥仅展示一次，请立即保存。</DialogDescription>
+            <DialogTitle>完整密钥</DialogTitle>
+            <DialogDescription>请妥善保存；之后也可以在密钥列表中再次复制。</DialogDescription>
           </DialogHeader>
           <div className="flex items-center gap-2">
             <code className="min-w-0 flex-1 break-all rounded-field border border-border bg-canvas px-3 py-2 font-mono text-xs">
@@ -384,6 +391,7 @@ function CreateKeyDialog({
   onCreated: (token: string) => void;
 }) {
   const [name, setName] = useState("");
+  const [customKey, setCustomKey] = useState("");
   const [scopes, setScopes] = useState("chat,models");
   const [allowedIps, setAllowedIps] = useState("");
   const [poolId, setPoolId] = useState("");
@@ -397,10 +405,24 @@ function CreateKeyDialog({
       toast.error("请输入密钥名称");
       return;
     }
+    const keyValue = customKey.trim();
+    if (keyValue && keyValue.length <= 8) {
+      toast.error("自定义密钥需大于 8 位");
+      return;
+    }
+    if (keyValue.length > 128) {
+      toast.error("自定义密钥最多 128 位");
+      return;
+    }
+    if (/[\s\x00-\x1f\x7f]/.test(keyValue)) {
+      toast.error("自定义密钥不能包含空白或控制字符");
+      return;
+    }
     setPending(true);
     try {
       const data = await apiPost<CreatedKey>("/keys", {
         name: name.trim(),
+        key: keyValue,
         scopes: scopes.trim() || "chat,models",
         allowed_ips: allowedIps.trim(),
         pool_id: poolId,
@@ -409,6 +431,7 @@ function CreateKeyDialog({
       });
       toast.success("密钥已创建");
       setName("");
+      setCustomKey("");
       setAllowedIps("");
       setPoolId("");
       setQuotaRequests("0");
@@ -426,7 +449,7 @@ function CreateKeyDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>创建密钥</DialogTitle>
-          <DialogDescription>创建后完整密钥仅展示一次，请立即保存。</DialogDescription>
+          <DialogDescription>创建后可在密钥列表中多次复制完整密钥。</DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex flex-col gap-4">
           <FormField label="名称" htmlFor="key-name">
@@ -435,6 +458,20 @@ function CreateKeyDialog({
               value={name}
               onChange={(event) => setName(event.target.value)}
               placeholder="如：本地开发"
+            />
+          </FormField>
+          <FormField
+            label="密钥"
+            htmlFor="key-value"
+            hint="需大于 8 位，不能包含空白或控制字符；留空则随机生成"
+          >
+            <Input
+              id="key-value"
+              value={customKey}
+              onChange={(event) => setCustomKey(event.target.value)}
+              placeholder="留空随机生成"
+              autoComplete="off"
+              className="font-mono"
             />
           </FormField>
           <FormField

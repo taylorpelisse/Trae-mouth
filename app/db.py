@@ -452,6 +452,8 @@ API_KEY_COLUMNS = {
     "allowed_accounts": "TEXT NOT NULL DEFAULT ''",
     # 服务账号池：非空时该 Key 只用这个池里的账号，优先于 allowed_accounts
     "pool_id": "TEXT NOT NULL DEFAULT ''",
+    # 明文密钥用 master.key 加密保存，供后台多次复制；旧版本创建的 Key 为空
+    "key_secret": "TEXT NOT NULL DEFAULT ''",
 }
 
 IMPORT_CODE_COLUMNS = {

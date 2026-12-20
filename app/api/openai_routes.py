@@ -271,6 +271,10 @@ def _should_failover_status(status_code: int) -> bool:
 # 而且上游往往给出同一个错误。
 MAX_SWITCH_REPLAYS = 1
 
+# V5 失败后先留在 V5 重试的等待时间（秒），用尽后才退回 v3
+V5_BUSY_RETRY_DELAYS = (1.0, 2.0, 4.0)
+V5_TRANSIENT_RETRY_DELAYS = (0.5, 1.5)
+
 
 def _state_owner_accounts(
     native_store: Any,
@@ -4198,11 +4202,14 @@ def create_openai_router(
                     )
                 try:
                     buffered, ok = await _preflight(adapted)
-                except native_agent.NativeUnavailable:
+                except native_agent.NativeUnavailable as exc:
                     await adapted.aclose()
                     await native_billing_tracker.drop(turn.usage_id, request_id)
                     release_gate()
-                    reset_native_state(turn_conversation)
+                    # busy/transient 时原会话状态仍有效，重试会继续用它；
+                    # 其它失败才清理，避免重建时续上坏上下文。
+                    if not use_v5 or native_v5.error_kind(exc) not in {"busy", "transient"}:
+                        reset_native_state(turn_conversation)
                     raise
                 except BaseException:
                     await adapted.aclose()
@@ -4780,22 +4787,118 @@ def create_openai_router(
             exclude.discard(record.id)
             return True
 
+        def mark_credits_exhausted(record: Any, detail: str) -> None:
+            """积分不足（1008/4008）：余额压 0、冷却一天并记录事件。"""
+
+            try:
+                accounts.mark_credits_spent(record.id)
+            except Exception:
+                logger.debug("failed to mark credits spent", exc_info=True)
+            text = str(detail or "")[:500]
+            try:
+                accounts.log_event(record.id, "credit_exhausted", text)
+            except Exception:
+                logger.debug("failed to log credits exhausted", exc_info=True)
+            logger.info(
+                "account %s reported quota exhausted; effective credits set to 0",
+                record.id,
+            )
+            account_router.mark_credits_exhausted(record, text)
+
         def note_failure(
             record: Any, status_code: int, detail: str, exc: Optional[BaseException] = None
         ) -> None:
-            """记录账号故障；额度不足时同时把本地有效余额压到 0。"""
+            """记录账号故障；额度不足时改走积分耗尽处理。"""
 
             if exc is not None and _credits_exhausted(exc):
-                try:
-                    accounts.mark_credits_spent(record.id)
-                    logger.info(
-                        "account %s reported quota exhausted; effective credits set to 0",
-                        record.id,
-                    )
-                except Exception:
-                    logger.debug("failed to mark credits spent", exc_info=True)
+                mark_credits_exhausted(record, str(exc))
+                return
             account_router.mark_failure(record, status_code, detail)
 
+        async def open_v5_with_recovery(
+            record: Any,
+            secrets: Any,
+            device: Any,
+            resolved: Mapping[str, Any],
+            payload: ChatRequest,
+            conversation_key: str,
+            image_key: str,
+            effective_effort: str,
+            request_id: str,
+            conversation_family: str,
+        ) -> tuple[AsyncIterator[dict[str, Any]], Any]:
+            """打开 V5 原生通道：busy/存储抖动先重试，上下文失效则重建 V5 上下文。"""
+
+            busy_delays = list(V5_BUSY_RETRY_DELAYS)
+            transient_delays = list(V5_TRANSIENT_RETRY_DELAYS)
+            rebuilt = False
+            pending_rebuild = False
+
+            async def open_once(rebuild: bool) -> tuple[AsyncIterator[dict[str, Any]], Any]:
+                return await _open_native(
+                    record,
+                    secrets,
+                    device,
+                    resolved,
+                    payload,
+                    conversation_key,
+                    image_key,
+                    effective_effort,
+                    request_id,
+                    protocol="v5",
+                    conversation_family=conversation_family,
+                    rebuild=rebuild,
+                )
+
+            while True:
+                try:
+                    if pending_rebuild:
+                        pending_rebuild = False
+                        return await open_once(True)
+                    return await open_once(False)
+                except native_agent.NativeUnavailable as exc:
+                    kind = native_v5.error_kind(exc)
+                    if kind == "busy" and busy_delays:
+                        delay = busy_delays.pop(0)
+                        logger.info(
+                            "native v5 context busy; retrying in %.1fs: %s",
+                            delay,
+                            str(exc)[:160],
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    if kind == "transient" and transient_delays:
+                        delay = transient_delays.pop(0)
+                        logger.info(
+                            "native v5 transient error; retrying in %.1fs: %s",
+                            delay,
+                            str(exc)[:160],
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    if kind == "rebuild" and not rebuilt:
+                        rebuilt = True
+                        pending_rebuild = True
+                        logger.info(
+                            "native v5 context unavailable; rebuilding v5 context: %s",
+                            str(exc)[:160],
+                        )
+                        try:
+                            for item in native_store.list(conversation_key):
+                                if (
+                                    getattr(item, "account_id", "") == record.id
+                                    and str(getattr(item, "protocol", "v3") or "v3")
+                                    == "v5"
+                                ):
+                                    native_store.clear(
+                                        conversation_key, item.conversation_id
+                                    )
+                        except Exception:  # noqa: BLE001
+                            logger.debug(
+                                "failed to clear stale v5 sessions", exc_info=True
+                            )
+                        continue
+                    raise
 
         while attempts < allowed_attempts:
             record = account_router.choose(
@@ -4941,19 +5044,33 @@ def create_openai_router(
                     prefer_v5 = bool(getattr(config, "native_v5", False))
                     try:
                         try:
-                            stream, native_turn = await _open_native(
-                                record,
-                                secrets,
-                                device,
-                                resolved,
-                                payload,
-                                conversation_key,
-                                image_key,
-                                effective_effort,
-                                request_id,
-                                protocol="v5" if prefer_v5 else "v3",
-                                conversation_family=conversation_family,
-                            )
+                            if prefer_v5:
+                                stream, native_turn = await open_v5_with_recovery(
+                                    record,
+                                    secrets,
+                                    device,
+                                    resolved,
+                                    payload,
+                                    conversation_key,
+                                    image_key,
+                                    effective_effort,
+                                    request_id,
+                                    conversation_family,
+                                )
+                            else:
+                                stream, native_turn = await _open_native(
+                                    record,
+                                    secrets,
+                                    device,
+                                    resolved,
+                                    payload,
+                                    conversation_key,
+                                    image_key,
+                                    effective_effort,
+                                    request_id,
+                                    protocol="v3",
+                                    conversation_family=conversation_family,
+                                )
                         except native_agent.NativeUnavailable as v5_exc:
                             if not prefer_v5:
                                 raise
@@ -5000,13 +5117,16 @@ def create_openai_router(
                             record, exc
                         ):
                             continue
-                        if _should_failover_status(exc.status_code):
+                        credits = _credits_exhausted(exc)
+                        if credits:
+                            mark_credits_exhausted(record, str(exc))
+                        if _should_failover_status(exc.status_code) or credits:
                             if repeated_failure(exc):
                                 break
                             if await asyncio.to_thread(retry_after_auth_error, record, exc.status_code):
                                 attempts -= 1
                                 continue
-                            if exc.account_fault:
+                            if exc.account_fault and not credits:
                                 note_failure(
                                     record, exc.status_code, str(exc), exc
                                 )
@@ -5281,7 +5401,10 @@ def create_openai_router(
                             record, exc
                         ):
                             continue
-                        if _should_failover_status(exc.status_code):
+                        credits = _credits_exhausted(exc)
+                        if credits:
+                            mark_credits_exhausted(record, str(exc))
+                        if _should_failover_status(exc.status_code) or credits:
                             if repeated_failure(exc):
                                 break
                             if await asyncio.to_thread(retry_after_auth_error, record, exc.status_code):
@@ -5289,7 +5412,7 @@ def create_openai_router(
                                 continue
                             # A bad model output is not the account's fault:
                             # retry elsewhere, but leave the account available.
-                            if exc.account_fault:
+                            if exc.account_fault and not credits:
                                 note_failure(
                                     record, exc.status_code, str(exc), exc
                                 )
@@ -5396,14 +5519,17 @@ def create_openai_router(
                         record, exc
                     ):
                         continue
-                    if _should_failover_status(exc.status_code):
+                    credits = _credits_exhausted(exc)
+                    if credits:
+                        mark_credits_exhausted(record, str(exc))
+                    if _should_failover_status(exc.status_code) or credits:
                         if repeated_failure(exc):
                             break
                         if await asyncio.to_thread(retry_after_auth_error, record, exc.status_code):
                             attempts -= 1
                             continue
                         # 模型/套餐类错误（如 1005）不是账号故障，别把健康账号打进冷却
-                        if exc.account_fault:
+                        if exc.account_fault and not credits:
                             note_failure(record, exc.status_code, str(exc), exc)
                         continue
                     _record_usage(
@@ -5502,7 +5628,11 @@ def create_openai_router(
                         )
                         if getattr(exc, "code", "") == "4031":
                             note_model_detached(record.id, payload.model)
-                        if exc.account_fault:
+                        if _credits_exhausted(exc):
+                            # 流中途才报积分不足：当前请求已无法换号，
+                            # 但立刻归零并冷却一天，下一个请求会换号。
+                            mark_credits_exhausted(record, str(exc))
+                        elif exc.account_fault:
                             note_failure(record, exc.status_code, str(exc), exc)
                         yield _sse(
                             {

@@ -82,7 +82,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
@@ -116,6 +116,13 @@ class ManualImportBody(BaseModel):
     client_id: str = ""
     label: str = ""
     username: str = ""
+    pool_id: str = ""
+
+
+class JsonImportBody(BaseModel):
+    # 扁平导出 JSON 里的 accounts 数组，前端解析后原样提交
+    accounts: list[Any] = Field(default_factory=list)
+    # 导入的账号放进哪个池；空表示未分组
     pool_id: str = ""
 
 
@@ -167,6 +174,8 @@ class PasswordBody(BaseModel):
 class ApiKeyCreateBody(BaseModel):
     name: str = ""
     note: str = ""
+    # 自定义密钥；留空则随机生成，填写时必须大于 8 位
+    key: str = ""
     scopes: str = "chat,models"
     allowed_ips: str = ""
     # 账号绑定：空列表 = 全部账号；非空时该 Key 只在这些账号里挑号
@@ -438,6 +447,10 @@ def _ensure_local_device(store: AccountStore, account_id: str, config: Config):
     device = store.get_device(account_id)
     private_key = store.get_device_private_key(account_id)
     marker = _device_marker(store, account_id)
+    if marker == "imported" and device is not None:
+        # 从 JSON 导入的真实设备与密钥：原样使用，不替换成模拟设备
+        device.private_key_pem = private_key
+        return device
     if marker != "simulate" or not _is_simulated_device(device):
         # 每账号独立模拟设备：格式对齐官方且整套档案自洽；首次生成后持久化，
         # 重启与刷新都不再变化，避免设备号漂移触发绑定校验。
@@ -528,6 +541,8 @@ def _register_account_device(
 def _device_status(
     device: Any, marker: str, registered: str
 ) -> str:
+    if marker == "imported" and device is not None:
+        return "registered"
     if marker == "simulate" and _is_simulated_device(device):
         if registered == "1":
             return "registered"
@@ -851,7 +866,7 @@ def create_app(
     responses_routes.bind_db(db)
     secrets = SecretBox(config.master_key)
     accounts = AccountStore(db, secrets, default_concurrency=config.default_concurrency)
-    api_keys = ApiKeyStore(db)
+    api_keys = ApiKeyStore(db, secrets)
     admin_tokens = AdminTokenStore(db)
     media = MediaService(
         config=config,
@@ -1934,8 +1949,15 @@ def create_app(
         pool_id: str = "",
         actor: str = "admin",
         keep_device: bool = False,
+        device_mode: str = "simulate",
+        replace_device: bool = False,
     ) -> tuple[dict[str, Any], bool]:
-        record, created = accounts.add_imported(imported, label=label, actor=actor)
+        record, created = accounts.add_imported(
+            imported,
+            label=label,
+            actor=actor,
+            replace_device=replace_device,
+        )
         if (
             keep_device
             and imported.device is not None
@@ -1943,7 +1965,7 @@ def create_app(
             and imported.device.private_key_pem
         ):
             # PKCE 授权码换来的令牌绑定在登录时的设备上，换设备会失去原生刷新。
-            _set_device_marker(accounts, record.id, "simulate")
+            _set_device_marker(accounts, record.id, device_mode)
             _set_device_registered(accounts, record.id, "1")
         else:
             # 导入后立刻生成并注册模拟设备，避免首次测试仍带未注册设备号。
@@ -2005,6 +2027,52 @@ def create_app(
             "ok": True,
             "created": created_count,
             "updated": updated_count,
+            "accounts": added,
+        }
+
+    @app.post("/admin/api/accounts/import/json")
+    def import_json(
+        body: JsonImportBody, _: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        if not body.accounts:
+            raise HTTPException(status_code=400, detail="JSON 中没有可导入的账号")
+        pool_id = _checked_pool(body.pool_id)
+        import_kwargs = _import_kwargs(config)
+        added: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        created_count = 0
+        updated_count = 0
+        for index, item in enumerate(body.accounts, start=1):
+            try:
+                account, real_device = importer.parse_flat_account(
+                    item,
+                    app_version=import_kwargs["app_version"],
+                    ide_version=import_kwargs["ide_version"],
+                    ide_version_code=import_kwargs["ide_version_code"],
+                )
+            except importer.ImportError_ as exc:
+                failed.append({"index": index, "error": str(exc)})
+                continue
+            try:
+                public, created = _store_imported(
+                    account,
+                    pool_id=pool_id,
+                    actor="json_import",
+                    keep_device=real_device,
+                    device_mode="imported",
+                    replace_device=real_device,
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"index": index, "error": str(exc)[:200]})
+                continue
+            added.append(public)
+            created_count += 1 if created else 0
+            updated_count += 0 if created else 1
+        return {
+            "ok": True,
+            "created": created_count,
+            "updated": updated_count,
+            "failed": failed,
             "accounts": added,
         }
 
@@ -2522,17 +2590,21 @@ def create_app(
         body: ApiKeyCreateBody, user_id: str = Depends(current_admin)
     ) -> dict[str, Any]:
         _validate_key_constraints(body.name, body.allowed_accounts, body.allowed_ips)
-        record, token = api_keys.create(
-            name=body.name,
-            note=body.note,
-            scopes=body.scopes,
-            allowed_ips=body.allowed_ips,
-            allowed_accounts=body.allowed_accounts,
-            pool_id=_checked_pool(body.pool_id),
-            quota_tokens=body.quota_tokens,
-            quota_requests=body.quota_requests,
-            expires_at=body.expires_at,
-        )
+        try:
+            record, token = api_keys.create(
+                name=body.name,
+                note=body.note,
+                scopes=body.scopes,
+                allowed_ips=body.allowed_ips,
+                allowed_accounts=body.allowed_accounts,
+                pool_id=_checked_pool(body.pool_id),
+                quota_tokens=body.quota_tokens,
+                quota_requests=body.quota_requests,
+                expires_at=body.expires_at,
+                token=body.key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         admin.audit(user_id, "key_create", f"{record.id} {record.name}")
         return {"ok": True, "key": record.to_public(), "token": token}
 

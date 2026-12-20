@@ -6,6 +6,7 @@ import {
   CircleAlert,
   Coins,
   Download,
+  FileJson,
   Fingerprint,
   FolderInput,
   FolderOutput,
@@ -1264,6 +1265,7 @@ const LOG_EVENT_META: Record<string, { label: string; tone: LogTone }> = {
   token_refresh_skipped: { label: "续期延后", tone: "warning" },
   credit_refresh_ok: { label: "积分刷新", tone: "success" },
   credit_refresh_failed: { label: "积分失败", tone: "danger" },
+  credit_exhausted: { label: "积分耗尽", tone: "danger" },
   keepalive_ok: { label: "保活成功", tone: "success" },
   keepalive_failed: { label: "保活失败", tone: "danger" },
   catalog_refresh_ok: { label: "目录刷新", tone: "success" },
@@ -1867,7 +1869,7 @@ function AddAccountDialog({
   poolName: string;
   onAdded: () => void;
 }) {
-  const [mode, setMode] = useState<"assistant" | "manual" | "local">("assistant");
+  const [mode, setMode] = useState<"assistant" | "manual" | "local" | "json">("assistant");
   const [assistantNonce, setAssistantNonce] = useState(0);
 
   function startAssistant() {
@@ -1881,7 +1883,7 @@ function AddAccountDialog({
         <DialogHeader>
           <DialogTitle>添加账号</DialogTitle>
           <DialogDescription>
-            登录助手自动下载专属 bat，或手动输入 token，也可直接读取本机 Trae 登录信息
+            登录助手自动下载专属 bat，或手动输入 token，也可直接读取本机 Trae 登录信息或导入 JSON 文件
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-wrap gap-2">
@@ -1896,6 +1898,10 @@ function AddAccountDialog({
           <Button variant="outline" onClick={() => setMode("local")}>
             <FolderInput className="h-4 w-4" />
             本机导入
+          </Button>
+          <Button variant="outline" onClick={() => setMode("json")}>
+            <FileJson className="h-4 w-4" />
+            JSON 导入
           </Button>
         </div>
         {poolId ? (
@@ -1921,8 +1927,16 @@ function AddAccountDialog({
               onOpenChange(false);
             }}
           />
-        ) : (
+        ) : mode === "local" ? (
           <LocalPanel
+            poolId={poolId}
+            onDone={() => {
+              onAdded();
+              onOpenChange(false);
+            }}
+          />
+        ) : (
+          <JsonPanel
             poolId={poolId}
             onDone={() => {
               onAdded();
@@ -2201,6 +2215,118 @@ function LocalPanel({
           </>
         ) : (
           "读取本机账号"
+        )}
+      </Button>
+    </form>
+  );
+}
+
+function JsonPanel({
+  poolId,
+  onDone,
+}: {
+  poolId: string;
+  onDone: () => void;
+}) {
+  const [accounts, setAccounts] = useState<unknown[] | null>(null);
+  const [fileName, setFileName] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function pickFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    setAccounts(null);
+    setFileName("");
+    setError("");
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { accounts?: unknown }).accounts)
+          ? (parsed as { accounts: unknown[] }).accounts
+          : null;
+      if (!list) {
+        setError("JSON 格式不正确：需要 accounts 数组");
+        return;
+      }
+      if (list.length === 0) {
+        setError("JSON 中没有账号");
+        return;
+      }
+      setAccounts(list);
+      setFileName(file.name);
+    } catch (err) {
+      setError(
+        "JSON 解析失败：" + (err instanceof Error ? err.message : "格式错误"),
+      );
+    }
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!accounts) {
+      toast.error("请先选择 JSON 文件");
+      return;
+    }
+    setPending(true);
+    try {
+      const data = await apiPost<{
+        created: number;
+        updated: number;
+        failed: { index: number; error: string }[];
+      }>("/accounts/import/json", {
+        accounts,
+        pool_id: poolId || undefined,
+      });
+      const failed = data.failed ?? [];
+      if (failed.length) {
+        toast.warning(
+          `新增 ${data.created} 个，更新 ${data.updated} 个，失败 ${failed.length} 个：第 ${failed[0].index} 条 ${failed[0].error}`,
+        );
+      } else {
+        toast.success(`已导入：新增 ${data.created} 个，更新 ${data.updated} 个`);
+      }
+      if (data.created + data.updated > 0) {
+        onDone();
+      } else {
+        setError(`导入失败：${failed[0]?.error ?? "未知错误"}`);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导入失败");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <form className="flex flex-col gap-4" onSubmit={submit}>
+      <p className="text-xs text-muted">
+        选择 trae-cn-import-flat 导出的 JSON 文件，可一次导入多个账号，并保留原设备信息。
+      </p>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="json-import-file">JSON 文件</Label>
+        <Input
+          id="json-import-file"
+          type="file"
+          accept=".json,application/json"
+          onChange={pickFile}
+        />
+      </div>
+      {accounts ? (
+        <p className="text-xs text-muted">
+          已选择 {fileName}：共 {accounts.length} 个账号
+        </p>
+      ) : null}
+      {error ? <p className="text-xs text-danger">{error}</p> : null}
+      <Button type="submit" disabled={pending || !accounts}>
+        {pending ? (
+          <>
+            <LoaderCircle className="h-4 w-4 animate-spin" />
+            导入中…
+          </>
+        ) : (
+          "导入 JSON"
         )}
       </Button>
     </form>

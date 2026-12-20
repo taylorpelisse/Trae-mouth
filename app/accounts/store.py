@@ -424,6 +424,7 @@ class AccountStore:
         *,
         label: str = "",
         actor: str = "system",
+        replace_device: bool = False,
     ) -> tuple[AccountRecord, bool]:
         profile = imported.profile
         if not profile.user_id:
@@ -459,12 +460,13 @@ class AccountStore:
                     (*fields.values(), account_id),
                 )
                 self._write_secrets(conn, account_id, imported.tokens, now)
-                # Keep the original device fingerprint when one exists.
+                # Keep the original device fingerprint when one exists；
+                # JSON 导入的真实设备与令牌绑定，重导时覆盖旧指纹。
                 device_row = conn.execute(
                     "SELECT account_id FROM account_devices WHERE account_id = ?",
                     (account_id,),
                 ).fetchone()
-                if not device_row:
+                if replace_device or not device_row:
                     self._write_device(conn, account_id, imported.device, now)
                 self._log(conn, account_id, "account_reimported", actor)
                 created = False
