@@ -70,6 +70,7 @@ from .events import EventBus
 from .oneclick import build_bat
 from .security import (
     SecretBox,
+    client_ip,
     jwt_expiry,
     jwt_user_id,
     new_token,
@@ -80,7 +81,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.6.2"
+VERSION = "1.7.0"
 BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
@@ -145,6 +146,7 @@ class PoolCreateBody(BaseModel):
 class PoolPatchBody(BaseModel):
     name: Optional[str] = None
     note: Optional[str] = None
+    checkin_enabled: Optional[bool] = None
 
 
 class AccountOrderBody(BaseModel):
@@ -601,6 +603,7 @@ PERSISTED_SETTING_KEYS = (
     "min_account_credits",
     "prefer_expiring_credits",
     "refresh_device_info",
+    "token_refresh_enabled",
     "native_interval",
     "native_retries",
     "account_rotation_credit_share",
@@ -624,6 +627,7 @@ PERSISTED_SETTING_KEYS = (
     "web_api_base",
     "checkin_auto",
     "checkin_auto_time",
+    "checkin_ungrouped",
     "account_stagger_seconds",
     "account_jitter_seconds",
     "token_refresh_margin_hours",
@@ -858,7 +862,7 @@ def create_app(
     limiter = LoginLimiter(db=db if multi_worker else None)
     events = EventBus(db if multi_worker else None)
     checkin = checkin_service.CheckinService(
-        config=config, db=db, accounts=accounts, transport=transport
+        config=config, db=db, accounts=accounts, pools=pools, transport=transport
     )
     catalog_cache = model_catalog.CatalogCache(
         db, ttl=config.model_catalog_ttl
@@ -873,6 +877,7 @@ def create_app(
         ide_version=config.ide_version,
         ide_version_code=config.ide_version_code,
         use_device_info=config.refresh_device_info,
+        enabled=config.token_refresh_enabled,
         shared=multi_worker,
     )
     maintenance = maintenance_service.AccountMaintenance(
@@ -967,6 +972,9 @@ def create_app(
                 refresher.refresh_window = config.refresh_window
                 refresher.interval = config.refresh_interval
                 refresher.use_device_info = config.refresh_device_info
+                refresher.enabled = bool(
+                    getattr(config, "token_refresh_enabled", True)
+                )
                 catalog_cache.ttl = config.model_catalog_ttl
                 account_router.cooldown = config.account_cooldown
                 account_router.min_credits = config.min_account_credits
@@ -1131,12 +1139,17 @@ def create_app(
     app.state.account_router = account_router
 
     def _admin_request_ip(request: Request) -> str:
-        host = request.client.host if request.client else ""
-        if config.trust_proxy:
-            forwarded = request.headers.get("x-forwarded-for", "")
-            if forwarded:
-                host = forwarded.split(",")[0].strip()
-        return host
+        return client_ip(request, bool(config.trust_proxy))
+
+    def _is_local_request(request: Request) -> bool:
+        """本机直连（不含经反代转发的公网请求）。"""
+        host = client_ip(request, bool(config.trust_proxy))
+        if host in {"localhost", "::1"}:
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
 
     def _admin_session_only(path: str, method: str) -> bool:
         if path.startswith(
@@ -1171,6 +1184,13 @@ def create_app(
     async def security_middleware(request: Request, call_next):
         path = request.url.path
         if path.startswith("/admin/api/"):
+            # 默认拒绝：除登录、初始化和初始化状态查询外，未认证一律 401。
+            # 不能只靠各接口自己挂 Depends(current_admin)，漏挂一处就等于裸奔。
+            public = path in {
+                "/admin/api/login",
+                "/admin/api/setup",
+                "/admin/api/status",
+            }
             session_token = request.cookies.get(SESSION_COOKIE, "")
             if not (session_token and admin.get_session(session_token)):
                 header = request.headers.get("authorization", "")
@@ -1203,6 +1223,10 @@ def create_app(
                             {"detail": "this endpoint requires an admin session"},
                             status_code=403,
                         )
+                elif not public:
+                    return JSONResponse(
+                        {"detail": "login required"}, status_code=401
+                    )
         limit = int(getattr(config, "max_request_bytes", 0) or 0)
         if limit > 0 and request.method in {"POST", "PUT", "PATCH"}:
             raw_length = request.headers.get("content-length", "")
@@ -1311,7 +1335,10 @@ def create_app(
         return RedirectResponse("/admin", status_code=302)
 
     @app.get("/healthz", include_in_schema=False)
-    def healthz() -> dict[str, Any]:
+    def healthz(request: Request) -> Any:
+        # 账号数量与版本只给本机巡检，不对外暴露
+        if not _is_local_request(request):
+            raise HTTPException(status_code=404, detail="not found")
         rows = accounts.list()
         return {
             "ok": True,
@@ -1323,7 +1350,9 @@ def create_app(
         }
 
     @app.get("/metrics", include_in_schema=False)
-    def metrics() -> Response:
+    def metrics(request: Request) -> Any:
+        if not _is_local_request(request):
+            raise HTTPException(status_code=404, detail="not found")
         rows = accounts.list()
         summary = api_keys.usage_summary(days=1)
         requests = sum(int(row.get("requests") or 0) for row in summary["rows"])
@@ -2215,6 +2244,7 @@ def create_app(
             "min_account_credits": config.min_account_credits,
             "prefer_expiring_credits": config.prefer_expiring_credits,
             "refresh_device_info": config.refresh_device_info,
+            "token_refresh_enabled": config.token_refresh_enabled,
             "session_credit_share": round(
                 config.account_rotation_credit_share * 100, 1
             ),
@@ -2253,6 +2283,7 @@ def create_app(
             "client_id": config.trae_client_id,
             "checkin_auto": config.checkin_auto,
             "checkin_auto_time": config.checkin_auto_time,
+            "checkin_ungrouped": config.checkin_ungrouped,
             "account_stagger_seconds": config.account_stagger_seconds,
             "account_jitter_seconds": config.account_jitter_seconds,
             "token_refresh_margin_hours": config.token_refresh_margin_hours,

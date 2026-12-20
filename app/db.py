@@ -439,6 +439,11 @@ ACCOUNT_COLUMNS = {
     "pool_id": "TEXT NOT NULL DEFAULT ''",
 }
 
+POOL_COLUMNS = {
+    # 是否参与每日自动签到；关掉后该池的账号仍可手动签到
+    "checkin_enabled": "INTEGER NOT NULL DEFAULT 1",
+}
+
 API_KEY_COLUMNS = {
     "note": "TEXT NOT NULL DEFAULT ''",
     # Key 级账号绑定：逗号分隔的 account_id，空表示全部账号。
@@ -594,6 +599,7 @@ class Database:
                     )
             for table, columns in (
                 ("accounts", ACCOUNT_COLUMNS),
+                ("account_pools", POOL_COLUMNS),
                 ("api_keys", API_KEY_COLUMNS),
                 ("usage_events", USAGE_COLUMNS),
                 ("media_jobs", MEDIA_COLUMNS),

@@ -40,6 +40,7 @@ from .. import fingerprint
 from .. import media_gen
 from .. import update as update_service
 from ..image_history import ImageHistoryStore
+from ..security import client_ip
 from ..tool_result_store import READ_TOOL_RESULT_NAME, ToolResultStore
 from . import anthropic_routes, responses_routes
 
@@ -2440,12 +2441,7 @@ def create_openai_router(
     )
 
     def request_ip(request: Request) -> str:
-        host = request.client.host if request.client else ""
-        if config.trust_proxy:
-            forwarded = request.headers.get("x-forwarded-for", "")
-            if forwarded:
-                host = forwarded.split(",")[0].strip()
-        return host
+        return client_ip(request, bool(config.trust_proxy))
 
     def authorize(request: Request) -> ApiAuth:
         supplied = ""
@@ -2619,10 +2615,8 @@ def create_openai_router(
 
     @router.get("/v1/status")
     async def service_status() -> dict[str, Any]:
-        """公开状态：只给版本、并发与能力概况，不含账号明细与密钥。"""
+        """公开状态：只给版本与能力概况，不含账号统计、明细与密钥。"""
 
-        records = accounts.list()
-        serving = account_router.active()
         now = int(time.time())
         native = bool(getattr(config, "native_tools", False))
         return {
@@ -2654,15 +2648,6 @@ def create_openai_router(
                     "openai_responses",
                     "anthropic_messages",
                 ],
-            },
-            "accounts": {
-                "total": len(records),
-                "active": sum(1 for row in records if row.status == "active"),
-                "serving": len(serving),
-            },
-            "concurrency": {
-                "inflight": sum(account_router.inflight(row.id) for row in serving),
-                "limit": sum(int(row.concurrency_limit or 0) for row in serving),
             },
             "time": now,
         }

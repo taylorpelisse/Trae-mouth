@@ -99,6 +99,87 @@ def test_setup_login_csrf(config) -> None:
         )
 
 
+def test_token_refresh_switch(config) -> None:
+    client = make_client(config)
+    with client:
+        headers = setup_admin(client)
+        assert config.token_refresh_enabled is True
+        assert client.app.state.refresher.enabled is True
+        assert (
+            client.get("/admin/api/settings").json()["settings"]["token_refresh_enabled"]
+            is True
+        )
+
+        res = client.patch(
+            "/admin/api/settings",
+            json={"values": {"token_refresh_enabled": False}},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        assert config.token_refresh_enabled is False
+        assert client.app.state.refresher.enabled is False
+        assert (
+            client.app.state.db.get_setting("config:token_refresh_enabled")
+            == "false"
+        )
+        assert (
+            client.get("/admin/api/settings").json()["settings"]["token_refresh_enabled"]
+            is False
+        )
+
+        # 关闭后续期直接跳过，不发上游请求
+        token = make_jwt({"data": {"id": "user-refresh-switch"}, "exp": 4102444800})
+        account = client.post(
+            "/admin/api/accounts/import/manual",
+            json={"token": token},
+            headers=headers,
+        ).json()["account"]
+        result = client.post(
+            f"/admin/api/accounts/{account['id']}/refresh", headers=headers
+        ).json()
+        assert result["ok"] is True
+        assert result["skipped"] is True
+        assert result["message"] == "token refresh disabled"
+
+
+def test_admin_api_blocks_unauthenticated(config) -> None:
+    client = make_client(config)
+    with client:
+        for path in (
+            "/admin/api/accounts",
+            "/admin/api/settings",
+            "/admin/api/events",
+            "/admin/api/keys",
+        ):
+            assert client.get(path).status_code == 401
+        # 公开接口只回答是否已初始化，不带版本号
+        status = client.get("/admin/api/status")
+        assert status.status_code == 200
+        assert set(status.json()) == {"initialized"}
+        # 非本机访问健康检查和指标一律 404
+        assert client.get("/healthz").status_code == 404
+        assert client.get("/metrics").status_code == 404
+
+
+def test_client_ip_ignores_spoofed_forwarded_prefix() -> None:
+    from types import SimpleNamespace
+
+    from app.security import client_ip
+
+    request = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={
+            "x-forwarded-for": "1.2.3.4, 5.6.7.8",
+            "x-real-ip": "9.9.9.9",
+        },
+    )
+    # 优先信代理写入的 X-Real-IP，没有时取 XFF 最后一跳，绝不信客户端伪造的前缀
+    assert client_ip(request, True) == "9.9.9.9"
+    del request.headers["x-real-ip"]
+    assert client_ip(request, True) == "5.6.7.8"
+    assert client_ip(request, False) == "127.0.0.1"
+
+
 def test_remote_setup_requires_admin_password(config) -> None:
     config.host = "0.0.0.0"
     client = make_client(config)
@@ -129,6 +210,8 @@ def test_change_password(config) -> None:
             headers=headers,
         )
         assert changed.status_code == 200
+        # 改密后旧会话立即失效
+        assert client.get("/admin/api/me").status_code == 401
         client.post("/admin/api/logout", json={}, headers=headers)
         old_login = client.post(
             "/admin/api/login",

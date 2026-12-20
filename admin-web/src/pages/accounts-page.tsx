@@ -592,9 +592,20 @@ export function AccountsPage() {
     onError: (error: Error) => toast.error(error.message),
   });
   const refreshToken = useMutation({
-    mutationFn: (account: Account) => apiPost(`/accounts/${account.id}/refresh`),
-    onSuccess: () => {
-      toast.success("令牌已刷新");
+    mutationFn: (account: Account) =>
+      apiPost<{ ok?: boolean; skipped?: boolean; message?: string }>(
+        `/accounts/${account.id}/refresh`,
+      ),
+    onSuccess: (data) => {
+      if (data?.skipped) {
+        toast.info(
+          data.message === "token refresh disabled"
+            ? "令牌续期已关闭，未刷新"
+            : data.message || "已跳过刷新",
+        );
+      } else {
+        toast.success("令牌已刷新");
+      }
       queryClient.invalidateQueries({ queryKey: ["admin", "accounts"] });
     },
     onError: (error: Error) => toast.error(error.message),
@@ -2466,27 +2477,63 @@ function CheckinDialog({
   accounts: Account[];
   pools: AccountPool[];
 }) {
+  const queryClient = useQueryClient();
   const [state, setState] = useState<Record<string, CheckinResult>>({});
   const [running, setRunning] = useState(false);
   const [summary, setSummary] = useState("");
-  const [autoOpen, setAutoOpen] = useState(false);
-  const [autoLabel, setAutoLabel] = useState("");
   const [signedToday, setSignedToday] = useState<string[]>([]);
   // 手动签到的范围：只列出并签到所选账号池里的账号，默认全部账号。
-  // 它只影响这里的列表和「开始签到」，自动签到始终是全部账号
+  // 它只影响左侧列表和「开始签到」，自动签到的范围由右侧各池开关决定
   const [scope, setScope] = useState(POOL_ALL);
 
-  // 弹窗打开时读一次自动签到的当前设置，用来显示按钮文字；
-  // 再读今天已签的账号，直接显示已签
+  // 自动签到设置都收在这个弹窗里
+  const [autoEnabled, setAutoEnabled] = useState(false);
+  const [autoTime, setAutoTime] = useState("09:00");
+  // 上次保存成功的时刻，输入到一半失焦时恢复成它
+  const [savedAutoTime, setSavedAutoTime] = useState("09:00");
+  const [ungroupedEnabled, setUngroupedEnabled] = useState(true);
+  const [poolEnabled, setPoolEnabled] = useState<Record<string, boolean>>({});
+  const [poolBusy, setPoolBusy] = useState<Record<string, boolean>>({});
+  const [poolDialogOpen, setPoolDialogOpen] = useState(false);
+  const [autoStatus, setAutoStatus] = useState<CheckinAutoStatus | null>(null);
+  const [autoMessage, setAutoMessage] = useState("");
+
+  // 号池列表刷新后（新建、改名、切换开关）以最新数据为准
   useEffect(() => {
+    setPoolEnabled((current) => {
+      const next = Object.fromEntries(
+        pools.map((pool) => [pool.id, pool.checkin_enabled]),
+      );
+      const keys = Object.keys(next);
+      const unchanged =
+        keys.length === Object.keys(current).length &&
+        keys.every((key) => current[key] === next[key]);
+      return unchanged ? current : next;
+    });
+  }, [pools]);
+
+  const refreshAutoStatus = () =>
+    apiGet<CheckinAutoStatus>("/checkin/auto", { silent: true })
+      .then(setAutoStatus)
+      .catch(() => undefined);
+
+  // 弹窗打开时读一次自动签到设置、今天已签的账号和自动签到状态
+  useEffect(() => {
+    setPoolDialogOpen(false);
     if (!open) return;
     let cancelled = false;
     setState({});
     setSummary("");
+    setAutoMessage("");
+    void queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
     apiGet<{ settings?: AutoCheckinSettings }>("/settings", { silent: true })
       .then((data) => {
         if (cancelled) return;
-        setAutoLabel(describeAutoCheckin(data.settings));
+        setAutoEnabled(Boolean(data.settings?.checkin_auto));
+        const value = data.settings?.checkin_auto_time || "09:00";
+        setAutoTime(value);
+        setSavedAutoTime(value);
+        setUngroupedEnabled(data.settings?.checkin_ungrouped !== false);
       })
       .catch(() => undefined);
     apiGet<CheckinToday>("/checkin/today", { silent: true })
@@ -2500,8 +2547,11 @@ function CheckinDialog({
         );
       })
       .catch(() => undefined);
+    void refreshAutoStatus();
+    const poll = window.setInterval(() => void refreshAutoStatus(), 30_000);
     return () => {
       cancelled = true;
+      window.clearInterval(poll);
     };
   }, [open]);
 
@@ -2515,6 +2565,87 @@ function CheckinDialog({
   const signedHere = scopedAccounts.filter((account) => signedSet.has(account.id));
   const allSigned =
     scopedAccounts.length > 0 && signedHere.length === scopedAccounts.length;
+  // 自动签到参与范围：未分组算一个分组，加上各个账号池
+  const excludedPoolNames = [
+    ...(ungroupedEnabled ? [] : ["未分组"]),
+    ...pools
+      .filter((pool) => !(poolEnabled[pool.id] ?? pool.checkin_enabled))
+      .map((pool) => pool.name),
+  ];
+  const totalPoolGroups = pools.length + 1;
+  const enabledPoolGroups = totalPoolGroups - excludedPoolNames.length;
+
+  function reportAutoFailure(error: unknown) {
+    setAutoMessage(error instanceof Error ? error.message : "保存失败");
+  }
+
+  async function toggleAuto(next: boolean) {
+    const previous = autoEnabled;
+    setAutoEnabled(next);
+    try {
+      await apiPatch("/settings", { values: { checkin_auto: next } });
+      setAutoMessage("");
+      await refreshAutoStatus();
+    } catch (error) {
+      setAutoEnabled(previous);
+      reportAutoFailure(error);
+    }
+  }
+
+  // 时刻输入过程中会有不完整的值，填完整了才保存
+  async function changeAutoTime(value: string) {
+    setAutoTime(value);
+    if (!CHECKIN_TIME_PATTERN.test(value)) return;
+    try {
+      await apiPatch("/settings", { values: { checkin_auto_time: value } });
+      setSavedAutoTime(value);
+      setAutoMessage("");
+      await refreshAutoStatus();
+    } catch (error) {
+      reportAutoFailure(error);
+    }
+  }
+
+  async function toggleUngrouped(next: boolean) {
+    const previous = ungroupedEnabled;
+    setUngroupedEnabled(next);
+    setPoolBusy((current) => ({ ...current, [POOL_NONE]: true }));
+    try {
+      await apiPatch("/settings", { values: { checkin_ungrouped: next } });
+      setAutoMessage("");
+      await refreshAutoStatus();
+    } catch (error) {
+      setUngroupedEnabled(previous);
+      reportAutoFailure(error);
+    } finally {
+      setPoolBusy((current) => {
+        const copy = { ...current };
+        delete copy[POOL_NONE];
+        return copy;
+      });
+    }
+  }
+
+  async function togglePool(poolId: string, next: boolean) {
+    const previous = poolEnabled[poolId] ?? true;
+    setPoolEnabled((current) => ({ ...current, [poolId]: next }));
+    setPoolBusy((current) => ({ ...current, [poolId]: true }));
+    try {
+      await apiPatch(`/pools/${poolId}`, { checkin_enabled: next });
+      setAutoMessage("");
+      await refreshAutoStatus();
+      void queryClient.invalidateQueries({ queryKey: ["admin", "pools"] });
+    } catch (error) {
+      setPoolEnabled((current) => ({ ...current, [poolId]: previous }));
+      reportAutoFailure(error);
+    } finally {
+      setPoolBusy((current) => {
+        const copy = { ...current };
+        delete copy[poolId];
+        return copy;
+      });
+    }
+  }
 
   async function start() {
     // 今天已有记录的账号不再询问上游，直接计入已签
@@ -2563,11 +2694,12 @@ function CheckinDialog({
       (item) => item.status === "签到成功" || item.status === "今日已签",
     ).length;
     setSummary(`签到成功 ${success} / ${scopedAccounts.length} 个账号`);
+    void refreshAutoStatus();
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="flex h-[min(85vh,680px)] max-w-4xl flex-col overflow-y-hidden">
         <DialogHeader>
           {/* （已签数/总数）已签：已签数标绿，其余沿用标题的黑色 */}
           <DialogTitle>
@@ -2577,68 +2709,127 @@ function CheckinDialog({
             </span>
           </DialogTitle>
           <DialogDescription>
-            按账号逐个查询状态并补签，失败原因会显示在对应账号下；今天已有签到记录的账号直接显示已签。
+            左侧按账号逐个查询状态并手动补签；右侧设置每日自动签到与签到时刻，账号池参与范围在「参与自动签到的账号池」里调整。
           </DialogDescription>
         </DialogHeader>
-        <div className="max-h-[240px] overflow-y-auto overscroll-contain rounded-tile border border-border bg-canvas/40">
-          {scopedAccounts.length === 0 ? (
-            <p className="px-3 py-6 text-center text-13 text-muted">这个账号池里没有账号</p>
-          ) : null}
-          <div className="divide-y divide-border/70">
-            {scopedAccounts.map((account) => {
-              const result = state[account.id];
-              return (
-                <div
-                  key={account.id}
-                  className="flex items-start justify-between gap-3 px-3 py-2.5"
-                >
-                  <div className="min-w-0">
-                    <p className="truncate text-13 text-ink">
-                      {account.username || account.label || account.id}
-                    </p>
-                    {result?.detail ? (
-                      <Hint label={result.detail}>
-                        <p className="mt-0.5 truncate text-xs text-muted">
-                          {result.detail}
+        <div className="grid min-h-0 flex-1 gap-4 max-md:overflow-y-auto md:grid-cols-[minmax(0,1fr)_350px]">
+          <section className="flex min-h-0 min-w-0 flex-col gap-3 rounded-tile border border-border bg-canvas/40 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-13 font-medium text-ink">手动签到</p>
+              {/* 手动签到的范围；自动签到由右侧各账号池开关决定 */}
+              <Select value={scope} onValueChange={setScope}>
+                <SelectTrigger className="w-36 shrink-0" aria-label="签到账号池">
+                  <SelectValue placeholder="账号池" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={POOL_ALL}>全部账号</SelectItem>
+                  <SelectItem value={POOL_NONE}>未分组</SelectItem>
+                  {pools.map((pool) => (
+                    <SelectItem key={pool.id} value={pool.id}>
+                      {pool.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-tile border border-border bg-card">
+              {scopedAccounts.length === 0 ? (
+                <p className="px-3 py-6 text-center text-13 text-muted">这个账号池里没有账号</p>
+              ) : null}
+              <div className="divide-y divide-border/70">
+                {scopedAccounts.map((account) => {
+                  const result = state[account.id];
+                  return (
+                    <div
+                      key={account.id}
+                      className="flex items-start justify-between gap-3 px-3 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-13 text-ink">
+                          {account.username || account.label || account.id}
                         </p>
-                      </Hint>
-                    ) : null}
-                  </div>
-                  <span
-                    className={cn(
-                      "shrink-0 text-13",
-                      checkinStatusClass(result?.status || "待签到"),
-                    )}
-                  >
-                    {result?.status || "待签到"}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
+                        {result?.detail ? (
+                          <Hint label={result.detail}>
+                            <p className="mt-0.5 truncate text-xs text-muted">
+                              {result.detail}
+                            </p>
+                          </Hint>
+                        ) : null}
+                      </div>
+                      <span
+                        className={cn(
+                          "shrink-0 text-13",
+                          checkinStatusClass(result?.status || "待签到"),
+                        )}
+                      >
+                        {result?.status || "待签到"}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+          <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto overscroll-contain rounded-tile border border-border bg-canvas/40 p-3">
+            <div>
+              <p className="text-13 font-medium text-ink">自动签到</p>
+              <p className="mt-0.5 text-xs text-muted">
+                每天在设定时刻给参与的启用账号签到，当天没签成的每 30 分钟补签一次，至 23:30。
+              </p>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-tile border border-border bg-card px-3 py-2.5">
+              <div>
+                <p className="text-13 text-ink">每日自动签到</p>
+                <p className="mt-0.5 text-xs text-muted">
+                  被上游限流的账号会冷却 15 分钟并自动更换设备号
+                </p>
+              </div>
+              <Switch
+                checked={autoEnabled}
+                onCheckedChange={(next) => void toggleAuto(next)}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="checkin-auto-time">每日签到时刻</Label>
+              <Input
+                id="checkin-auto-time"
+                type="time"
+                value={autoTime}
+                onChange={(event) => void changeAutoTime(event.target.value)}
+                onBlur={() => {
+                  if (!CHECKIN_TIME_PATTERN.test(autoTime)) setAutoTime(savedAutoTime);
+                }}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Button
+                variant="outline"
+                className="w-full justify-between"
+                onClick={() => setPoolDialogOpen(true)}
+              >
+                <span>参与自动签到的账号池</span>
+                <span className="text-xs text-muted">
+                  {enabledPoolGroups}/{totalPoolGroups} 已启用
+                </span>
+              </Button>
+              {excludedPoolNames.length > 0 ? (
+                <p className="text-xs text-muted">
+                  已排除：{excludedPoolNames.join("、")}
+                </p>
+              ) : (
+                <p className="text-xs text-muted">
+                  未分组与全部账号池均参与自动签到。
+                </p>
+              )}
+            </div>
+            {autoMessage ? <p className="text-xs text-danger">{autoMessage}</p> : null}
+            <AutoCheckinStatusLines status={autoStatus} />
+          </section>
         </div>
         <DialogFooter>
           {summary ? (
             <p className="mr-auto self-center text-13 text-muted">{summary}</p>
           ) : null}
-          {/* 手动签到的范围；自动签到不受它影响 */}
-          <Select value={scope} onValueChange={setScope}>
-            <SelectTrigger className="w-36 shrink-0" aria-label="签到账号池">
-              <SelectValue placeholder="账号池" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={POOL_ALL}>全部账号</SelectItem>
-              <SelectItem value={POOL_NONE}>未分组</SelectItem>
-              {pools.map((pool) => (
-                <SelectItem key={pool.id} value={pool.id}>
-                  {pool.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Button variant="outline" onClick={() => setAutoOpen(true)}>
-            {autoLabel || "自动签到"}
-          </Button>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             关闭
           </Button>
@@ -2650,10 +2841,17 @@ function CheckinDialog({
           </Button>
         </DialogFooter>
         {/* 嵌套弹窗要渲染在父弹窗内容里面，否则父弹窗会把焦点移动当成点到外面而关闭 */}
-        <AutoCheckinDialog
-          open={autoOpen}
-          onOpenChange={setAutoOpen}
-          onSaved={setAutoLabel}
+        <PoolScopeDialog
+          open={poolDialogOpen}
+          onOpenChange={setPoolDialogOpen}
+          accounts={accounts}
+          pools={pools}
+          signedToday={signedToday}
+          poolEnabled={poolEnabled}
+          ungroupedEnabled={ungroupedEnabled}
+          poolBusy={poolBusy}
+          onTogglePool={(poolId, next) => void togglePool(poolId, next)}
+          onToggleUngrouped={(next) => void toggleUngrouped(next)}
         />
       </DialogContent>
     </Dialog>
@@ -2663,14 +2861,10 @@ function CheckinDialog({
 type AutoCheckinSettings = {
   checkin_auto?: boolean;
   checkin_auto_time?: string;
+  checkin_ungrouped?: boolean;
 };
 
 const CHECKIN_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
-
-function describeAutoCheckin(settings: AutoCheckinSettings | undefined) {
-  if (!settings?.checkin_auto) return "自动签到：未开启";
-  return `自动签到：每天 ${settings.checkin_auto_time || "09:00"}`;
-}
 
 function describeClock(epoch: number): string {
   const date = new Date(epoch * 1000);
@@ -2678,114 +2872,107 @@ function describeClock(epoch: number): string {
   return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function AutoCheckinDialog({
+function PoolCheckinRow({
+  label,
+  total,
+  signed,
+  checked,
+  disabled,
+  onCheckedChange,
+}: {
+  label: string;
+  total: number;
+  signed: number;
+  checked: boolean;
+  disabled?: boolean;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 px-3 py-2">
+      <div className="min-w-0">
+        <p className="truncate text-13 text-ink">{label}</p>
+        <p className="mt-0.5 text-xs text-muted">
+          {total} 个账号 · 今日已签 {signed}
+        </p>
+      </div>
+      <Switch
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onCheckedChange}
+        aria-label={`${label}参与自动签到`}
+      />
+    </div>
+  );
+}
+
+function PoolScopeDialog({
   open,
   onOpenChange,
-  onSaved,
+  accounts,
+  pools,
+  signedToday,
+  poolEnabled,
+  ungroupedEnabled,
+  poolBusy,
+  onTogglePool,
+  onToggleUngrouped,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onSaved: (label: string) => void;
+  accounts: Account[];
+  pools: AccountPool[];
+  signedToday: string[];
+  poolEnabled: Record<string, boolean>;
+  ungroupedEnabled: boolean;
+  poolBusy: Record<string, boolean>;
+  onTogglePool: (poolId: string, next: boolean) => void;
+  onToggleUngrouped: (next: boolean) => void;
 }) {
-  const [enabled, setEnabled] = useState(false);
-  const [time, setTime] = useState("09:00");
-  // 上次保存成功的时刻，输入到一半失焦时恢复成它
-  const [savedTime, setSavedTime] = useState("09:00");
-  const [status, setStatus] = useState<CheckinAutoStatus | null>(null);
-  const [message, setMessage] = useState("");
-
-  const refreshStatus = () =>
-    apiGet<CheckinAutoStatus>("/checkin/auto", { silent: true })
-      .then(setStatus)
-      .catch(() => undefined);
-
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setMessage("");
-    apiGet<{ settings?: AutoCheckinSettings }>("/settings", { silent: true })
-      .then((data) => {
-        if (cancelled) return;
-        setEnabled(Boolean(data.settings?.checkin_auto));
-        const value = data.settings?.checkin_auto_time || "09:00";
-        setTime(value);
-        setSavedTime(value);
-      })
-      .catch(() => undefined);
-    void refreshStatus();
-    const poll = window.setInterval(() => void refreshStatus(), 30_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(poll);
-    };
-  }, [open]);
-
-  function reportFailure(error: unknown) {
-    setMessage(error instanceof Error ? error.message : "保存失败");
-  }
-
-  async function toggle(next: boolean) {
-    const previous = enabled;
-    setEnabled(next);
-    onSaved(describeAutoCheckin({ checkin_auto: next, checkin_auto_time: time }));
-    try {
-      await apiPatch("/settings", { values: { checkin_auto: next } });
-      setMessage("");
-      await refreshStatus();
-    } catch (error) {
-      setEnabled(previous);
-      onSaved(describeAutoCheckin({ checkin_auto: previous, checkin_auto_time: time }));
-      reportFailure(error);
-    }
-  }
-
-  // 时刻输入过程中会有不完整的值，填完整了才保存
-  async function changeTime(value: string) {
-    setTime(value);
-    if (!CHECKIN_TIME_PATTERN.test(value)) return;
-    try {
-      await apiPatch("/settings", { values: { checkin_auto_time: value } });
-      setSavedTime(value);
-      setMessage("");
-      await refreshStatus();
-      onSaved(describeAutoCheckin({ checkin_auto: enabled, checkin_auto_time: value }));
-    } catch (error) {
-      reportFailure(error);
-    }
-  }
-
+  const signedSet = new Set(signedToday);
+  const ungroupedAccounts = accounts.filter((account) => !account.pool_id);
+  const ungroupedSigned = ungroupedAccounts.filter((account) =>
+    signedSet.has(account.id),
+  ).length;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>自动签到</DialogTitle>
+          <DialogTitle>参与自动签到的账号池</DialogTitle>
           <DialogDescription>
-            每天在设定时刻给全部启用账号签到，当天没签成的每 30 分钟补签一次，至 23:30。
+            关闭后该池账号不参与自动签到，手动签到不受影响。
           </DialogDescription>
         </DialogHeader>
-        <div className="flex items-center justify-between gap-3 rounded-tile border border-border bg-canvas px-3 py-2.5">
-          <div>
-            <p className="text-13 text-ink">每日自动签到</p>
-            <p className="mt-0.5 text-xs text-muted">
-              被上游限流的账号会冷却 15 分钟并自动更换设备号
-            </p>
+        <div className="max-h-[320px] overflow-y-auto overscroll-contain rounded-tile border border-border bg-canvas/40">
+          <div className="divide-y divide-border/70">
+            <PoolCheckinRow
+              label="未分组"
+              total={ungroupedAccounts.length}
+              signed={ungroupedSigned}
+              checked={ungroupedEnabled}
+              disabled={Boolean(poolBusy[POOL_NONE])}
+              onCheckedChange={onToggleUngrouped}
+            />
+            {pools.map((pool) => {
+              const members = accounts.filter(
+                (account) => account.pool_id === pool.id,
+              );
+              const signed = members.filter((account) =>
+                signedSet.has(account.id),
+              ).length;
+              return (
+                <PoolCheckinRow
+                  key={pool.id}
+                  label={pool.name}
+                  total={members.length}
+                  signed={signed}
+                  checked={poolEnabled[pool.id] ?? pool.checkin_enabled}
+                  disabled={Boolean(poolBusy[pool.id])}
+                  onCheckedChange={(next) => onTogglePool(pool.id, next)}
+                />
+              );
+            })}
           </div>
-          <Switch checked={enabled} onCheckedChange={toggle} />
         </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="checkin-auto-time">每日签到时刻</Label>
-          <Input
-            id="checkin-auto-time"
-            type="time"
-            value={time}
-            onChange={(event) => void changeTime(event.target.value)}
-            onBlur={() => {
-              if (!CHECKIN_TIME_PATTERN.test(time)) setTime(savedTime);
-            }}
-          />
-        </div>
-        {message ? <p className="text-xs text-danger">{message}</p> : null}
-        <AutoCheckinStatusLines status={status} />
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             关闭
@@ -2813,10 +3000,14 @@ function AutoCheckinStatusLines({ status }: { status: CheckinAutoStatus | null }
       ) : (
         <p>自动签到未开启，可在上方打开。</p>
       )}
+      {typeof status.skipped === "number" && status.skipped > 0 ? (
+        <p>当前有 {status.skipped} 个启用账号因所在账号池关闭而不参与自动签到。</p>
+      ) : null}
       {last ? (
         <p>
           上次（{describeClock(last.at)}）：已签 {last.signed} · 限流 {last.rate_limited} · 失败{" "}
           {last.failed} · 共 {last.total}
+          {last.skipped ? ` · 排除 ${last.skipped}` : ""}
         </p>
       ) : (
         <p>还没有运行过。</p>

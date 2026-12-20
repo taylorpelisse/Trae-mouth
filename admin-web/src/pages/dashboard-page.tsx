@@ -59,7 +59,7 @@ const USAGE_RANGE_OPTIONS = [
 // 三处图表共用同一套提示框样式：内边距、圆角、边框、字号一致，
 // 日期与数值之间也统一留出间距，避免有的紧凑有的松散。
 const CHART_TOOLTIP_CONTENT_STYLE: CSSProperties = {
-  borderRadius: 18,
+  borderRadius: "var(--radius-tile)",
   border: "1px solid #E3EBE6",
   fontSize: 12,
   padding: "10px 14px",

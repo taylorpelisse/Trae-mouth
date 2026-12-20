@@ -17,6 +17,8 @@ class PoolRecord:
     sort_order: int
     created_at: int
     updated_at: int
+    # 是否参与每日自动签到，默认参与
+    checkin_enabled: bool = True
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -26,6 +28,7 @@ class PoolRecord:
             "sort_order": self.sort_order,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "checkin_enabled": self.checkin_enabled,
         }
 
 
@@ -37,6 +40,7 @@ def _record_from_row(row: Any) -> PoolRecord:
         sort_order=int(row["sort_order"]),
         created_at=int(row["created_at"]),
         updated_at=int(row["updated_at"]),
+        checkin_enabled=bool(row["checkin_enabled"]),
     )
 
 
@@ -89,13 +93,17 @@ class PoolStore:
 
     def update(self, pool_id: str, fields: dict[str, Any]) -> Optional[PoolRecord]:
         updates = {
-            key: value for key, value in fields.items() if key in {"name", "note"}
+            key: value
+            for key, value in fields.items()
+            if key in {"name", "note", "checkin_enabled"}
         }
         if updates:
             if "name" in updates:
                 updates["name"] = str(updates["name"]).strip()[:POOL_NAME_LIMIT]
             if "note" in updates:
                 updates["note"] = str(updates["note"]).strip()[:200]
+            if "checkin_enabled" in updates:
+                updates["checkin_enabled"] = 1 if updates["checkin_enabled"] else 0
             updates["updated_at"] = now_ts()
             assignments = ", ".join(f"{key} = ?" for key in updates)
             with self.db.tx() as conn:

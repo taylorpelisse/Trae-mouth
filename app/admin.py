@@ -137,6 +137,10 @@ class AdminStore:
                 "UPDATE admin_users SET password_hash = ? WHERE id = ?",
                 (new_hash, user_id),
             )
+            # 改密后清掉该管理员的全部会话，旧会话不能继续用到过期
+            conn.execute(
+                "DELETE FROM admin_sessions WHERE user_id = ?", (user_id,)
+            )
         return True
 
 

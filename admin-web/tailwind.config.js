@@ -18,13 +18,15 @@ export default {
       borderRadius: {
         // 只允许 18 / 24 / 32 三档，按卡片尺寸递进：
         // 大面板 32、卡片 24、小卡片/输入/按钮 18。
-        panel: "32px",
-        card: "24px",
-        tile: "18px",
-        control: "18px",
-        chip: "18px",
-        field: "18px",
-        keycap: "18px",
+        // 用 CSS 变量取值：不支持平滑圆角（corner-shape）的浏览器会在
+        // styles.css 里把这些变量统一减半。
+        panel: "var(--radius-panel)",
+        card: "var(--radius-card)",
+        tile: "var(--radius-tile)",
+        control: "var(--radius-control)",
+        chip: "var(--radius-chip)",
+        field: "var(--radius-field)",
+        keycap: "var(--radius-keycap)",
       },
       maxWidth: {
         content: "1440px",

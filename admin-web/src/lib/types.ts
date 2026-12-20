@@ -49,6 +49,8 @@ export type AccountPool = {
   account_count: number;
   /** 选了这个池的密钥数；不为 0 时池不能删 */
   key_count: number;
+  /** 是否参与每日自动签到；关闭后仍可手动签到 */
+  checkin_enabled: boolean;
 };
 
 export type ApiKey = {
@@ -314,6 +316,8 @@ export type CheckinPassSummary = {
   rate_limited: number;
   failed: number;
   pending: number;
+  /** 所在账号池关闭自动签到、本轮跳过的账号数 */
+  skipped?: number;
   items: CheckinPassItem[];
 };
 
@@ -327,6 +331,10 @@ export type CheckinAutoStatus = {
   last: CheckinPassSummary | null;
   pending: string[];
   cooldown: Record<string, number>;
+  /** 参与自动签到的启用账号数 */
+  eligible?: number;
+  /** 因账号池关闭而被排除的启用账号数 */
+  skipped?: number;
 };
 
 export type MaintenanceItem = {

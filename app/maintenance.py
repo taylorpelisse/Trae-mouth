@@ -467,6 +467,8 @@ class AccountMaintenance:
         每个账号进入窗口后，按账号与到期时间算出的延迟（0 到
         TOKEN_SPREAD_SECONDS）再刷，同一批到期的账号不会挤在同一分钟。
         """
+        if not self.refresher.enabled:
+            return {}
         state = self._today_state(now)
         plan: dict[str, int] = {}
         for account_id, due_at in (state.get("token_plan") or {}).items():
@@ -639,26 +641,27 @@ class AccountMaintenance:
             state["done"].setdefault(job, []).append(slot)
             self._save_state(state)
             started.append(job)
-        # 令牌续期按各账号自己的到期时间排队，不跟固定时刻
-        plan = self._token_queue(now)
-        due = self._token_due(now, plan)
-        if due and "token" not in self._running:
-            await self.run("token", "auto", only=due)
-            started.append("token")
-            # 没刷成的隔一段时间再排队，避免每 20 秒重试一次
-            state = self._today_state(now)
-            retry_at = int(now.timestamp()) + TOKEN_RETRY_SECONDS
-            state["token_plan"] = {
-                account_id: retry_at if account_id in due else due_at
-                for account_id, due_at in plan.items()
-            }
-            self._save_state(state)
-        if "token" not in self._running and self.safety_due(now, state):
-            await self.run("token", "safety")
-            state = self._today_state(now)
-            state["safety"] = f"{state['day']} {now.hour}"
-            self._save_state(state)
-            started.append("safety")
+        # 令牌续期按各账号自己的到期时间排队，不跟固定时刻；全局开关关闭时不排
+        if self.refresher.enabled:
+            plan = self._token_queue(now)
+            due = self._token_due(now, plan)
+            if due and "token" not in self._running:
+                await self.run("token", "auto", only=due)
+                started.append("token")
+                # 没刷成的隔一段时间再排队，避免每 20 秒重试一次
+                state = self._today_state(now)
+                retry_at = int(now.timestamp()) + TOKEN_RETRY_SECONDS
+                state["token_plan"] = {
+                    account_id: retry_at if account_id in due else due_at
+                    for account_id, due_at in plan.items()
+                }
+                self._save_state(state)
+            if "token" not in self._running and self.safety_due(now, state):
+                await self.run("token", "safety")
+                state = self._today_state(now)
+                state["safety"] = f"{state['day']} {now.hour}"
+                self._save_state(state)
+                started.append("safety")
         return started
 
     def start_manual(
@@ -1190,7 +1193,12 @@ class AccountMaintenance:
                 )
                 and not self.slots("catalogs"),
             },
-            "safety": {"next_run": self.next_safety(now), "last": last.get("safety")},
+            "safety": {
+                "next_run": self.next_safety(now)
+                if self.refresher.enabled
+                else None,
+                "last": last.get("safety"),
+            },
             "jobs": jobs,
             "endpoints": self.endpoint_summary(),
         }

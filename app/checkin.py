@@ -63,11 +63,13 @@ class CheckinService:
         config: Any,
         db: Any,
         accounts: Any,
+        pools: Any = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self.config = config
         self.db = db
         self.accounts = accounts
+        self.pools = pools
         self.transport = transport
         # 一整轮签到结束后调用，参数是这轮签到成功的账号；由应用层接到
         # 积分校准上，签到奖励和当日消耗立刻反映到余额。
@@ -283,9 +285,11 @@ class CheckinService:
 
 
 class AutoCheckin:
-    """每天在设定时刻给全部启用账号签到，当天没签成的按间隔补签。
+    """每天在设定时刻给启用账号签到，当天没签成的按间隔补签。
 
-    进度和结果保存在数据库里，服务重启后接着当天的进度走。
+    账号池可以单独关闭自动签到（未分组账号另有开关），被排除的账号不查询、
+    不提交，也不进入补签队列。进度和结果保存在数据库里，服务重启后接着当天
+    的进度走。
     """
 
     def __init__(self, service: CheckinService) -> None:
@@ -308,13 +312,49 @@ class AutoCheckin:
     def _enabled(self) -> bool:
         return bool(getattr(self.config, "checkin_auto", False))
 
+    def _pool_enabled_map(self) -> dict[str, bool]:
+        pools = getattr(self.service, "pools", None)
+        if pools is not None:
+            return {pool.id: bool(pool.checkin_enabled) for pool in pools.list()}
+        with self.service.db.read() as conn:
+            rows = conn.execute(
+                "SELECT id, checkin_enabled FROM account_pools"
+            ).fetchall()
+        return {str(row["id"]): bool(row["checkin_enabled"]) for row in rows}
+
+    def _split_accounts(self) -> tuple[list[Any], list[Any]]:
+        """返回（参与自动签到的启用账号，被号池排除的启用账号）。"""
+        pool_map = self._pool_enabled_map()
+        ungrouped = bool(getattr(self.config, "checkin_ungrouped", True))
+        included: list[Any] = []
+        excluded: list[Any] = []
+        for record in self.service.accounts.list():
+            if record.status != STATUS_ACTIVE:
+                continue
+            if not record.pool_id:
+                allowed = ungrouped
+            else:
+                # 池已被删除的账号按未分组处理
+                allowed = pool_map.get(record.pool_id, ungrouped)
+            (included if allowed else excluded).append(record)
+        return included, excluded
+
     def _accounts(self) -> list[Any]:
-        """自动签到覆盖的账号：全部启用账号。"""
-        return [
-            record
-            for record in self.service.accounts.list()
-            if record.status == STATUS_ACTIVE
-        ]
+        """自动签到覆盖的账号：启用的、且所在账号池允许自动签到的账号。"""
+        return self._split_accounts()[0]
+
+    @staticmethod
+    def _covered_ids(state: dict[str, Any]) -> set[str]:
+        last = state.get("last") or {}
+        return {
+            str(item.get("account_id"))
+            for item in last.get("items") or []
+            if item.get("status") == "signed"
+        }
+
+    def _has_new_eligible(self, state: dict[str, Any]) -> bool:
+        eligible = {record.id for record in self._accounts()}
+        return bool(eligible - self._covered_ids(state))
 
     def _state(self) -> dict[str, Any]:
         try:
@@ -344,13 +384,17 @@ class AutoCheckin:
             return None
         now = now or dt.datetime.now()
         state = self._state()
-        if state["day"] == now.date().isoformat() and state["done"]:
-            return self._run_at(now.date() + dt.timedelta(days=1), at)
+        today = now.date().isoformat()
         today_run = self._run_at(now.date(), at)
+        if state["day"] == today and state["done"]:
+            if not self._has_new_eligible(state):
+                return self._run_at(now.date() + dt.timedelta(days=1), at)
+            # 当天跑完后又有账号进入可签范围（如重新开启号池）：立即补一轮
+            return max(today_run, int(now.timestamp()))
         if now.timestamp() < today_run:
             return today_run
         # 今天已到点：首次立即执行，之后按补签间隔
-        if state["day"] == now.date().isoformat() and state["last_run"]:
+        if state["day"] == today and state["last_run"]:
             candidate = int(state["last_run"]) + RETRY_SECONDS
         else:
             candidate = int(now.timestamp())
@@ -370,7 +414,10 @@ class AutoCheckin:
         today = now.date().isoformat()
         if state["day"] == today:
             if state["done"]:
-                return False
+                if not self._has_new_eligible(state):
+                    return False
+                # 重新开启号池或新增账号后，当天可以直接补一轮
+                state["last_run"] = 0
             if state["last_run"] and int(now.timestamp()) - int(state["last_run"]) < RETRY_SECONDS:
                 return False
         await self.run_pass("auto", now=now)
@@ -379,7 +426,7 @@ class AutoCheckin:
     async def run_pass(
         self, trigger: str = "auto", now: Optional[dt.datetime] = None
     ) -> dict[str, Any]:
-        """给全部启用账号各签到一次，返回这一轮的结果。"""
+        """给参与自动签到的启用账号各签到一次，返回这一轮的结果。"""
         self._running = True
         moment = now or dt.datetime.now()
         started = int(moment.timestamp())
@@ -387,8 +434,9 @@ class AutoCheckin:
         items: list[dict[str, Any]] = []
         pending: list[str] = []
         previous = False
+        included, excluded = self._split_accounts()
         try:
-            for record in self._accounts():
+            for record in included:
                 if previous:
                     await asyncio.sleep(ACCOUNT_GAP_SECONDS)
                 previous = True
@@ -443,6 +491,8 @@ class AutoCheckin:
             ),
             "failed": sum(1 for item in items if item["status"] == "failed"),
             "pending": len(pending),
+            # 所在账号池关闭了自动签到、本轮直接跳过的账号数
+            "skipped": len(excluded),
             "items": items,
         }
         state = self._state()
@@ -470,19 +520,26 @@ class AutoCheckin:
         """给设置页看的自动签到状态。"""
         state = self._state()
         today = dt.date.today().isoformat()
+        included, excluded = self._split_accounts()
         cooldown = {
             record.id: self.service.cooldown_remaining(record.id)
-            for record in self._accounts()
+            for record in included
             if self.service.cooldown_remaining(record.id) > 0
         }
         pending: list[str] = []
-        if state.get("day") == today and not state["done"]:
+        if state.get("day") == today:
             last = state.get("last") or {}
-            pending = [
+            blocked = [
                 item["account_id"]
                 for item in last.get("items") or []
                 if item.get("status") in {"rate_limited", "cooldown", "failed"}
             ]
+            # 今天还没出现在上一轮结果里的可签账号（例如刚重新开启的号池）
+            covered = self._covered_ids(state) | set(blocked)
+            fresh = [
+                record.id for record in included if record.id not in covered
+            ]
+            pending = blocked + fresh
         return {
             "ok": True,
             "enabled": self._enabled(),
@@ -493,4 +550,6 @@ class AutoCheckin:
             "last": state.get("last"),
             "pending": pending,
             "cooldown": cooldown,
+            "eligible": len(included),
+            "skipped": len(excluded),
         }

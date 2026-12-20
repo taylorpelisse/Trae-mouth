@@ -96,6 +96,26 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def client_ip(request: Any, trust_proxy: bool = False) -> str:
+    """请求来源 IP；经反向代理时只信代理写入的 X-Real-IP 或 XFF 最后一跳。
+
+    nginx 的 ``$proxy_add_x_forwarded_for`` 会把客户端自带的 XFF 原样留在前面，
+    取第一跳等于允许客户端伪造 IP，绕过登录限流和 API Key 的 IP 白名单。
+    """
+    host = request.client.host if request.client else ""
+    if not trust_proxy:
+        return host
+    real = str(request.headers.get("x-real-ip", "") or "").strip()
+    if real:
+        return real
+    forwarded = str(request.headers.get("x-forwarded-for", "") or "")
+    if forwarded:
+        parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if parts:
+            return parts[-1]
+    return host
+
+
 def decode_jwt_payload(token: str) -> dict[str, Any]:
     if not token or token.count(".") < 2:
         return {}

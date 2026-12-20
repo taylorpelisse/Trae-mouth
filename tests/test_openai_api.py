@@ -2003,15 +2003,15 @@ def test_status_endpoint_reports_pool(config) -> None:
         data = client.get("/v1/status").json()
 
     assert data["ok"] is True
-    assert data["accounts"]["serving"] >= 1
-    assert data["concurrency"]["limit"] >= 1
     # 版本、运行时长与工具执行方：下游据此判断能力，不用猜
     assert data["version"]
     assert data["uptime_seconds"] >= 0
     assert data["tool_execution"] == "client"
     assert data["tools"]["native_v5"] in (True, False)
-    # 公开状态不能带账号明细
-    assert "user_id" not in str(data["accounts"])
+    # 公开状态不能带账号统计或并发数
+    assert "accounts" not in data
+    assert "concurrency" not in data
+    assert "user_id" not in str(data)
 
 
 def test_models_report_endpoints(config) -> None:

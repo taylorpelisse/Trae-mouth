@@ -13,6 +13,29 @@
   --input: 150 12% 91%;
   --ring: 142 72% 29%;
   color-scheme: light;
+  /* 全站圆角（与 tailwind.config.js 的 borderRadius 对应） */
+  --radius-panel: 32px;
+  --radius-card: 24px;
+  --radius-tile: 18px;
+  --radius-control: 18px;
+  --radius-chip: 18px;
+  --radius-field: 18px;
+  --radius-keycap: 18px;
+  --radius-scrollbar: 3px;
+}
+
+/* 不支持平滑圆角（corner-shape: squircle）的浏览器：所有圆角减半 */
+@supports not (corner-shape: squircle) {
+  :root {
+    --radius-panel: 16px;
+    --radius-card: 12px;
+    --radius-tile: 9px;
+    --radius-control: 9px;
+    --radius-chip: 9px;
+    --radius-field: 9px;
+    --radius-keycap: 9px;
+    --radius-scrollbar: 1.5px;
+  }
 }
 
 * {
@@ -132,8 +155,8 @@ select {
 
 .thin-scroll::-webkit-scrollbar-thumb,
 .thin-scroll > div::-webkit-scrollbar-thumb {
-  background: #cfd8d2;
-  border-radius: 3px;
+    background: #cfd8d2;
+    border-radius: var(--radius-scrollbar);
 }
 
 .thin-scroll::-webkit-scrollbar-track,

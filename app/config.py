@@ -146,6 +146,9 @@ class Config:
     refresh_window: int = 86400
     # 刷新令牌时先走带设备签名的原生接口，与真实客户端一致
     refresh_device_info: bool = True
+    # 全局令牌续期开关：关闭后任何账号都不再自动换新令牌，
+    # 适合同一账号还在本地 Trae 等处登录时避免互相顶掉
+    token_refresh_enabled: bool = True
     refresh_interval: int = 300
     default_concurrency: int = 3
     # 目录快照的有效期：每天刷新一次，所以按 24 小时算
@@ -236,6 +239,8 @@ class Config:
     # 每日自动签到：开关与当天的发起时刻（HH:MM）
     checkin_auto: bool = False
     checkin_auto_time: str = "09:00"
+    # 未分组账号是否参与每日自动签到；各账号池的开关存在 account_pools 里
+    checkin_ungrouped: bool = True
     # 账号维护：账号之间的间隔与抖动，令牌刷新提前量，以及保活、积分刷新的时刻
     account_stagger_seconds: int = 10
     account_jitter_seconds: int = 60

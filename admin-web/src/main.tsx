@@ -29,7 +29,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
           position="top-center"
           toastOptions={{
             style: {
-              borderRadius: 24,
+              borderRadius: "var(--radius-card)",
               border: "1px solid #E3EBE6",
               background: "#FFFFFF",
               color: "#171A18",

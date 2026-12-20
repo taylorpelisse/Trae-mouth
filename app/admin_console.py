@@ -191,7 +191,7 @@ def create_admin_console_router(
             "billing_window_seconds": config.billing_window_seconds,
             "billing_scan_seconds": config.billing_scan_seconds,
             "session_sticky_ttl": config.conversation_affinity_ttl,
-            "token_refresh_enabled": True,
+            "token_refresh_enabled": config.token_refresh_enabled,
             "token_refresh_margin": config.refresh_window,
             "telemetry_retention_days": 30,
             "refresh_interval": config.refresh_interval,
@@ -217,6 +217,7 @@ def create_admin_console_router(
             "allow_local_import": config.allow_local_import,
             "checkin_auto": config.checkin_auto,
             "checkin_auto_time": config.checkin_auto_time,
+            "checkin_ungrouped": config.checkin_ungrouped,
             "account_stagger_seconds": config.account_stagger_seconds,
             "account_jitter_seconds": config.account_jitter_seconds,
             "token_refresh_margin_hours": config.token_refresh_margin_hours,
@@ -310,7 +311,8 @@ def create_admin_console_router(
 
     @router.get("/status")
     def status() -> dict[str, Any]:
-        return {"initialized": admin.has_admin(), "version": version}
+        # 公开接口只回答是否已初始化，不暴露版本号
+        return {"initialized": admin.has_admin()}
 
     @router.get("/metrics")
     def metrics(range: str = "14d", _: str = Depends(current_admin)) -> dict[str, Any]:
@@ -1036,6 +1038,7 @@ def create_admin_console_router(
             "min_account_credits",
             "prefer_expiring_credits",
             "refresh_device_info",
+            "token_refresh_enabled",
             "session_credit_share",
             "native_interval",
             "native_retries",
@@ -1068,6 +1071,7 @@ def create_admin_console_router(
             "web_api_base",
             "checkin_auto",
             "checkin_auto_time",
+            "checkin_ungrouped",
             "account_stagger_seconds",
             "account_jitter_seconds",
             "token_refresh_margin_hours",
@@ -1196,6 +1200,11 @@ def create_admin_console_router(
                 config.refresh_device_info = bool(value)
                 refresher.use_device_info = config.refresh_device_info
                 values[key] = config.refresh_device_info
+            elif key == "token_refresh_enabled":
+                # 全局续期开关：关闭后所有账号都不再自动换新令牌
+                config.token_refresh_enabled = bool(value)
+                refresher.enabled = config.token_refresh_enabled
+                values[key] = config.token_refresh_enabled
             elif key == "session_credit_share":
                 # 页面按百分比填写，内部按 0-1 比例使用与持久化
                 percent = max(0.0, min(100.0, float(value)))
@@ -1281,6 +1290,9 @@ def create_admin_console_router(
             elif key == "checkin_auto_time":
                 config.checkin_auto_time = str(value)
                 values[key] = config.checkin_auto_time
+            elif key == "checkin_ungrouped":
+                config.checkin_ungrouped = bool(value)
+                values[key] = config.checkin_ungrouped
             elif key == "auto_update":
                 config.auto_update = bool(value)
                 values[key] = config.auto_update
@@ -1390,6 +1402,7 @@ def create_admin_console_router(
             "min_account_credits",
             "prefer_expiring_credits",
             "refresh_device_info",
+            "token_refresh_enabled",
             "native_interval",
             "native_retries",
             "account_rotation_credit_share",
@@ -1413,6 +1426,7 @@ def create_admin_console_router(
             "web_api_base",
             "checkin_auto",
             "checkin_auto_time",
+            "checkin_ungrouped",
             "account_stagger_seconds",
             "account_jitter_seconds",
             "token_refresh_margin_hours",

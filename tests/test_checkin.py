@@ -334,7 +334,7 @@ def test_checkin_skips_upstream_when_already_signed_today(config, env, monkeypat
 
 
 def test_auto_checkin_covers_all_pools(config, env) -> None:
-    # 自动签到固定签全部启用账号，账号分在哪个池都一样
+    # 默认所有号池都参与自动签到；没有关掉账号池时行为与以前一致
     first = env.add("user-1")
     second = env.add("user-2")
     pool = env.app.state.pools.create(name="池 A")
@@ -348,3 +348,101 @@ def test_auto_checkin_covers_all_pools(config, env) -> None:
     assert [item["user_id"] for item in env.upstream.claims] == ["user-1", "user-2"]
     last = auto.status()["last"]
     assert (last["total"], last["signed"]) == (2, 2)
+
+
+def test_auto_checkin_excludes_pools_with_checkin_disabled(config, env) -> None:
+    plain = env.add("user-1")
+    grouped = env.add("user-2")
+    loose = env.add("user-3")
+    pool = env.app.state.pools.create(name="池 A")
+    env.app.state.accounts.set_pool(grouped, pool.id)
+    env.app.state.pools.update(pool.id, {"checkin_enabled": False})
+    auto = checkin_module.AutoCheckin(env.app.state.checkin)
+    config.checkin_auto = True
+    config.checkin_auto_time = "09:00"
+
+    assert {record.id for record in auto._accounts()} == {plain, loose}
+    assert run(auto.tick(MORNING)) is True
+    # 被排除的池不查询、不提交，也不进入补签队列
+    assert [item["user_id"] for item in env.upstream.claims] == ["user-1", "user-3"]
+    status = auto.status()
+    assert (status["eligible"], status["skipped"]) == (2, 1)
+    assert (status["last"]["total"], status["last"]["skipped"]) == (2, 1)
+    assert status["pending"] == []
+
+
+def test_auto_checkin_respects_ungrouped_setting(config, env) -> None:
+    grouped = env.add("user-1")
+    loose = env.add("user-2")
+    pool = env.app.state.pools.create(name="池 B")
+    env.app.state.accounts.set_pool(grouped, pool.id)
+    config.checkin_ungrouped = False
+    auto = checkin_module.AutoCheckin(env.app.state.checkin)
+    config.checkin_auto = True
+    config.checkin_auto_time = "09:00"
+
+    assert {record.id for record in auto._accounts()} == {grouped}
+    assert run(auto.tick(MORNING)) is True
+    assert [item["user_id"] for item in env.upstream.claims] == ["user-1"]
+    assert auto.status()["skipped"] == 1
+    assert loose
+
+
+def test_auto_checkin_reopens_when_pool_reenabled(config, env) -> None:
+    first = env.add("user-1")
+    grouped = env.add("user-2")
+    pool = env.app.state.pools.create(name="池 C")
+    env.app.state.accounts.set_pool(grouped, pool.id)
+    env.app.state.pools.update(pool.id, {"checkin_enabled": False})
+    auto = checkin_module.AutoCheckin(env.app.state.checkin)
+    config.checkin_auto = True
+    config.checkin_auto_time = "09:00"
+
+    assert run(auto.tick(MORNING)) is True
+    assert [item["user_id"] for item in env.upstream.claims] == ["user-1"]
+    assert auto.status()["pending"] == []
+
+    # 当天跑完后重新开启号池：当天立即补一轮，不用等到第二天
+    env.app.state.pools.update(pool.id, {"checkin_enabled": True})
+    assert auto.status()["pending"] == [grouped]
+    assert run(auto.tick(MORNING + dt.timedelta(minutes=5))) is True
+    assert [item["user_id"] for item in env.upstream.claims] == ["user-1", "user-2"]
+    assert auto.status()["pending"] == []
+    assert auto.status()["last"]["signed"] == 2
+    assert first
+
+
+def test_settings_and_pool_api_manage_checkin_scope(config, env) -> None:
+    grouped = env.add("user-1")
+    loose = env.add("user-2")
+    pool = env.app.state.pools.create(name="池 D")
+    env.app.state.accounts.set_pool(grouped, pool.id)
+    with env.client:
+        headers = setup_admin(env.client)
+        listed = env.client.get("/admin/api/pools", headers=headers).json()["pools"]
+        assert listed[0]["checkin_enabled"] is True
+
+        patched = env.client.patch(
+            f"/admin/api/pools/{pool.id}",
+            json={"checkin_enabled": False},
+            headers=headers,
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["pool"]["checkin_enabled"] is False
+        assert env.app.state.pools.get(pool.id).checkin_enabled is False
+
+        res = env.client.patch(
+            "/admin/api/settings",
+            json={"values": {"checkin_ungrouped": False}},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        assert config.checkin_ungrouped is False
+        assert env.app.state.db.get_setting("config:checkin_ungrouped") == "false"
+        settings = env.client.get("/admin/api/settings").json()["settings"]
+        assert settings["checkin_ungrouped"] is False
+
+    auto = checkin_module.AutoCheckin(env.app.state.checkin)
+    assert auto._accounts() == []
+    assert (auto.status()["eligible"], auto.status()["skipped"]) == (0, 2)
+    assert loose

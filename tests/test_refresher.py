@@ -152,3 +152,31 @@ def test_due_accounts(tmp_path) -> None:
     due = refresher.due_accounts()
     assert [row.id for row in due] == [record.id]
     assert store.get(record.id).status == STATUS_ACTIVE
+
+
+def test_refresh_disabled_skips_everything(tmp_path) -> None:
+    store = make_store(tmp_path)
+    _, storage = auth_payload()
+    record, _ = store.add_imported(importer.import_from_storage(storage))
+    store.update_tokens(
+        record.id,
+        TokenBundle(
+            token="old",
+            refresh_token="refresh-1",
+            token_expires_at=int(time.time()) - 10,
+        ),
+    )
+    calls: list[int] = []
+    refresher = TokenRefresher(store, transport=ok_transport(calls), enabled=False)
+    result = refresher.refresh(record.id, force=True)
+    assert result.ok and result.skipped
+    assert result.message == "token refresh disabled"
+    assert calls == []
+    assert store.get(record.id).status == STATUS_ACTIVE
+    assert refresher.due_accounts() == []
+    assert refresher.urgent_accounts() == []
+    # 重新打开后恢复续期
+    refresher.enabled = True
+    result = refresher.refresh(record.id, force=True)
+    assert result.ok and not result.skipped
+    assert store.get_secrets(record.id).token == "new-token"

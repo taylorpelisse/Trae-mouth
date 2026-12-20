@@ -3,7 +3,7 @@ import { useLocation } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, RotateCcw, Save, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
-import { apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "../lib/api";
+import { APP_BASE, apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "../lib/api";
 import type {
   AdminSettings,
   ConcurrencyInfo,
@@ -83,7 +83,7 @@ const BOOLEAN_KEYS = [
   "native_v5",
   "prefer_expiring_credits",
   "refresh_device_info",
-  "auto_update",
+  "token_refresh_enabled",
 ] as const;
 
 // 自动更新允许的范围：补丁（1.6.1 → 1.6.2）、小版本（→ 1.7.0）；大版本留给「一键更新」手动确认
@@ -413,7 +413,7 @@ export function SettingsPage() {
     setValues((current) => ({ ...current, [key]: value }));
     const currentTimer = timers.current[key];
     if (currentTimer) window.clearTimeout(currentTimer);
-    if ((BOOLEAN_KEYS as readonly string[]).includes(key)) {
+    if ((BOOLEAN_KEYS as readonly string[]).includes(key) || key === "auto_update") {
       delete timers.current[key];
       saveMutation.mutate({ key, value });
       return;
@@ -449,9 +449,11 @@ export function SettingsPage() {
         current_password: currentPassword,
         new_password: newPassword,
       });
-      toast.success("管理员密码已更新");
+      // 改密后服务端会清掉全部旧会话，这里直接回到登录页
+      toast.success("管理员密码已更新，请重新登录");
       setCurrentPassword("");
       setNewPassword("");
+      window.location.assign(`${APP_BASE}/login`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "修改失败");
     } finally {
@@ -1343,6 +1345,7 @@ const BOOLEAN_LABELS: Record<string, string> = {
   fingerprint_clean: "请求指纹清洗",
   prefer_expiring_credits: "临期积分优先",
   refresh_device_info: "续期走设备签名",
+  token_refresh_enabled: "令牌自动续期",
 };
 
 const BOOLEAN_HINTS: Record<string, string> = {
@@ -1360,6 +1363,7 @@ const BOOLEAN_HINTS: Record<string, string> = {
   fingerprint_clean: "转发前把系统提示和工具描述里的第三方客户端名称改成中性说法，默认关闭；规则在下方调整",
   prefer_expiring_credits: "新对话优先挑选 14 天内有过期积分的账号，先花会作废的额度",
   refresh_device_info: "开启时续期走带设备签名的原生接口；反复失败可关闭改走旧接口",
+  token_refresh_enabled: "关闭后所有账号都不再自动换新令牌；同一账号还在本地 Trae 等处登录时可关闭，避免互相顶掉（令牌过期后需重新导入）",
 };
 
 function NumberField({

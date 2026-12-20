@@ -54,6 +54,7 @@ class TokenRefresher:
         ide_version: str = "3.4.30",
         ide_version_code: str = "20261216",
         use_device_info: bool = True,
+        enabled: bool = True,
         shared: bool = False,
     ) -> None:
         self.store = store
@@ -67,6 +68,8 @@ class TokenRefresher:
         self.ide_version = ide_version
         self.ide_version_code = ide_version_code
         self.use_device_info = use_device_info
+        # 全局续期开关：关闭后不向上游换新令牌，也不排续期队列
+        self.enabled = bool(enabled)
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._stop = threading.Event()
@@ -122,6 +125,10 @@ class TokenRefresher:
             return RefreshResult(account_id, False, message="account not found")
         if record.status == STATUS_DISABLED:
             return RefreshResult(account_id, True, skipped=True, message="disabled")
+        if not self.enabled:
+            return RefreshResult(
+                account_id, True, skipped=True, message="token refresh disabled"
+            )
 
         lock = self._lock_for(account_id)
         acquired = lock.acquire(timeout=45)
@@ -298,6 +305,8 @@ class TokenRefresher:
             lock.release()
 
     def due_accounts(self) -> list[AccountRecord]:
+        if not self.enabled:
+            return []
         now = now_ts()
         due: list[AccountRecord] = []
         for record in self.store.list():
@@ -322,6 +331,8 @@ class TokenRefresher:
 
     def urgent_accounts(self) -> list[AccountRecord]:
         """令牌马上就过期的账号，等不到下一次定时刷新。"""
+        if not self.enabled:
+            return []
         now = now_ts()
         due: list[AccountRecord] = []
         for record in self.store.list():
