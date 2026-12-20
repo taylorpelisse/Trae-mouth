@@ -73,6 +73,7 @@ MAX_FILE_BYTES = 50 * 1024 * 1024
 USER_AGENT = "Trae-Mouth-Updater"
 
 STATE_FILE = "state.json"
+VERSION_UNCHANGED_ERROR = "服务重启后版本未变化，请查看 data/update/update.log"
 # 已结束的更新记录保留一天，供页面刷新后展示结果
 TERMINAL_TTL = 86400
 JOB_STATUSES = ("downloading", "installing", "restarting", "done", "failed")
@@ -365,25 +366,56 @@ def clear_job(config: Any) -> None:
             pass
 
 
+def _disk_version(root: Any) -> str:
+    """当前磁盘上 app/main.py 的版本号；读不到返回空串。"""
+
+    if not root:
+        return ""
+    try:
+        text = (Path(root) / "app" / "main.py").read_text("utf-8", "replace")
+    except (OSError, TypeError, ValueError):
+        return ""
+    match = re.search(r'^VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1).strip() if match else ""
+
+
 def reconcile(config: Any, current: str) -> dict[str, Any] | None:
     """服务启动时核对没走到头的更新：版本到位记为完成，否则记为失败。"""
     path = _state_path(config)
     job = _read_job(path)
-    if not job or job.get("status") not in ACTIVE_STATUSES:
+    if not job:
         return job
-    if _version(current) >= _version(str(job.get("target") or "")):
+    current_version = _version(current)
+    target_version = _version(str(job.get("target") or ""))
+    if job.get("status") not in ACTIVE_STATUSES:
+        # 更新期间旧进程可能抢到 leader 写下"版本未变化"；新版本启动后版本已到位，改判完成
+        if (
+            job.get("status") == "failed"
+            and current_version >= target_version
+            and str(job.get("error") or "").startswith("服务重启后版本未变化")
+        ):
+            job.update(status="done", percent=100, detail="", error="")
+            _write_job(path, job)
+        return job
+    if current_version >= target_version:
         job.update(status="done", percent=100, detail="", error="")
-    else:
-        job.update(
-            status="failed",
-            percent=None,
-            detail="",
-            error=(
-                "服务重启后版本未变化，请查看 data/update/update.log"
-                if job.get("status") == "restarting"
-                else "更新过程中服务被中断，请重新更新"
-            ),
-        )
+        _write_job(path, job)
+        return job
+    # 旧进程在退出窗口里抢到 leader 时也会走到这里，它内存里还是旧版本号，
+    # 但磁盘文件已经替换成新版本：不能记失败，留给重启后的新进程核对
+    disk_version = _version(_disk_version(getattr(config, "root", "")))
+    if disk_version and disk_version >= target_version:
+        return job
+    job.update(
+        status="failed",
+        percent=None,
+        detail="",
+        error=(
+            VERSION_UNCHANGED_ERROR
+            if job.get("status") == "restarting"
+            else "更新过程中服务被中断，请重新更新"
+        ),
+    )
     _write_job(path, job)
     return job
 
@@ -732,14 +764,28 @@ def _run_import(
     _applying = False
 
 
-def commit_pending(config: Any) -> None:
+def commit_pending(config: Any, current: str = "") -> None:
     """新版本启动完成后调用：清除待确认标记，只保留最近两份更新备份。
 
     标记还在的话，下次启动会认为新版本没能启动成功，并按备份回滚。
+    current 是调用方进程的版本号；更新时还没退干净的旧进程也会调用这里，
+    版本不到目标就跳过，避免提前清掉标记导致新版本启动失败后无法回滚。
     """
 
     from . import update_apply
 
+    if current:
+        try:
+            marker = json.loads(
+                update_apply.pending_path(Path(config.root)).read_text("utf-8")
+            )
+        except (OSError, ValueError):
+            marker = None
+        target = (
+            str(marker.get("target") or "") if isinstance(marker, dict) else ""
+        )
+        if target and _version(current) < _version(target):
+            return
     try:
         update_apply.clear_pending(Path(config.root))
     except OSError:

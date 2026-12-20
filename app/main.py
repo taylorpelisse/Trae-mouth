@@ -81,7 +81,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
@@ -934,7 +934,7 @@ def create_app(
             )
             # 启动流程走到这里说明新版本可以正常工作：确认这次更新并清理旧备份
             try:
-                update_service.commit_pending(config)
+                update_service.commit_pending(config, VERSION)
             except Exception:
                 logger.debug("failed to commit pending update", exc_info=True)
             try:
@@ -1044,7 +1044,7 @@ def create_app(
                 thread.start()
             # 启动流程走到这里说明新版本可以正常工作：确认这次更新并清理旧备份
             try:
-                update_service.commit_pending(config)
+                update_service.commit_pending(config, VERSION)
             except Exception:
                 logger.debug("failed to commit pending update", exc_info=True)
 

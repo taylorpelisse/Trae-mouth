@@ -262,6 +262,52 @@ def test_reconcile_marks_failed_when_version_unchanged(tmp_path) -> None:
     assert "版本未变化" in result["error"]
 
 
+def test_reconcile_ignores_stale_old_process_after_swap(tmp_path) -> None:
+    main_py = tmp_path / "app" / "main.py"
+    main_py.parent.mkdir(parents=True)
+    main_py.write_text('VERSION = "0.2.6"\n', "utf-8")
+    config = SimpleNamespace(data_dir=tmp_path, root=tmp_path)
+    update._write_job(update._state_path(config), {"target": "v0.2.6", "status": "restarting"})
+
+    # 磁盘已是新版本，退出中的旧进程仍报旧版本号：不能判失败，保持 restarting
+    stale = update.reconcile(config, "0.2.4")
+    assert stale is not None and stale["status"] == "restarting"
+    assert update.read_job(config)["status"] == "restarting"
+
+    done = update.reconcile(config, "0.2.6")
+    assert done is not None and done["status"] == "done"
+
+
+def test_reconcile_marks_failed_when_disk_version_unchanged(tmp_path) -> None:
+    main_py = tmp_path / "app" / "main.py"
+    main_py.parent.mkdir(parents=True)
+    main_py.write_text('VERSION = "0.2.4"\n', "utf-8")
+    config = SimpleNamespace(data_dir=tmp_path, root=tmp_path)
+    update._write_job(update._state_path(config), {"target": "v0.2.6", "status": "restarting"})
+
+    result = update.reconcile(config, "0.2.4")
+
+    assert result is not None and result["status"] == "failed"
+    assert "版本未变化" in result["error"]
+
+
+def test_reconcile_corrects_stale_failure_after_restart(tmp_path) -> None:
+    config = SimpleNamespace(data_dir=tmp_path)
+    update._write_job(
+        update._state_path(config),
+        {
+            "target": "v0.2.6",
+            "status": "failed",
+            "error": "服务重启后版本未变化，请查看 data/update/update.log",
+        },
+    )
+
+    result = update.reconcile(config, "0.2.6")
+
+    assert result is not None and result["status"] == "done"
+    assert update.read_job(config)["status"] == "done"
+
+
 def test_reconcile_marks_interrupted_download_failed(tmp_path) -> None:
     config = SimpleNamespace(data_dir=tmp_path)
     update._write_job(update._state_path(config), {"target": "v0.2.6", "status": "downloading"})
@@ -724,6 +770,32 @@ def test_commit_pending_clears_marker_and_keeps_two_backups(tmp_path) -> None:
 
     update.commit_pending(config)
 
+    assert not marker.exists()
+    assert sorted(item.name for item in update_dir.glob("backup-*")) == [
+        "backup-20260102-000000",
+        "backup-20260103-000000",
+    ]
+
+
+def test_commit_pending_skips_when_running_version_is_old(tmp_path) -> None:
+    config = SimpleNamespace(data_dir=tmp_path / "data", root=tmp_path)
+    update_dir = tmp_path / "data" / "update"
+    update_dir.mkdir(parents=True)
+    for name in (
+        "backup-20260101-000000",
+        "backup-20260102-000000",
+        "backup-20260103-000000",
+    ):
+        (update_dir / name).mkdir()
+    marker = update_dir / "pending.json"
+    marker.write_text(json.dumps({"target": "v0.2.6"}), "utf-8")
+
+    # 还没退干净的旧进程不能提前确认更新，否则新版本起不来自动回滚就失效了
+    update.commit_pending(config, "0.2.4")
+    assert marker.exists()
+    assert len(list(update_dir.glob("backup-*"))) == 3
+
+    update.commit_pending(config, "0.2.6")
     assert not marker.exists()
     assert sorted(item.name for item in update_dir.glob("backup-*")) == [
         "backup-20260102-000000",
