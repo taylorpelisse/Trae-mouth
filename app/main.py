@@ -82,7 +82,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
@@ -124,6 +124,12 @@ class JsonImportBody(BaseModel):
     accounts: list[Any] = Field(default_factory=list)
     # 导入的账号放进哪个池；空表示未分组
     pool_id: str = ""
+
+
+class ExportAccountsBody(BaseModel):
+    account_ids: list[str] = Field(default_factory=list)
+    # 导出后是否停用所选账号
+    disable: bool = False
 
 
 class CodeBody(BaseModel):
@@ -1182,6 +1188,7 @@ def create_app(
                 "/admin/api/update",
                 "/admin/api/restart",
                 "/admin/api/accounts/import",
+                "/admin/api/accounts/export",
                 "/admin/api/accounts/manual",
                 "/admin/api/accounts/register-devices",
                 "/admin/api/pools",
@@ -1944,6 +1951,116 @@ def create_app(
                 "status": record.status,
             }
         )
+
+    def _export_flat_account(record) -> dict[str, Any]:
+        """把账号还原成扁平导入 JSON 的单条格式，便于导出后再导入。"""
+
+        secrets = accounts.get_secrets(record.id)
+        device = accounts.get_device(record.id)
+        private_key = accounts.get_device_private_key(record.id)
+        os_name = (
+            getattr(device, "os_name", "") or getattr(device, "device_type", "")
+            if device
+            else ""
+        ).strip()
+        os_info = "Windows" if "win" in os_name.lower() else os_name
+        return {
+            "type": "oauth",
+            "access": secrets.token,
+            "refresh": secrets.refresh_token,
+            "expires": (
+                int(secrets.token_expires_at) * 1000
+                if secrets.token_expires_at
+                else None
+            ),
+            "refreshExpires": (
+                int(secrets.refresh_expires_at) * 1000
+                if secrets.refresh_expires_at
+                else None
+            ),
+            "accountId": record.username,
+            "uid": record.user_id,
+            "clientId": record.client_id,
+            "deviceId": getattr(device, "device_id", "") if device else "",
+            "machineId": getattr(device, "machine_id", "") if device else "",
+            "devicePublicKey": getattr(device, "public_key", "") if device else "",
+            "devicePrivateKey": private_key,
+            "deviceBrand": (
+                (getattr(device, "device_model", "") or getattr(device, "brand", ""))
+                if device
+                else ""
+            ),
+            "deviceCPU": (
+                (
+                    getattr(device, "cpu_manufacturer", "")
+                    or getattr(device, "cpu", "")
+                )
+                if device
+                else ""
+            ),
+            "osInfo": os_info,
+            "osVersion": (
+                (
+                    getattr(device, "os_release", "")
+                    or getattr(device, "os_version", "")
+                )
+                if device
+                else ""
+            ),
+            "osVersionName": (
+                (
+                    getattr(device, "os_version", "")
+                    or getattr(device, "os_release", "")
+                )
+                if device
+                else ""
+            ),
+            "host": record.host,
+            "authHost": record.host,
+            "loginType": "web_session",
+        }
+
+    @app.post("/admin/api/accounts/export")
+    def export_accounts(
+        body: ExportAccountsBody, user_id: str = Depends(current_admin)
+    ) -> dict[str, Any]:
+        """导出所选账号为扁平 JSON；可选导出后停用这些账号。"""
+
+        ids = list(
+            dict.fromkeys(str(item).strip() for item in body.account_ids if str(item).strip())
+        )
+        if not ids:
+            raise HTTPException(status_code=400, detail="未选择要导出的账号")
+        records = {record.id: record for record in accounts.list()}
+        unknown = [account_id for account_id in ids if account_id not in records]
+        if unknown:
+            raise HTTPException(
+                status_code=404, detail=f"account not found: {unknown[0]}"
+            )
+        exported = [_export_flat_account(records[account_id]) for account_id in ids]
+        disabled = 0
+        if body.disable:
+            for account_id in ids:
+                accounts.set_status(
+                    account_id, STATUS_DISABLED, "disabled by admin", actor="admin"
+                )
+                updated = accounts.get(account_id)
+                if updated:
+                    _publish_account(updated)
+                disabled += 1
+        admin.audit(
+            user_id,
+            "account_export",
+            f"{len(exported)} accounts disable={body.disable}",
+        )
+        filename = "trae-mouth-accounts-" + time.strftime("%Y%m%d-%H%M%S") + ".json"
+        return {
+            "ok": True,
+            "filename": filename,
+            "accounts": exported,
+            "exported": len(exported),
+            "disabled": disabled,
+        }
 
     def _store_imported(
         imported: ImportedAccount,

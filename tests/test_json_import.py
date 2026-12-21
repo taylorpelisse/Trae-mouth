@@ -128,3 +128,73 @@ def test_admin_json_import_batch_and_partial_failure(config) -> None:
             headers=headers,
         )
         assert empty.status_code == 400
+
+
+def test_admin_export_accounts_and_optional_disable(config) -> None:
+    from tests.test_api import make_client as make_admin_client, setup_admin
+
+    client = make_admin_client(config)
+    with client:
+        headers = setup_admin(client)
+        created = client.post(
+            "/admin/api/accounts/import/json",
+            json={"accounts": [_flat_item()]},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        account_id = created.json()["accounts"][0]["id"]
+
+        exported = client.post(
+            "/admin/api/accounts/export",
+            json={"account_ids": [account_id]},
+            headers=headers,
+        )
+        assert exported.status_code == 200, exported.text
+        body = exported.json()
+        assert body["exported"] == 1
+        assert body["disabled"] == 0
+        assert body["filename"].startswith("trae-mouth-accounts-")
+        item = body["accounts"][0]
+        assert item["access"] == "header.payload.signature"
+        assert item["refresh"] == "refresh-token-1"
+        assert item["uid"] == "1000000000000001"
+        assert item["accountId"] == "用户100001"
+        assert item["clientId"] == "en1oxy7wnw8j9n"
+        assert item["expires"] == 1798876128000
+        assert item["deviceId"] == "8612345678901234"
+        assert item["machineId"] == "5c" * 16
+        assert item["devicePrivateKey"].startswith("-----BEGIN PRIVATE KEY-----")
+        assert item["host"] == "https://api.trae.cn"
+        # 导出格式必须能原样再导入
+        account, real_device = importer.parse_flat_account(item)
+        assert real_device is True
+        assert account.tokens.token == "header.payload.signature"
+        assert account.device.device_id == "8612345678901234"
+
+        disabled = client.post(
+            "/admin/api/accounts/export",
+            json={"account_ids": [account_id], "disable": True},
+            headers=headers,
+        )
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["disabled"] == 1
+        listed = client.get("/admin/api/accounts", headers=headers).json()["accounts"]
+        record = next(row for row in listed if row["id"] == account_id)
+        assert record["status"] == "disabled"
+
+        assert (
+            client.post(
+                "/admin/api/accounts/export",
+                json={"account_ids": []},
+                headers=headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/admin/api/accounts/export",
+                json={"account_ids": ["missing"]},
+                headers=headers,
+            ).status_code
+            == 404
+        )

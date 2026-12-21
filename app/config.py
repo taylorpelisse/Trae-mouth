@@ -173,10 +173,10 @@ class Config:
     models_list_work: bool = False
     # 原生工具通道默认开启；原生不可用时自动回退提示词桥接
     native_tools: bool = True
-    # 原生 V5 协议（/api/agent/v5/generate）：独立开关，默认关闭；
-    # 开启后工具优先走 V5 增量通道，约 900k token 内支持原生工具与续接，
+    # 原生 V5 协议（/api/agent/v5/generate）：默认开启；
+    # 工具优先走 V5 增量通道，约 900k token 内支持原生工具与续接，
     # 更高上下文或不可用时回退 V3。
-    native_v5: bool = False
+    native_v5: bool = True
     # V5：把大字符串工具参数（Write 的 content、Bash 的 command 等）边收边
     # 下发给客户端，其余字段收齐后按 schema 规范化再补齐；关闭后退回一次性下发。
     native_v5_stream_args: bool = True
@@ -336,7 +336,7 @@ class Config:
             models_list_remote=_env_bool("TRAE_MOUTH_MODELS_REMOTE", False),
             models_list_work=_env_bool("TRAE_MOUTH_MODELS_WORK", False),
             native_tools=_env_bool("TRAE_MOUTH_NATIVE_TOOLS", True),
-            native_v5=_env_bool("TRAE_MOUTH_NATIVE_V5", False),
+            native_v5=_env_bool("TRAE_MOUTH_NATIVE_V5", True),
             native_v5_stream_args=_env_bool(
                 "TRAE_MOUTH_NATIVE_V5_STREAM_ARGS", True
             ),

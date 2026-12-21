@@ -73,6 +73,14 @@ def test_access_token_scopes_and_management_boundary(config) -> None:
             == 403
         )
         assert (
+            client.post(
+                "/admin/api/accounts/export",
+                json={"account_ids": []},
+                headers=admin_headers,
+            ).status_code
+            == 403
+        )
+        assert (
             client.post("/admin/api/logs/clear", headers=admin_headers).status_code
             == 403
         )

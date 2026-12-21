@@ -304,10 +304,10 @@ def test_v5_route_rebuild_reminds_after_rejected_direct_calls(
     assert call["function"]["name"] == "get_weather"
 
 
-def test_native_v5_disabled_by_default() -> None:
+def test_native_v5_enabled_by_default() -> None:
     from app.config import Config
 
-    assert Config.__dataclass_fields__["native_v5"].default is False
+    assert Config.__dataclass_fields__["native_v5"].default is True
 
 
 def test_openai_route_does_not_accept_client_v5_overrides() -> None:
