@@ -228,23 +228,6 @@ function TopBar({ onSearch }: { onSearch: () => void }) {
           />
           <Tooltip>
             <TooltipTrigger asChild>
-              <span>
-                <SegmentedControl
-                  ariaLabel="地区切换"
-                  size="sm"
-                  value="cn"
-                  onChange={() => undefined}
-                  options={[
-                    { value: "cn", label: "国内" },
-                    { value: "intl", label: "国际", disabled: true },
-                  ]}
-                />
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>国际版将在后续接入</TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
               <Button
                 variant="ghost"
                 size="iconSm"

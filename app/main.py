@@ -82,7 +82,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.7.4"
+VERSION = "1.8.0"
 BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
