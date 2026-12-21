@@ -21,6 +21,7 @@ import httpx
 
 from ..accounts.models import DeviceProfile
 from ..config import Config
+from ..runtime import release_free_heap
 from .catalog import ide_headers
 
 logger = logging.getLogger(__name__)
@@ -1789,22 +1790,19 @@ def _estimate_tokens(text: str) -> int:
 
     Measured against the IDE gateway: ~1.89 Chinese chars/token and
     ~4.5 English chars/token.  The values below stay slightly conservative.
+
+    CJK characters are counted from the UTF-8 length rather than by looping
+    over every character: each of them takes three bytes, two more than its
+    single character.  The loop costs hundreds of milliseconds on a large
+    context and stalls the event loop.  Two-byte letters (é) and four-byte
+    symbols (emoji) are partly counted as CJK, which only makes the estimate
+    slightly larger.
     """
 
     if not text:
         return 0
-    cjk = 0
-    for char in text:
-        code = ord(char)
-        if (
-            0x3040 <= code <= 0x30FF
-            or 0x3400 <= code <= 0x4DBF
-            or 0x4E00 <= code <= 0x9FFF
-            or 0xAC00 <= code <= 0xD7AF
-            or 0xF900 <= code <= 0xFAFF
-            or 0xFF00 <= code <= 0xFFEF
-        ):
-            cjk += 1
+    # 全是四字节字符时差值会超过字符数，这里兜住
+    cjk = min(len(text), (len(text.encode("utf-8")) - len(text)) // 2)
     other = len(text) - cjk
     return int(cjk / 1.8 + other / 4.3) + 1
 
@@ -2820,6 +2818,8 @@ async def stream_raw(
             await response.aclose()
         if owned_client:
             await client.aclose()
+        # 大请求用过的缓冲区已经放掉，把堆里的空闲页还给系统
+        release_free_heap()
 
 
 class TextAccumulator:

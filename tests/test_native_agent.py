@@ -1263,6 +1263,87 @@ def test_encrypt_body_roundtrip() -> None:
     plain = AESGCM(bytes(key)).decrypt(raw[:12], raw[12:], str(at).encode())
     assert json.loads(plain) == {"a": 1}
 
+def test_encrypt_body_matches_one_shot_aead() -> None:
+    """分块加密的结果必须与整块 AESGCM.encrypt 完全一致，块边界前后都要覆盖。"""
+    import os
+
+    pin = os.urandom(8)
+    at = int(time.time())
+    key = bytearray(native_agent.master_key())
+    for index in range(8):
+        key[index] ^= pin[index]
+    seal = AESGCM(bytes(key))
+    step = native_agent._SEAL_STEP
+    for size in (0, 1, 2, 3, step - 1, step, step + 1, 2 * step + 7):
+        plain = os.urandom(size)
+        sealed = native_agent.encrypt_body(plain, pin=pin, at=at)
+        raw = base64.b64decode(sealed)
+        # nonce + 密文 + 16 字节标签，Base64 后的长度是确定的
+        assert len(sealed) == 4 * ((len(plain) + 28 + 2) // 3)
+        assert seal.decrypt(raw[:12], raw[12:], str(at).encode()) == plain
+
+def test_wire_bytes_matches_json_dumps() -> None:
+    body = {
+        "messages": [{"role": "user", "content": "你好，world", "weight": 1.5}],
+        "flags": [True, False, None],
+        "nested": {"a": [1, 2, {"b": "c"}]},
+    }
+    expected = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert native_agent.wire_bytes(body) == expected
+
+def test_stream_native_releases_request_body_after_send(monkeypatch) -> None:
+    import asyncio
+    import gc
+    import tracemalloc
+    from types import SimpleNamespace
+
+    captured: list[httpx.Request] = []
+
+    async def scenario() -> tuple[list[str], int, int]:
+        gate = asyncio.Event()
+
+        class Stalled(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"event":"thought","data":{"text":"thinking"}}\n\n'
+                await gate.wait()
+                yield b"data: [DONE]\n\n"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, stream=Stalled())
+
+        monkeypatch.setattr(native_agent, "_headers", lambda *args, **kwargs: {})
+        body = {"messages": [{"role": "user", "content": "x" * (4 * 1024 * 1024)}]}
+        tracemalloc.start()
+        try:
+            names: list[str] = []
+            stream = native_agent.stream_native(
+                SimpleNamespace(model_gateway="http://test"),
+                "token",
+                "user",
+                None,
+                body,
+                native_agent.CREATE_PATH,
+                transport=httpx.MockTransport(handler),
+                retries=0,
+            )
+            async for event in stream:
+                names.append(event["event"])
+                if len(names) == 1:
+                    # 请求已发出、响应还在流式输出：这时不应再留着请求体
+                    gc.collect()
+                    held = tracemalloc.get_traced_memory()[0]
+                    gate.set()
+            return names, held, len(captured[0].content)
+        finally:
+            tracemalloc.stop()
+
+    names, held, left = asyncio.run(scenario())
+    assert names == ["thought", "done"]
+    # 修复前这里约 15MB：序列化结果、加密结果和已发出的内容各占一份
+    assert held < 1024 * 1024
+    assert left == 0
+
 def test_run_mcp_alias_maps_to_client_tool() -> None:
     name, arguments = native_agent.client_call(
         "run_mcp",

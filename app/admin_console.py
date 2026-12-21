@@ -1949,7 +1949,9 @@ def create_admin_console_router(
                 entries,
                 prompt=message,
                 turn=turn,
-                after_compaction=playground_after,
+                # 与对话接口一致：开了跳过压缩时请求带标记，会话本身不记
+                after_compaction=native_v5.skip_compaction(config)
+                or playground_after,
             )
 
             async def v5_then_v3() -> AsyncIterator[dict[str, Any]]:

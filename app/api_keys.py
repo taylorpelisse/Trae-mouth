@@ -739,6 +739,21 @@ class ApiKeyStore:
             cached_tokens=cached_tokens,
         )
 
+    def cost_weight(
+        self, prompt_tokens: int, cached_tokens: int = 0, completion_tokens: int = 0
+    ) -> float:
+        """积分分摊的权重：按未缓存输入、缓存输入、输出各自的单价折算。
+
+        只按输入 token 平均分时，缓存命中高或输出很少的请求会被分到偏多的
+        积分；系数与估算积分用的是同一套。
+        """
+
+        prompt = max(0, int(prompt_tokens or 0))
+        cached = min(prompt, max(0, int(cached_tokens or 0)))
+        completion = max(0, int(completion_tokens or 0))
+        coef = estimate_coefficients(self.db)
+        return coef["a"] * (prompt - cached) + coef["b"] * cached + coef["c"] * completion
+
     def attach_billing(
         self,
         request_id: str,

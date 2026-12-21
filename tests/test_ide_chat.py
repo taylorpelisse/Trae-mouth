@@ -1422,6 +1422,18 @@ def test_estimate_tokens_handles_cjk_and_latin() -> None:
     assert 0.15 < en_tokens / len(en) < 0.3
 
 
+def test_estimate_tokens_counts_cjk_from_utf8_length() -> None:
+    """中英文按 UTF-8 字节长度计数，结果与逐字符判断相同；四字节字符不会算出负数。"""
+    assert ide_chat._estimate_tokens("") == 0
+    # 纯英文 4.3 个字符一个 token；纯中文 1.8 个字一个 token
+    assert ide_chat._estimate_tokens("a" * 43) == int(43 / 4.3) + 1
+    assert ide_chat._estimate_tokens("你" * 18) == int(18 / 1.8) + 1
+    mixed = "abc中文" * 100
+    assert ide_chat._estimate_tokens(mixed) == int(200 / 1.8 + 300 / 4.3) + 1
+    # 表情等四字节字符：估算只会偏大，不会变小或为负
+    assert ide_chat._estimate_tokens("\U0001F600" * 10) > 0
+
+
 def test_compact_history_respects_token_budget() -> None:
     messages = [{"role": "user", "content": "旧消息" * 60} for _ in range(8)]
     messages.append({"role": "user", "content": "最新问题"})

@@ -18,6 +18,58 @@ from typing import Any
 LEADER_LOCK = "leader"
 DEFAULT_LEASE = 30.0
 
+# glibc mallopt 的参数编号，以及固定后的 mmap 阈值
+_M_MMAP_THRESHOLD = -3
+_MMAP_THRESHOLD_BYTES = 128 * 1024
+_glibc: Any = None
+_glibc_checked = False
+
+
+def _libc() -> Any:
+    """glibc 的句柄；非 glibc 系统（Windows、musl）返回 None。"""
+
+    global _glibc, _glibc_checked
+    if not _glibc_checked:
+        _glibc_checked = True
+        try:
+            import ctypes
+
+            _glibc = ctypes.CDLL("libc.so.6", use_errno=True)
+        except OSError:
+            _glibc = None
+    return _glibc
+
+
+def tune_memory_allocator() -> bool:
+    """让大块内存释放时直接还给系统（仅 glibc，其它系统不做任何事）。
+
+    glibc 默认会动态调高 mmap 阈值：大块内存释放几次之后就改从堆里分配，
+    释放后留在进程里不归还，长上下文请求一多，进程占用只涨不降。这里把
+    阈值固定住，让大块内存始终单独映射，释放即归还。
+
+    每个进程只设置一次；返回是否设置成功。
+    """
+
+    libc = _libc()
+    if libc is None:
+        return False
+    try:
+        return bool(libc.mallopt(_M_MMAP_THRESHOLD, _MMAP_THRESHOLD_BYTES))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def release_free_heap() -> None:
+    """把堆里的空闲页还给系统（仅 glibc）。大请求结束后调用，占用随之回落。"""
+
+    libc = _libc()
+    if libc is None:
+        return
+    try:
+        libc.malloc_trim(0)
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def acquire_instance_lock(path: os.PathLike[str] | str) -> int:
     """单实例文件锁：同一数据目录只允许一个服务（主进程或单进程）运行。"""

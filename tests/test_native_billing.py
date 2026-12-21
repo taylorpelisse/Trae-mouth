@@ -39,6 +39,44 @@ def test_before_settles_previous_round() -> None:
     assert seen == [("r1", 80, 0.1)]
 
 
+def test_settlement_splits_credits_by_cost_weight() -> None:
+    """积分按各轮折算出的权重分摊，而不是只按输入 token 平均分。"""
+    seen: list[tuple[str, int, float]] = []
+    tracker = make_tracker(
+        [None, {"input_tokens": 200, "cached_tokens": 0, "credits": 1.0}], seen
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100, cost_weight=100.0)
+        await tracker.before("session", "token", "r2")
+        await tracker.after("session", "r2", 100, cost_weight=300.0)
+        await tracker.before("session", "token", "r3")
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 0, 0.25), ("r2", 0, 0.75)]
+
+
+def test_settlement_falls_back_to_prompt_weight() -> None:
+    """没有折算权重时，仍按输入 token 平均分。"""
+    seen: list[tuple[str, int, float]] = []
+    tracker = make_tracker(
+        [None, {"input_tokens": 300, "cached_tokens": 0, "credits": 0.9}], seen
+    )
+
+    async def run() -> None:
+        await tracker.before("session", "token", "r1")
+        await tracker.after("session", "r1", 100)
+        await tracker.before("session", "token", "r2")
+        await tracker.after("session", "r2", 200)
+        await tracker.before("session", "token", "r3")
+        await tracker.close()
+
+    asyncio.run(run())
+    assert seen == [("r1", 0, 0.3), ("r2", 0, 0.6)]
+
+
 def test_before_does_not_wait_for_slow_bill() -> None:
     """账单接口慢时 before() 不等它：结算查询与上游请求并行，旧轮次照常结算。"""
 
@@ -170,7 +208,7 @@ def test_poll_uses_longer_timeout_for_slow_settlement() -> None:
 
 
 def test_timeout_falls_back_to_estimate() -> None:
-    """上游一直不给增量时，按估算值落账并标记 estimated。"""
+    """上游一直不给增量时，按估算值落账并标记 estimated；估算要拿到本轮的输出 token。"""
 
     seen: list[tuple[str, int, float, bool]] = []
 
@@ -184,17 +222,20 @@ def test_timeout_falls_back_to_estimate() -> None:
         ),
         poll_interval=0.01,
         poll_timeout=0.05,
-        estimate=lambda account_id, prompt, model: (int(prompt * 0.9), round(prompt * 0.001, 4)),
+        estimate=lambda account_id, prompt, model, **extra: (
+            int(prompt * 0.9),
+            round((prompt + 10 * int(extra.get("completion_tokens") or 0)) * 0.001, 4),
+        ),
     )
 
     async def run() -> None:
         await tracker.before("session", "token", "r1", "account-1")
-        await tracker.after("session", "r1", 1000)
+        await tracker.after("session", "r1", 1000, completion_tokens=50)
         await asyncio.sleep(0.2)
         await tracker.close()
 
     asyncio.run(run())
-    assert seen == [("r1", 900, 1.0, True)]
+    assert seen == [("r1", 900, 1.5, True)]
 
 
 _calls = 0
@@ -259,7 +300,7 @@ def test_poll_interval_provider_queries_upstream_until_window() -> None:
         settle_grace=999,
         poll_interval_provider=lambda: 0.01,
         timeout_provider=lambda: 0.08,
-        estimate=lambda account_id, prompt, model: (int(prompt * 0.9), 1.0),
+        estimate=lambda account_id, prompt, model, **kwargs: (int(prompt * 0.9), 1.0),
     )
 
     async def run() -> None:

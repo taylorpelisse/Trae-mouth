@@ -30,6 +30,11 @@ def _run_writer(deltas):
     return merged["params"], "".join(chunks), chunks
 
 
+def _sent_body(body):
+    """V5 路径传给 stream_native 的请求体是序列化后的字节，这里还原成字典。"""
+    return json.loads(body) if isinstance(body, bytes) else body
+
+
 def test_incremental_writer_streams_string_appends() -> None:
     deltas = [
         {"toolName": "mcp_local_write_file"},
@@ -233,7 +238,7 @@ def test_v5_route_rebuild_reminds_after_rejected_direct_calls(
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        prompts.append(body["input"]["user_message"]["messages"][0]["text_content"])
+        prompts.append(_sent_body(body)["input"]["user_message"]["messages"][0]["text_content"])
         yield {"event": "context_config", "data": {"context_id": "ctx-1"}}
         if len(prompts) == 1:
             yield {"event": "reasoning_delta", "data": {"delta": "let me read it"}}
@@ -351,12 +356,13 @@ def test_native_session_store_persists_v5_state(tmp_path) -> None:
 
 
 def test_adapt_v5_compaction_required_flow(monkeypatch) -> None:
+    """关闭跳过压缩时保持原流程：上游要求压缩，网关压缩后带标记重试。"""
     calls = []
 
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        calls.append((path, json.loads(json.dumps(body))))
+        calls.append((path, json.loads(json.dumps(_sent_body(body)))))
         index = len(calls) - 1
         if path == native_v5.GENERATE_PATH and index == 0:
             yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
@@ -399,7 +405,8 @@ def test_adapt_v5_compaction_required_flow(monkeypatch) -> None:
         "input": {"user_message": {"messages": [{"type": "text", "text_content": "hi"}]}},
         "run_context": {},
     }
-    events = _collect(native_v5.adapt_v5(object(), "t", "u", None, turn, body, {}))
+    config = SimpleNamespace(native_v5_skip_compaction=False)
+    events = _collect(native_v5.adapt_v5(config, "t", "u", None, turn, body, {}))
     assert [path for path, _ in calls] == [
         native_v5.GENERATE_PATH,
         native_v5.COMPACT_PATH,
@@ -417,6 +424,163 @@ def test_adapt_v5_compaction_required_flow(monkeypatch) -> None:
     assert events[-1]["event"] == "done"
 
 
+def _compaction_then_ok(monkeypatch, calls: list) -> None:
+    """第一轮 generate 被要求压缩，之后各轮正常完成；记录每次收到的请求体。"""
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        calls.append((path, _sent_body(body)))
+        if len(calls) == 1:
+            yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
+            yield {
+                "event": "request_completion",
+                "data": {
+                    "status": "compaction_required",
+                    "compact_history_ids": ["h1", "h2"],
+                    "compact_prompt_intent": {},
+                },
+            }
+            return
+        yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
+        yield {"event": "output_text_delta", "data": {"delta": "ok"}}
+        yield {
+            "event": "request_completion",
+            "data": {"status": "completed", "finish_reason": "stop"},
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+
+
+def test_adapt_v5_compaction_is_skipped_by_default(monkeypatch) -> None:
+    """默认不执行压缩：用户消息那一轮被要求压缩时，同一份输入带标记重发，历史不变。"""
+    calls: list = []
+    _compaction_then_ok(monkeypatch, calls)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1",
+        agent_run_id="r1",
+        protocol="v5",
+        user_message_id="m1",
+        history_ids=["h1", "h2"],
+    )
+    body = {
+        "history_id_list": ["h1", "h2"],
+        "input": {"user_message": {"messages": [{"type": "text", "text_content": "hi"}]}},
+        "run_context": {},
+    }
+    events = _collect(native_v5.adapt_v5(SimpleNamespace(), "t", "u", None, turn, body, {}))
+    assert [path for path, _ in calls] == [
+        native_v5.GENERATE_PATH,
+        native_v5.GENERATE_PATH,
+    ]
+    retry = calls[1][1]
+    assert retry["after_compaction"] is True
+    assert retry["input"] == body["input"]
+    assert retry["history_id_list"] == ["h1", "h2"]
+    # 开关带来的标记不记到会话上，关掉开关后这段会话恢复原行为
+    assert turn.after_compaction is False
+    assert events[-1]["event"] == "done"
+
+
+def test_adapt_v5_compaction_on_tool_results_is_skipped(monkeypatch) -> None:
+    """回灌工具结果时被要求压缩：结果已被上游收下不能重发，改为带标记请求继续生成。"""
+    calls: list = []
+    _compaction_then_ok(monkeypatch, calls)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1",
+        agent_run_id="r1",
+        protocol="v5",
+        user_message_id="m1",
+        context_id="ctx_1",
+        history_ids=["h1", "h2"],
+    )
+    body = native_v5.build_continue_body(
+        turn,
+        [
+            {
+                "tool_call_id": "call_1",
+                "tool_name": native_v5.DEFER_TOOL,
+                "status": "success",
+                "content": "done",
+                "is_truncated": False,
+            }
+        ],
+    )
+    events = _collect(native_v5.adapt_v5(SimpleNamespace(), "t", "u", None, turn, body, {}))
+    assert [path for path, _ in calls] == [
+        native_v5.GENERATE_PATH,
+        native_v5.GENERATE_PATH,
+    ]
+    retry = calls[1][1]
+    assert retry["after_compaction"] is True
+    assert "tool_results" not in retry["input"]
+    assert retry["turn"]["user_message_id"] == "m1"
+    assert retry["history_id_list"] == ["h1", "h2"]
+    assert turn.after_compaction is False
+    assert events[-1]["event"] == "done"
+
+
+def test_adapt_v5_gives_up_when_compaction_is_still_required(monkeypatch) -> None:
+    """带标记重试后上游仍要求压缩：放弃 V5 交给调用方回退，始终不执行压缩。"""
+    calls: list = []
+
+    async def fake_stream(
+        config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
+    ):
+        calls.append(path)
+        yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
+        yield {
+            "event": "request_completion",
+            "data": {
+                "status": "compaction_required",
+                "compact_history_ids": ["h1"],
+                "compact_prompt_intent": {},
+            },
+        }
+
+    monkeypatch.setattr(native_agent, "stream_native", fake_stream)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1", agent_run_id="r1", protocol="v5", user_message_id="m1"
+    )
+    body = {
+        "history_id_list": ["h1"],
+        "input": {"user_message": {"messages": [{"type": "text", "text_content": "hi"}]}},
+        "run_context": {},
+    }
+    with pytest.raises(
+        native_agent.NativeUnavailable, match="compaction still required"
+    ):
+        _collect(native_v5.adapt_v5(SimpleNamespace(), "t", "u", None, turn, body, {}))
+    assert calls == [native_v5.GENERATE_PATH, native_v5.GENERATE_PATH]
+
+
+def test_v5_requests_carry_the_flag_by_default(monkeypatch) -> None:
+    """开关默认开启：新建、复用、回灌工具结果三类 V5 请求都带标记；关闭后恢复原样。"""
+    config = SimpleNamespace(native_v5_skip_compaction=True)
+    turn = native_agent.NativeTurn(
+        conversation_id="c1", agent_run_id="r1", protocol="v5", user_message_id="m1"
+    )
+    resume = native_v5.build_resume_body(
+        turn,
+        prompt="hi",
+        after_compaction=native_v5.skip_compaction(config),
+    )
+    continue_body = native_v5.build_continue_body(
+        turn, [], after_compaction=native_v5.skip_compaction(config)
+    )
+    assert resume["after_compaction"] is True
+    assert continue_body["after_compaction"] is True
+
+    off = SimpleNamespace(native_v5_skip_compaction=False)
+    assert "after_compaction" not in native_v5.build_resume_body(turn, prompt="hi")
+    assert "after_compaction" not in native_v5.build_continue_body(turn, [])
+    # 会话自己带标记时，无论开关如何都带上
+    flagged = native_agent.NativeTurn(
+        conversation_id="c1", agent_run_id="r1", protocol="v5", after_compaction=True
+    )
+    assert native_v5.build_resume_body(flagged, prompt="hi")["after_compaction"] is True
+
+
 def test_adapt_v5_history_required_uses_inline_histories(monkeypatch) -> None:
     calls = []
     history = {"history_id": "h1", "messages": "{}"}
@@ -424,7 +588,7 @@ def test_adapt_v5_history_required_uses_inline_histories(monkeypatch) -> None:
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        calls.append(json.loads(json.dumps(body)))
+        calls.append(json.loads(json.dumps(_sent_body(body))))
         if len(calls) == 1:
             yield {"event": "missing_history", "data": {"history_ids": ["h1"]}}
             yield {
@@ -465,7 +629,7 @@ def test_adapt_v5_internal_auto_tool_is_hidden(monkeypatch) -> None:
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        calls.append(json.loads(json.dumps(body)))
+        calls.append(json.loads(json.dumps(_sent_body(body))))
         if len(calls) == 1:
             yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
             yield {
@@ -547,7 +711,7 @@ def test_adapt_v5_output_length_continuation(monkeypatch) -> None:
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        calls.append(json.loads(json.dumps(body)))
+        calls.append(json.loads(json.dumps(_sent_body(body))))
         if len(calls) == 1:
             yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
             yield {
@@ -595,7 +759,7 @@ def test_adapt_v5_output_length_uses_trae_request_id(monkeypatch) -> None:
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        calls.append(json.loads(json.dumps(body)))
+        calls.append(json.loads(json.dumps(_sent_body(body))))
         native_agent.CURRENT_TRAE_REQUEST_ID.set(f"req_src_{len(calls)}")
         if len(calls) <= 2:
             yield {"event": "context_config", "data": {"context_id": "ctx_1"}}
@@ -1008,7 +1172,7 @@ def test_adapt_v5_mixed_internal_and_client_calls_stores_auto_results(monkeypatc
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        calls.append(json.loads(json.dumps(body)))
+        calls.append(json.loads(json.dumps(_sent_body(body))))
         if len(calls) == 1:
             for call_id, name, args, index in (
                 (
@@ -1164,7 +1328,7 @@ def test_adapt_v5_cloud_and_client_calls_store_cloud_result(monkeypatch) -> None
     async def fake_stream(
         config, token, user_id, device, body, path, *, transport=None, client=None, retries=None
     ):
-        calls.append(json.loads(json.dumps(body)))
+        calls.append(json.loads(json.dumps(_sent_body(body))))
         if len(calls) == 1:
             yield {
                 "event": "tool_call_delta",
@@ -1371,7 +1535,9 @@ def test_v5_route_reports_context_usage_and_bills_each_round(
         async def before(self, *args, **kwargs):
             return None
 
-        async def after(self, usage_id, request_id, prompt_tokens, reported_prompt=0):
+        async def after(
+            self, usage_id, request_id, prompt_tokens, reported_prompt=0, **kwargs
+        ):
             billed.append((int(prompt_tokens), int(reported_prompt)))
 
         async def drop(self, *args, **kwargs):

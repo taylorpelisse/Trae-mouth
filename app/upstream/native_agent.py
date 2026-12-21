@@ -21,8 +21,10 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Iterable, Mapping, Optional
 
 import httpx
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ..runtime import release_free_heap
 from .catalog import channel_version_code, ide_headers
 from .ide_chat import (
     FILE_BLOCK_TYPES,
@@ -133,6 +135,10 @@ class NativeTurn:
     # 给客户端和用量记录的单轮输入 token 最大值。账单结算算缓存命中时
     # 要拿它当基数，否则累计值算出的缓存会超过这条记录的单轮 prompt。
     reported_prompt_tokens: int = 0
+    # 各轮累计的缓存输入与输出 token，与 billed_prompt_tokens 同口径，
+    # 只用作积分分摊的权重。
+    billed_cached_tokens: int = 0
+    billed_completion_tokens: int = 0
     # V5 这一轮模型直接按工具名发出的调用被服务端拒绝时，记下这些名字；
     # 同一请求内重建时据此追加提醒。
     rejected_tool_names: list[str] = field(default_factory=list)
@@ -166,12 +172,60 @@ def _mask_key(master: bytes, pin: bytes) -> bytes:
     return bytes(buf)
 
 
-def encrypt_body(plain: bytes, *, pin: bytes, at: int) -> str:
+def wire_bytes(body: Mapping[str, Any]) -> bytes:
+    """请求体序列化成实际发出的 UTF-8 字节。
+
+    输出与 ``json.dumps(...).encode("utf-8")`` 完全一致。这里逐段编码再
+    拼接：json.dumps 会同时持有分段列表、整段字符串和编码后的字节，大上下文
+    时发送瞬间的占用是请求体的四倍以上。
+    """
+
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+    return b"".join(part.encode("utf-8") for part in encoder.iterencode(body))
+
+
+# 分块加密的块大小
+_SEAL_STEP = 3 * 256 * 1024
+
+
+def encrypt_body(plain: bytes, *, pin: bytes, at: int) -> bytes:
     nonce = os.urandom(12)
-    sealed = AESGCM(_mask_key(master_key(), pin)).encrypt(
-        nonce, plain, str(at).encode("ascii")
-    )
-    return base64.b64encode(nonce + sealed).decode("ascii")
+    key = _mask_key(master_key(), pin)
+    aad = str(at).encode("ascii")
+    # 结果是 Base64 字节，调用方原样发出。分块加密并直接写进按最终长度分配的
+    # 缓冲区：整块加密、再拼接、再编码，会同时存在四五份与请求体同量级的副本。
+    encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+    encryptor.authenticate_additional_data(aad)
+    raw = bytearray(len(plain) + 28)
+    raw[:12] = nonce
+    for start in range(0, len(plain), _SEAL_STEP):
+        piece = encryptor.update(plain[start : start + _SEAL_STEP])
+        raw[12 + start : 12 + start + len(piece)] = piece
+    # 认证标签：旧版 cryptography 由 finalize() 返回，新版放在 encryptor.tag 上
+    tag = encryptor.finalize() or getattr(encryptor, "tag", None) or b""
+    if len(tag) != 16:
+        # 与两种已知行为都不符：退回整块加密，保证发出的内容不变
+        sealed = AESGCM(key).encrypt(nonce, plain, aad)
+        return base64.b64encode(nonce + sealed)
+    raw[12 + len(plain) :] = tag
+    return base64.b64encode(raw)
+
+
+def _forget_body(request: httpx.Request) -> None:
+    """请求发出后清掉挂在请求对象上的请求体。
+
+    响应对象会一直引用这个请求对象，直到流式输出结束；请求体不清，整段
+    加密后的内容就会随每个进行中的请求驻留。只动请求体，请求头等不变。
+    """
+
+    try:
+        # httpx 0.28 起这是属性，赋值时会把缓存的请求体一并换掉
+        request.stream = httpx.ByteStream(b"")
+    except (AttributeError, TypeError):
+        pass
+    if getattr(request, "_content", None) is not None:
+        # 旧版 httpx 的 stream 只是普通属性，缓存的请求体要单独清
+        request._content = b""  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
@@ -1112,7 +1166,7 @@ async def stream_native(
     token: str,
     user_id: str,
     device: Any,
-    body: Mapping[str, Any],
+    body: Mapping[str, Any] | bytes,
     path: str,
     *,
     transport: Any = None,
@@ -1120,6 +1174,9 @@ async def stream_native(
     retries: Optional[int] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """发送原生请求并逐事件产出。
+
+    ``body`` 可以是已经序列化好的字节：多轮重发同一份请求体时，调用方只保留
+    这份字节，不必留着整个结构。
 
     连接失败、5xx 与 4011 突发限流属于瞬时故障，按 native_retries 重试；
     400、4001、endpoint not found 这类是参数或路由不兼容，重试也是同样
@@ -1138,13 +1195,13 @@ async def stream_native(
         retries = retry_count(config) if path == CREATE_PATH else 0
     response: Optional[httpx.Response] = None
     try:
+        # 序列化只做一次：重试只换时间戳和 pin 重新加密。
+        plain = body if isinstance(body, bytes) else wire_bytes(body)
+        body = None  # 请求体此后用不上，尽早放掉
         for attempt in range(retries + 1):
             at, at_ms = _request_clock()
             pin_bytes = os.urandom(8)
             pin = pin_bytes.hex()
-            plain = json.dumps(
-                body, ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
             encrypted = encrypt_body(plain, pin=pin_bytes, at=at)
             headers = _headers(config, token, user_id, device, pin, at, at_ms=at_ms)
             if path.startswith("/api/agent/v5/"):
@@ -1158,7 +1215,7 @@ async def stream_native(
             route_missing = False
             for index, url in enumerate(urls):
                 request = client.build_request(
-                    "POST", url, headers=headers, content=encrypted.encode("ascii")
+                    "POST", url, headers=headers, content=encrypted
                 )
                 try:
                     candidate = await client.send(request, stream=True)
@@ -1220,6 +1277,11 @@ async def stream_native(
                 await asyncio.sleep(_retry_delay(attempt))
                 continue
 
+            # 请求体已经发完，而这个协程要活到整段流式输出结束：实际发出的
+            # 内容从此用不上，留着会随并发成倍驻留。
+            _forget_body(request)
+            encrypted = b""
+
             iterator = _iter_sse(response)
             buffered: list[dict[str, Any]] = []
             rate_limited = False
@@ -1248,6 +1310,8 @@ async def stream_native(
                 )
                 await asyncio.sleep(8)
                 continue
+            # 不会再重试，序列化结果也可以放了。
+            plain = b""
             for event in buffered:
                 yield event
             async for event in iterator:
@@ -1258,6 +1322,8 @@ async def stream_native(
             await response.aclose()
         if owned:
             await client.aclose()
+        # 大请求用过的缓冲区已经放掉，把堆里的空闲页还给系统
+        release_free_heap()
 
 
 # ---------------------------------------------------------------------------

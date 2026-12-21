@@ -158,7 +158,8 @@ def _app(config, monkeypatch, streams):
     async def fake_stream(
         config, token, user_id, device, body, path, **kwargs
     ):
-        bodies.append(body)
+        # V5 路径传来的是序列化后的字节
+        bodies.append(json.loads(body) if isinstance(body, bytes) else body)
         for event in streams[len(bodies) - 1]:
             yield event
 

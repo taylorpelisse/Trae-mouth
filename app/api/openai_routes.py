@@ -958,6 +958,31 @@ def _history_char_budget(
     return budget, ratio, source, context
 
 
+def _request_input_floor(payload: ChatRequest) -> int:
+    """这次请求自身的规模估算，用作返回给客户端的输入 token 下限。
+
+    按全部消息（含工具调用参数）、系统提示和工具定义估算。估算器本身略偏高，
+    符合「返回客户端可以偏大，但不能偏小」的要求。
+    """
+
+    total = 0
+    for message in payload.messages:
+        if not isinstance(message, Mapping):
+            continue
+        total += ide_chat._history_message_tokens(message)
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") if isinstance(call, Mapping) else None
+            if isinstance(function, Mapping):
+                total += ide_chat._estimate_tokens(str(function.get("arguments") or "")) + 8
+    for tool in payload.tools or []:
+        if not isinstance(tool, Mapping):
+            continue
+        function = tool.get("function")
+        source = function if isinstance(function, Mapping) else tool
+        total += ide_chat._estimate_tokens(json.dumps(source, ensure_ascii=False))
+    return total
+
+
 class OpenAIStreamTranslator:
     def __init__(
         self,
@@ -970,6 +995,7 @@ class OpenAIStreamTranslator:
         tools_required: bool = False,
         max_tokens: int = 0,
         stream_tool_args: bool = True,
+        input_floor: int = 0,
     ) -> None:
         self.model = model
         self.id = "chatcmpl-" + uuid.uuid4().hex
@@ -992,6 +1018,8 @@ class OpenAIStreamTranslator:
         # V5 增量参数：call_id → 当前已流式下发的名称/参数
         self._stream_calls: dict[str, dict[str, Any]] = {}
         self.usage: Optional[dict[str, Any]] = None
+        # 返回给客户端的输入 token 不低于这个数（这次请求自身的规模估算）
+        self.input_floor = max(0, int(input_floor or 0))
         self.finish_reason = "stop"
         self.started = False
         self.emitted_content = False
@@ -2084,10 +2112,39 @@ class OpenAIStreamTranslator:
         if not self.emitted_content and not self.calls and not self.emitted_reasoning:
             chunks.append(self._chunk({"content": ""}))
         chunks.append(
-            self._chunk({}, finish_reason=finish, usage=self.usage)
+            self._chunk({}, finish_reason=finish, usage=self.client_usage())
         )
         chunks.append("data: [DONE]\n\n")
         return chunks
+
+    def client_usage(self) -> Optional[dict[str, Any]]:
+        """返回给客户端的用量。
+
+        输入 token 不低于这次请求自身的规模估算：客户端靠它判断何时压缩自己的
+        上下文，而上游压缩过历史或只按单轮统计时报出来的数会偏小，报小了客户端
+        就压得晚，所以这里宁可偏大。记账仍用 ``self.usage`` 里上游报的数字。
+        """
+
+        usage = self.usage
+        if not isinstance(usage, Mapping) or self.input_floor <= 0:
+            return usage
+        prompt = int(usage.get("prompt_tokens") or 0)
+        if prompt >= self.input_floor:
+            return usage
+        adjusted = dict(usage)
+        adjusted["prompt_tokens"] = self.input_floor
+        adjusted["total_tokens"] = self.input_floor + int(
+            usage.get("completion_tokens") or 0
+        )
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, Mapping):
+            adjusted["prompt_tokens_details"] = dict(
+                details,
+                cached_tokens=min(
+                    int(details.get("cached_tokens") or 0), self.input_floor
+                ),
+            )
+        return adjusted
 
     def terminal(self, reason: str = "") -> str:
         """错误收尾用：一个只带 finish_reason 的空 chunk。
@@ -2129,7 +2186,7 @@ class OpenAIStreamTranslator:
                     "logprobs": None,
                 }
             ],
-            "usage": self.usage,
+            "usage": self.client_usage(),
         }
 
 
@@ -2432,8 +2489,12 @@ def create_openai_router(
             request_id, cached_tokens=cached, credits=credits, estimated=estimated
         ),
         # 上游对超大会话不再给按轮增量时，按「模型倍率 × token」估算，日志里标 ≈
-        estimate=lambda account_id, prompt, model: api_keys.estimate_credits(
-            account_id, prompt, model=model
+        estimate=lambda account_id, prompt, model, **extra: api_keys.estimate_credits(
+            account_id,
+            prompt,
+            model=model,
+            completion_tokens=int(extra.get("completion_tokens") or 0),
+            cached_tokens=extra.get("cached_tokens") or None,
         ),
         # 窗口与轮询间隔跟随「通用 → 账单结算」的设置，改了立即生效
         timeout_provider=lambda: float(
@@ -2696,8 +2757,10 @@ def create_openai_router(
         }
 
     async def _request_json(request: Request) -> dict[str, Any]:
-        raw = await request.body()
-        if not raw.strip():
+        # 直接读流而不是 request.body()：后者会把原始请求体缓存在请求对象上，
+        # 直到整个请求结束才释放，而解析完成后原始字节就不再需要了。
+        raw = b"".join([chunk async for chunk in request.stream()])
+        if not raw or raw.isspace():
             return {}
         try:
             body = json.loads(raw)
@@ -3107,12 +3170,25 @@ def create_openai_router(
         except Exception:
             logger.exception("failed to record api usage")
 
+    def _billing_weight(turn: Any) -> float:
+        """积分分摊的权重，由各轮累计的 token 折算；拿不到时返回 0，结算退回按输入平均分。"""
+
+        prompt = max(0, int(getattr(turn, "billed_prompt_tokens", 0) or 0))
+        if prompt <= 0:
+            return 0.0
+        return api_keys.cost_weight(
+            prompt,
+            int(getattr(turn, "billed_cached_tokens", 0) or 0),
+            int(getattr(turn, "billed_completion_tokens", 0) or 0),
+        )
+
     async def _lookup_billing(
         token: str,
         session_id: str,
         request_id: str,
         prompt_tokens: int = 0,
         account_id: str = "",
+        completion_tokens: int = 0,
         attempts: int = 4,
     ) -> None:
         """延迟回查真实账单，结算延迟时退避重试。
@@ -3173,7 +3249,10 @@ def create_openai_router(
                 logger.debug("billing lookup failed", exc_info=True)
         # 窗口内一直没拿到账单：按账号最近单价估算，避免文本通道留空
         if prompt_tokens > 0 and account_id:
-            cached, credits = api_keys.estimate_credits(account_id, prompt_tokens)
+            # 估算要计入输出：输出多的请求实际更贵
+            cached, credits = api_keys.estimate_credits(
+                account_id, prompt_tokens, completion_tokens=completion_tokens
+            )
             if credits > 0:
                 api_keys.attach_billing(
                     request_id,
@@ -3188,6 +3267,7 @@ def create_openai_router(
         request_id: str,
         prompt_tokens: int = 0,
         account_id: str = "",
+        completion_tokens: int = 0,
     ) -> None:
         """后台补查账单；只在有会话 id 的成功请求上做。"""
 
@@ -3195,7 +3275,9 @@ def create_openai_router(
             return
         try:
             asyncio.get_running_loop().create_task(
-                _lookup_billing(token, session_id, request_id, prompt_tokens, account_id)
+                _lookup_billing(
+                    token, session_id, request_id, prompt_tokens, account_id, completion_tokens
+                )
             )
         except RuntimeError:
             pass
@@ -3620,6 +3702,9 @@ def create_openai_router(
                     list(session.histories) if session.histories else None
                 ),
                 entries=entries,
+                # 开了跳过压缩时每个请求都带标记；会话本身带标记的照旧带上
+                after_compaction=native_v5.skip_compaction(config)
+                or bool(session.after_compaction),
             )
             path = native_v5.GENERATE_PATH
             turn_args = dict(
@@ -3640,7 +3725,7 @@ def create_openai_router(
                 len(turn_args["history_ids"]),
                 len(resume_prompt),
                 len(image_ids),
-                bool(session.after_compaction),
+                bool(body.get("after_compaction")),
             )
         elif continuation and use_v5:
             # V5 续接：把客户端工具结果转成 ToolResult 列表（含工具结果图片），
@@ -3713,7 +3798,12 @@ def create_openai_router(
                         }
                     }
             body = native_v5.build_continue_body(
-                v5_turn, results, input_extra=input_extra
+                v5_turn,
+                results,
+                input_extra=input_extra,
+                # 开了跳过压缩时每个请求都带标记；会话本身带标记的照旧带上
+                after_compaction=native_v5.skip_compaction(config)
+                or bool(session.after_compaction),
             )
             path = native_v5.GENERATE_PATH
             turn_args = dict(
@@ -3733,7 +3823,7 @@ def create_openai_router(
                 len(results),
                 len(turn_args["history_ids"]),
                 len(followup_tail),
-                bool(session.after_compaction),
+                bool(body.get("after_compaction")),
             )
         elif continuation:
             # 诊断：上游续接通道实测只保留工具结果的前约 2 万字符，记下每次的体积。只用于日志。
@@ -3955,9 +4045,12 @@ def create_openai_router(
                     raise native_agent.NativeUnavailable(
                         "native v5 prompt exceeds safe max context"
                     )
+                # 大上下文本来就要带标记，turn 上记的是这种情况（与开关无关）；
+                # 开了跳过压缩时，每个请求都带标记，上游就不再要求压缩。
                 after_compaction = (
                     prompt_tokens >= native_v5.COMPACTION_NUDGE_TOKENS
                 )
+                skip_compaction = native_v5.skip_compaction(config)
                 user_message_id = "m_" + uuid.uuid4().hex[:16]
                 agent_run_id = "r_" + uuid.uuid4().hex[:16]
                 # 带着历史新建上下文：历史条目随请求内联发送。只报历史编号不行，
@@ -3983,7 +4076,7 @@ def create_openai_router(
                     image_ids=image_ids,
                     history_id_list=carried_ids or None,
                     histories=carried or None,
-                    after_compaction=after_compaction,
+                    after_compaction=skip_compaction or after_compaction,
                 )
                 logger.info(
                     "native v5 create: model=%s mode=2 prompt_chars=%d tokens=%d "
@@ -3992,7 +4085,7 @@ def create_openai_router(
                     len(prompt),
                     prompt_tokens,
                     v5_prompt_limit,
-                    after_compaction,
+                    skip_compaction or after_compaction,
                     len(entries),
                 )
                 if carry is not None:
@@ -5194,10 +5287,14 @@ def create_openai_router(
                     and payload.tool_choice != "none"
                 )
                 # 带工具结果的轮次允许直接收尾（见上方 effective_tool_choice）
+                # 返回客户端的输入 token 不低于这次请求自身的规模
+                input_floor = _request_input_floor(payload)
+
                 def build_translator() -> OpenAIStreamTranslator:
                     return OpenAIStreamTranslator(
                         payload.model,
                         tools_expected=tools_expected,
+                        input_floor=input_floor,
                         reasoning_as_content=bool(config.reasoning_as_content),
                         tool_schemas=(
                             ide_chat.tool_schema_map(payload.tools)
@@ -5435,13 +5532,14 @@ def create_openai_router(
                     result = translator.result()
                     result["trae"] = trae_meta
                     account_router.bind(conversation_key, record.id)
+                    # 记账用上游报的用量；result 里的输入已按请求规模抬高，只给客户端看
                     _record_usage(
                         request_id=request_id,
                         auth=auth,
                         account_id=record.id,
                         model=payload.model,
                         status=200,
-                        usage=result.get("usage"),
+                        usage=translator.usage,
                         first_token_ms=first_token_ms,
                         started=started,
                         source_ip=client_ip,
@@ -5473,17 +5571,23 @@ def create_openai_router(
                                 (result.get("usage") or {}).get("prompt_tokens")
                                 or 0
                             ),
+                            cost_weight=_billing_weight(native_turn),
+                            completion_tokens=int(
+                                getattr(native_turn, "billed_completion_tokens", 0) or 0
+                            ),
+                            cached_tokens=int(
+                                getattr(native_turn, "billed_cached_tokens", 0) or 0
+                            ),
                         )
                     elif not web and billing_session_id:
                         _schedule_billing(
                             secrets.token,
                             billing_session_id,
                             request_id,
-                            int(
-                                (result.get("usage") or {}).get("prompt_tokens")
-                                or 0
-                            ),
+                            # 记账用上游报的用量，不用返回客户端时抬高过的输入
+                            int((translator.usage or {}).get("prompt_tokens") or 0),
                             record.id,
+                            int((translator.usage or {}).get("completion_tokens") or 0),
                         )
                     return JSONResponse(
                         result,
@@ -5704,6 +5808,14 @@ def create_openai_router(
                                             )
                                             or 0
                                         ),
+                                        cost_weight=_billing_weight(native_turn),
+                                        completion_tokens=int(
+                                            getattr(native_turn, "billed_completion_tokens", 0)
+                                            or 0
+                                        ),
+                                        cached_tokens=int(
+                                            getattr(native_turn, "billed_cached_tokens", 0) or 0
+                                        ),
                                     )
                                 else:
                                     await native_billing_tracker.drop(
@@ -5725,6 +5837,12 @@ def create_openai_router(
                                         or 0
                                     ),
                                     record.id,
+                                    int(
+                                        (translator.usage or {}).get(
+                                            "completion_tokens"
+                                        )
+                                        or 0
+                                    ),
                                 )
 
                 headers = {

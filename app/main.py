@@ -82,7 +82,7 @@ from .upstream import model_catalog
 from .upstream import native_agent
 
 logger = logging.getLogger("trae_mouth")
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 BOOT_ID = os.environ.get("TRAE_MOUTH_BOOT_ID", "").strip() or uuid.uuid4().hex
 
 SESSION_COOKIE = "tm_session"
@@ -841,6 +841,8 @@ def create_app(
         level=getattr(logging, config.log_level, logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if runtime.tune_memory_allocator():
+        logger.info("memory allocator tuned: large buffers return to the OS on free")
     multi_worker = _multi_worker(config)
 
     db = Database(config.db_path)

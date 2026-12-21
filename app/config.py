@@ -186,6 +186,10 @@ class Config:
     # V5：不得不新建上下文时（切换模型、换账号等），把已有会话的历史按结构
     # 带进新上下文，而不是把整段对话压成文字重放。
     native_v5_carry_history: bool = True
+    # V5：每个请求都带 after_compaction=true。上游把它当作「已经压缩过」，不再
+    # 要求压缩；否则上下文超过约一半窗口时上游会要求压缩，整段历史被摘要取代。
+    # 上游仍要求压缩时不执行压缩，带标记重试，再不行回退 V3。关闭后恢复自动压缩。
+    native_v5_skip_compaction: bool = True
     # 原生 agent 通道单账号的最小发起间隔。默认不等待：真实客户端没有这个
     # 间隔，实测约 2900 次原生请求从未触发上游 4011 突发限流；真撞上了由
     # native_retries 重试兜底，而不是让所有请求提前排队。需要保守时可调大。
@@ -341,6 +345,9 @@ class Config:
             ),
             native_v5_carry_history=_env_bool(
                 "TRAE_MOUTH_NATIVE_V5_CARRY_HISTORY", True
+            ),
+            native_v5_skip_compaction=_env_bool(
+                "TRAE_MOUTH_NATIVE_V5_SKIP_COMPACTION", True
             ),
             native_interval=_env_float("TRAE_MOUTH_NATIVE_INTERVAL", 0.0),
             native_retries=_env_int("TRAE_MOUTH_NATIVE_RETRIES", 3),

@@ -183,7 +183,9 @@ def test_chat_nonstream_and_stream(config) -> None:
         assert body["choices"][0]["message"]["content"] == "Hello"
         assert body["choices"][0]["message"]["reasoning_content"] == "think"
         assert body["choices"][0]["finish_reason"] == "stop"
-        assert body["usage"]["total_tokens"] == 7
+        # 上游报的输入（3）小于这次请求自身的规模估算，返回客户端的输入按估算抬高
+        assert body["usage"]["prompt_tokens"] >= 3
+        assert body["usage"]["total_tokens"] == body["usage"]["prompt_tokens"] + 4
         assert response.headers.get("X-Trae-Channel") == "text"
         assert response.headers.get("X-Trae-Conversation-Id")
         assert response.headers.get("X-Trae-After-Compaction") == "0"
@@ -241,6 +243,75 @@ def test_chat_reports_cached_tokens_and_request_id(config) -> None:
         events = app.state.api_keys.events()
         assert events and events[0]["request_id"] == request_id
         assert events[0]["cached_tokens"] == 40
+
+
+def test_chat_usage_input_never_below_request_size(config) -> None:
+    """上游报的输入比这次请求自身还小时，返回客户端的输入按请求规模抬高。
+
+    客户端靠输入 token 判断何时压缩自己的上下文，报小了会压得晚。
+    """
+    from app.api.openai_routes import ChatRequest, _request_input_floor
+
+    long_text = "The quick brown fox jumps over the lazy dog. " * 400
+    content = sse(
+        ("output", {"response": "ok"}),
+        (
+            "token_usage",
+            {"prompt_tokens": 50, "completion_tokens": 5, "cache_read_tokens": 40},
+        ),
+        ("done", {"finish_reason": "stop"}),
+    )
+    seen: list[dict] = []
+    app, client = make_client(config, content, seen)
+    with client:
+        prepare(app, client)
+        payload = {
+            "model": "ide-test-model",
+            "messages": [{"role": "user", "content": long_text}],
+        }
+        floor = _request_input_floor(ChatRequest(**payload))
+        assert floor > 1000
+
+        response = client.post(
+            "/v1/chat/completions", headers=auth(config), json=payload
+        )
+        assert response.status_code == 200, response.text
+        usage = response.json()["usage"]
+        assert usage["prompt_tokens"] == floor
+        assert usage["total_tokens"] == floor + 5
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 40
+        # 记账仍用上游报的数字：积分分摊和裁剪预算都以它为准
+        events = app.state.api_keys.events()
+        assert events and events[0]["prompt_tokens"] == 50
+
+        stream_response = client.post(
+            "/v1/chat/completions",
+            headers=auth(config),
+            json=dict(payload, stream=True),
+        )
+        assert stream_response.status_code == 200, stream_response.text
+        frames = [
+            json.loads(line[5:])
+            for line in stream_response.text.splitlines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"
+        ]
+        final = [frame["usage"] for frame in frames if frame.get("usage")]
+        assert final and final[-1]["prompt_tokens"] == floor
+
+    # 上游报的数不小时保持原样，不会被抬高
+    big = sse(
+        ("output", {"response": "ok"}),
+        ("token_usage", {"prompt_tokens": floor + 500, "completion_tokens": 1}),
+        ("done", {"finish_reason": "stop"}),
+    )
+    app2, client2 = make_client(config, big, [])
+    with client2:
+        prepare(app2, client2)
+        same = client2.post(
+            "/v1/chat/completions", headers=auth(config), json=payload
+        )
+        assert same.status_code == 200, same.text
+        assert same.json()["usage"]["prompt_tokens"] == floor + 500
 
 
 def test_usage_lookup_by_request_id(config) -> None:

@@ -41,6 +41,17 @@ MCP_TOOL_PREFIX = native_agent.MCP_TOOL_PREFIX
 # 480k 就先带 after_compaction=true，并在工具续接/后续轮次持续携带。
 MAX_PROMPT_TOKENS = 925_000
 COMPACTION_NUDGE_TOKENS = 480_000
+# 开了跳过压缩时，如果上游仍在回灌工具结果的那一轮要求压缩，这份结果已被上游
+# 收下、不能重发；这时改为带标记请求继续生成，用这句话作为本轮输入。
+_SKIP_COMPACTION_PROMPT = (
+    "工具结果已经收到，请根据结果继续完成任务，不要重复调用刚才的工具。"
+)
+
+
+def skip_compaction(config: Any) -> bool:
+    """是否让每个 V5 请求都带 after_compaction=true，让上游跳过自动压缩。"""
+
+    return bool(getattr(config, "native_v5_skip_compaction", True))
 
 # V5 重放长历史时，prompt 里会有历史 [assistant tool calls]\nBash(...) 记录；
 # 模型会照着这些记录直接按工具名调用。服务端只接受 ToolSearch 和
@@ -277,6 +288,7 @@ def build_resume_body(
     user_message_extra: Optional[Mapping[str, Any]] = None,
     input_extra: Optional[Mapping[str, Any]] = None,
     body_extra: Optional[Mapping[str, Any]] = None,
+    after_compaction: Optional[bool] = None,
 ) -> dict[str, Any]:
     """已有 V5 上下文的新用户轮：只带本轮输入，历史由 history_id_list 给出。
 
@@ -307,7 +319,9 @@ def build_resume_body(
         "turn": _turn_payload(turn),
         "output_length_recovery_supported": True,
     }
-    if turn.after_compaction:
+    # 不传时沿用会话自身的标记；调用方可以显式指定（例如开了跳过压缩时）
+    flagged = turn.after_compaction if after_compaction is None else bool(after_compaction)
+    if flagged:
         body["after_compaction"] = True
     if histories:
         body["histories"] = list(histories)
@@ -325,6 +339,7 @@ def build_continue_body(
     input_extra: Optional[Mapping[str, Any]] = None,
     body_extra: Optional[Mapping[str, Any]] = None,
     histories: Optional[list[dict[str, Any]]] = None,
+    after_compaction: Optional[bool] = None,
 ) -> dict[str, Any]:
     input_obj: dict[str, Any] = {"tool_results": {"results": results}}
     if input_extra:
@@ -336,7 +351,9 @@ def build_continue_body(
         "turn": _turn_payload(turn),
         "output_length_recovery_supported": True,
     }
-    if turn.after_compaction:
+    # 不传时沿用会话自身的标记；调用方可以显式指定（例如开了跳过压缩时）
+    flagged = turn.after_compaction if after_compaction is None else bool(after_compaction)
+    if flagged:
         body["after_compaction"] = True
     if histories:
         body["histories"] = list(histories)
@@ -535,7 +552,7 @@ async def invoke_v5(
             for url in urls:
                 try:
                     response = await client.post(
-                        url, headers=headers, content=encrypted.encode("ascii")
+                        url, headers=headers, content=encrypted
                     )
                 except (httpx.HTTPError, OSError) as exc:
                     last_error = f"native v5 invoke failed: {exc}"
@@ -721,7 +738,7 @@ async def stop_v5(
                 response = await client.post(
                     url,
                     headers=headers,
-                    content=encrypted.encode("ascii"),
+                    content=encrypted,
                     timeout=10.0,
                 )
             except (httpx.HTTPError, OSError):
@@ -831,9 +848,18 @@ class IncrementalParamsWriter:
         }
         self.stack: list[dict[str, Any]] = []
         self.pending: list[str] = []
-        self.text = ""
+        self._text = ""
+        self._unread: list[str] = []
         self.broken = False
         self._opened = False
+
+    @property
+    def text(self) -> str:
+        """已发出的完整参数文本。只在收尾时读取，所以到读取时再合并。"""
+        if self._unread:
+            self._text += "".join(self._unread)
+            self._unread.clear()
+        return self._text
 
     def _emit(self, value: str) -> None:
         if value:
@@ -844,7 +870,7 @@ class IncrementalParamsWriter:
             return []
         out = self.pending
         self.pending = []
-        self.text += "".join(out)
+        self._unread.extend(out)
         return out
 
     def _close_to(self, depth: int) -> None:
@@ -1249,12 +1275,14 @@ async def adapt_v5(
     compaction_rounds = 0
     history_retries = 0
     output_retries = 0
-    current_body: Mapping[str, Any] = body
+    current_body: Mapping[str, Any] | bytes = body
     emitted_any = False
     declared_names = set(back_map.values())
     # 本轮请求体已经包含上一轮暂存的代答结果，这里重新累计。
     turn.auto_results = []
-    if body.get("after_compaction"):
+    # 开了跳过压缩时请求体里的标记来自开关，不代表这段会话压缩过，不记到会话上
+    skip = skip_compaction(config)
+    if body.get("after_compaction") and not skip:
         turn.after_compaction = True
     initial_histories = body.get("histories")
     if isinstance(initial_histories, list):
@@ -1272,6 +1300,13 @@ async def adapt_v5(
                 if isinstance(existing, Mapping)
             ):
                 turn.histories.append(dict(item))
+    body = None  # 改写后的请求体此后只经 current_body 使用
+
+    def editable_body() -> dict[str, Any]:
+        """把当前请求体还原成可修改的字典，只在需要改写后重发的流程里调用。"""
+        if isinstance(current_body, bytes):
+            return json.loads(current_body)
+        return dict(current_body)
 
     def emit(event: dict[str, Any]) -> dict[str, Any]:
         nonlocal emitted_any
@@ -1309,6 +1344,10 @@ async def adapt_v5(
         if not usage_total:
             return None
         turn.billed_prompt_tokens = usage_total.get("prompt_tokens", 0)
+        turn.billed_cached_tokens = int(
+            usage_total.get("cache_read_input_tokens", 0)
+        ) + int(usage_total.get("cache_creation_input_tokens", 0))
+        turn.billed_completion_tokens = int(usage_total.get("completion_tokens", 0))
         turn.reported_prompt_tokens = int(usage_context.get("prompt_tokens", 0) or 0)
         return {
             "event": "token_usage",
@@ -1328,6 +1367,10 @@ async def adapt_v5(
         output_failure: Optional[dict[str, Any]] = None
         output_error_data: Optional[dict[str, Any]] = None
         reasoning_seen = False
+        if isinstance(current_body, Mapping):
+            # 发出去的请求体只保留序列化后的字节：改写后的结构比字节大近一倍，
+            # 而这个协程要活到整段流式输出结束。
+            current_body = native_agent.wire_bytes(current_body)
         stream = native_agent.stream_native(
             config,
             token,
@@ -1760,8 +1803,9 @@ async def adapt_v5(
                     "turn": turn_identity(),
                     "output_length_recovery_supported": True,
                 }
-                if isinstance(current_body.get("options"), Mapping):
-                    retry_body["options"] = dict(current_body["options"])
+                source_body = editable_body()
+                if isinstance(source_body.get("options"), Mapping):
+                    retry_body["options"] = dict(source_body["options"])
                 if turn.after_compaction:
                     retry_body["after_compaction"] = True
                 logger.info(
@@ -1799,13 +1843,45 @@ async def adapt_v5(
                 if item
             ]
             compact_intent = completion_data.get("compact_prompt_intent")
+            if skip:
+                # 不执行压缩，带标记重试一次。用户消息原样带标记重发；工具结果
+                # 在上游要求压缩的这一轮已经被收下，重发会被拒（5300001），改为
+                # 带标记、不重发结果，直接请求继续生成。仍被要求压缩就放弃 V5。
+                source_body = editable_body()
+                input_obj = source_body.get("input")
+                sent_results = isinstance(input_obj, Mapping) and "tool_results" in input_obj
+                if compaction_rounds >= 1 or not turn.context_id:
+                    logger.warning(
+                        "native v5 compaction still required with after_compaction: "
+                        "tool_results=%s compact_ids=%d",
+                        sent_results,
+                        len(compact_ids),
+                    )
+                    fail_or_fallback(
+                        "native v5 compaction still required with after_compaction"
+                    )
+                compaction_rounds += 1
+                if sent_results:
+                    current_body = build_resume_body(
+                        turn, prompt=_SKIP_COMPACTION_PROMPT, after_compaction=True
+                    )
+                else:
+                    source_body["after_compaction"] = True
+                    current_body = native_agent.wire_bytes(source_body)
+                logger.info(
+                    "native v5 compaction_required skipped: tool_results=%s compact_ids=%d",
+                    sent_results,
+                    len(compact_ids),
+                )
+                continue
             if compaction_rounds >= 3:
                 fail_or_fallback("native v5 compaction retry limit reached")
             if not turn.context_id or not compact_ids:
                 fail_or_fallback(
                     "native v5 compaction_required without context/history"
                 )
-            input_obj = current_body.get("input")
+            source_body = editable_body()
+            input_obj = source_body.get("input")
             input_obj = dict(input_obj) if isinstance(input_obj, Mapping) else {}
             compact_body: dict[str, Any] = {
                 "context_id": turn.context_id,
@@ -1821,8 +1897,8 @@ async def adapt_v5(
                     ),
                 },
             }
-            if isinstance(current_body.get("options"), Mapping):
-                compact_body["options"] = dict(current_body["options"])
+            if isinstance(source_body.get("options"), Mapping):
+                compact_body["options"] = dict(source_body["options"])
             try:
                 updates = await compact_v5(
                     config,
@@ -1860,8 +1936,8 @@ async def adapt_v5(
                 "after_compaction": True,
                 "output_length_recovery_supported": True,
             }
-            if isinstance(current_body.get("options"), Mapping):
-                retry_body["options"] = dict(current_body["options"])
+            if isinstance(source_body.get("options"), Mapping):
+                retry_body["options"] = dict(source_body["options"])
             compaction_rounds += 1
             current_body = retry_body
             retries = 0
@@ -1870,7 +1946,8 @@ async def adapt_v5(
         if completion_status == "history_required" or missing_history_ids:
             if history_retries >= 2:
                 fail_or_fallback("native v5 history retry limit reached")
-            requested = current_body.get("history_id_list")
+            source_body = editable_body()
+            requested = source_body.get("history_id_list")
             requested_ids = (
                 [str(item) for item in requested]
                 if isinstance(requested, list)
@@ -1890,7 +1967,7 @@ async def adapt_v5(
                 fail_or_fallback(
                     "native v5 missing history cannot be recovered inline"
                 )
-            retry_body = dict(current_body)
+            retry_body = dict(source_body)
             retry_body["histories"] = inline
             logger.info(
                 "native v5 history_required retry with %d inline histories",
@@ -2083,7 +2160,9 @@ async def adapt_v5(
                 for event in finish_with_pending(external_pending, combined):
                     yield emit(event)
                 return
-            current_body = build_continue_body(turn, combined)
+            current_body = build_continue_body(
+                    turn, combined, after_compaction=skip or turn.after_compaction
+                )
             retries = 0
             continue
 
@@ -2101,7 +2180,9 @@ async def adapt_v5(
                 for event in finish_with_pending(external_pending, combined):
                     yield emit(event)
                 return
-            current_body = build_continue_body(turn, combined)
+            current_body = build_continue_body(
+                    turn, combined, after_compaction=skip or turn.after_compaction
+                )
             rounds += 1
             retries = 0
             continue
@@ -2115,7 +2196,11 @@ async def adapt_v5(
                 "native v5 called unavailable tools %s; replying on its behalf",
                 sorted({str(item.get("name") or "") for item in unsupported}),
             )
-            current_body = build_continue_body(turn, unsupported_results)
+            current_body = build_continue_body(
+                    turn,
+                    unsupported_results,
+                    after_compaction=skip or turn.after_compaction,
+                )
             rounds += 1
             retries = 0
             continue

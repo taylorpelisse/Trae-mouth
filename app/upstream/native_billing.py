@@ -21,8 +21,9 @@ ZERO = {"input_tokens": 0, "cached_tokens": 0, "credits": 0.0}
 Fetch = Callable[[str, str], Awaitable[Optional[dict[str, Any]]]]
 # 回调参数：request_id、缓存 token、积分、是否估算
 Inject = Callable[[str, int, float, bool], None]
-# 上游不再给出增量时的估算：账号 + 本轮 prompt + 模型 → (缓存 token, 积分)
-Estimate = Callable[[str, int, str], tuple[int, float]]
+# 上游不再给出增量时的估算：账号 + 本轮 prompt + 模型，另带本轮的输出与缓存
+# token（关键字参数）→ (缓存 token, 积分)
+Estimate = Callable[..., tuple[int, float]]
 
 
 @dataclass
@@ -32,6 +33,12 @@ class Round:
     # 这条用量记录在 usage_events 里写入的单轮 prompt（V5 多轮请求的累加值
     # 只用于积分分摊，缓存命中要按单轮输入折算）
     reported_prompt: int = 0
+    # 积分分摊的权重：按未缓存输入、缓存输入、输出各自的单价折算；
+    # 为 0 时退回按输入 token 平均分。
+    cost_weight: float = 0.0
+    # 本轮累计的输出与缓存 token：没有账单、只能估算时让估算计入输出
+    completion_tokens: int = 0
+    cached_tokens: int = 0
     baseline: dict[str, Any] = field(default_factory=lambda: dict(ZERO))
 
 
@@ -185,12 +192,15 @@ class NativeBillingTracker:
         request_id: str,
         prompt_tokens: int,
         reported_prompt: int = 0,
+        cost_weight: float = 0.0,
+        completion_tokens: int = 0,
+        cached_tokens: int = 0,
     ) -> None:
         """记录本轮 prompt 并启动后台结算轮询。
 
         ``prompt_tokens`` 是计费权重（V5 多轮请求是各轮输入之和），
         ``reported_prompt`` 是写入用量记录的单轮 prompt；不传或为 0 时
-        两者相同。
+        两者相同。``cost_weight`` 大于 0 时取代 ``prompt_tokens`` 作为分摊权重。
         """
 
         if not session_id or not request_id:
@@ -220,6 +230,9 @@ class NativeBillingTracker:
                 if item.request_id == request_id:
                     item.prompt_tokens = max(0, int(prompt_tokens or 0))
                     item.reported_prompt = max(0, int(reported_prompt or 0))
+                    item.cost_weight = max(0.0, float(cost_weight or 0.0))
+                    item.completion_tokens = max(0, int(completion_tokens or 0))
+                    item.cached_tokens = max(0, int(cached_tokens or 0))
                     found = True
                     break
         if found:
@@ -283,7 +296,11 @@ class NativeBillingTracker:
         # 账单里的 input 可能大于本轮 token_usage（原生 agent 内部还有规划
         # 等调用），所以按账单命中比例折算到本轮 prompt，避免出现 100% 假高。
         ratio = min(1.0, delta_cached / delta_input) if delta_input else 0.0
-        weight_total = sum(item.prompt_tokens for item in rounds) or 1
+        def weight(item: Round) -> float:
+            # 有按单价折算的权重就用它；没有时退回按输入 token 平均分
+            return item.cost_weight if item.cost_weight > 0 else float(item.prompt_tokens)
+
+        weight_total = sum(weight(item) for item in rounds) or 1
         for item in rounds:
             # 缓存按「写入用量记录的单轮 prompt」折算：V5 多轮请求的 prompt_tokens
             # 是各轮之和，直接乘比例会让缓存超过这条记录的单轮 prompt。
@@ -292,7 +309,7 @@ class NativeBillingTracker:
             self.inject(
                 item.request_id,
                 cached,
-                round(delta_credits * item.prompt_tokens / weight_total, 4),
+                round(delta_credits * weight(item) / weight_total, 4),
                 False,
             )
         settled = {item.request_id for item in rounds}
@@ -350,8 +367,14 @@ class NativeBillingTracker:
                     if self.estimate is not None and state.account_id:
                         pending = [item for item in state.rounds if item.prompt_tokens > 0]
                         for item in pending:
+                            # 估算要计入输出；缓存只有上游真的报了才用，
+                            # 否则交给估算按账号最近的命中比例折算
                             cached, credits = self.estimate(
-                                state.account_id, item.prompt_tokens, state.model
+                                state.account_id,
+                                item.prompt_tokens,
+                                state.model,
+                                completion_tokens=item.completion_tokens,
+                                cached_tokens=item.cached_tokens or None,
                             )
                             self.inject(item.request_id, cached, credits, True)
                         state.rounds = [
